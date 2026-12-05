@@ -88,6 +88,7 @@ All AI runs inside Nightshift's Python services and is called over Graftcode. Th
 | **AI analyst** | Mesh screen, Watcher. MCP `explain_finding` | The attack story, the risk and recommended containment, each with a **Propose** button. |
 | **AI second opinion** | Every gold approval card. MCP `advise_on_approval` | Recommendation, confidence, rationale, blast radius, reversibility and checks to run first. The decision stays with the person. |
 | **Watcher stories** | Node.js Watcher | Before proposing, the Watcher asks the AI analyst to explain the finding, so each gold card arrives with a plain-English story. |
+| **Ask Nightshift** | Header button and the Home command bar | A chat that answers from live findings, pending decisions and the page you are looking at, citing real finding ids, hosts and IPs. It explains and recommends; approving stays with you. |
 
 **Guardrails in code, not just in prompts:** only six containment types are allowed, any AI suggestion whose target does not appear in the evidence is dropped, the AI surface has no approve tool, and slow model calls run off the gateway's call path so the console never waits on them.
 

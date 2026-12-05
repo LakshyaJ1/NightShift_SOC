@@ -1,7 +1,6 @@
 import { useState } from 'react'
-import { loadGraft } from '../../services/graft/graftClient'
 import { recordCall } from '../../services/graft/metrics'
-import { pollAi } from '../../services/graft/aiPoll'
+import { graftOrRest, type Transport } from '../../services/graft/aiPoll'
 import './shiftbrief.css'
 
 interface Advice {
@@ -29,17 +28,22 @@ export default function AiSecondOpinion({ actionId }: { actionId: string }) {
     setError(null)
     const start = performance.now()
     let ok = false
+    let via: Transport = 'graft'
     try {
-      const ops = await loadGraft(true)
-      if (!ops) throw new Error('Graftcode is not connected')
-      const parsed = JSON.parse(await pollAi(() => ops.Approvals.advise(actionId))) as Advice
+      const out = await graftOrRest(
+        (ops) => ops.Approvals.advise(actionId),
+        () => ({ path: `/nightshift/advise/${encodeURIComponent(actionId)}` }),
+        true,
+      )
+      via = out.transport
+      const parsed = JSON.parse(out.raw) as Advice
       if (parsed.__error) throw new Error(String(parsed.detail ?? 'No second opinion available'))
       ok = true
       setAdvice(parsed)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
-      recordCall({ label: 'approvals.advise', transport: 'graft', ms: performance.now() - start, ok })
+      recordCall({ label: 'approvals.advise', transport: via, ms: performance.now() - start, ok })
       setBusy(false)
     }
   }

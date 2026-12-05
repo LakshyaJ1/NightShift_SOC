@@ -214,7 +214,8 @@ export const approvalsApi = {
       'needs-you',
       graftWrite(
         'approvals.approve',
-        () => api.post(`/approvals/${actionId}/approve`, candidate ? { candidate } : {}),
+        // Same Python approve the Graft calls (simulated when no firewall/EDR is connected).
+        () => api.post(`/nightshift/approvals/${encodeURIComponent(actionId)}/approve`, null, { params: candidate ? { candidate } : {} }),
         (ops) => ops.Approvals.approve(actionId, '', candidate ?? ''),
       ),
     ),

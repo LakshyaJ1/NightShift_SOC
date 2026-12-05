@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Reac
 import { Icon } from '../../shared/icons'
 import { restClient } from '../../services/api'
 import { graftHost, graftWanted, loadGraft } from '../../services/graft/graftClient'
-import { pollAi } from '../../services/graft/aiPoll'
+import { graftOrRest } from '../../services/graft/aiPoll'
 import { recordCall, useGraftMetrics, type GraftMode, type Transport } from '../../services/graft/metrics'
 import './mesh.css'
 
@@ -57,9 +57,8 @@ function useTopology(): Topology {
     let live = true
     const read = async () => {
       try {
-        const ops = await loadGraft(true)
-        if (!ops) throw new Error(graftWanted() ? 'Graftcode package not loaded' : 'Graftcode package not loaded (VITE_USE_GRAFT is off)')
-        const parsed = JSON.parse(await ops.Mesh.topology()) as Hop[] | { __error: true; detail: string }
+        const { raw } = await graftOrRest((ops) => ops.Mesh.topology(), () => ({ path: '/nightshift/topology' }))
+        const parsed = JSON.parse(raw) as Hop[] | { __error: true; detail: string }
         if (!Array.isArray(parsed)) throw new Error(parsed.detail)
         if (live) {
           // The gateway probes from inside WSL and cannot see the Windows-only dev server; this page IS the console.
@@ -67,7 +66,7 @@ function useTopology(): Topology {
           setError(null)
         }
       } catch (e) {
-        if (live) setError(`Topology unavailable over Graftcode (${graftHost()}): ${errText(e)}`)
+        if (live) setError(`Topology unavailable (${graftWanted() ? graftHost() : 'REST'}): ${errText(e)}`)
       }
     }
     void read()
@@ -673,17 +672,22 @@ function AiAnalyst() {
     setProposed({})
     const start = now()
     let ok = false
+    let via: Transport = 'graft'
     try {
-      const ops = await loadGraft(true)
-      if (!ops) throw new Error(`Graftcode package not loaded (host ${graftHost()})`)
-      const parsed = JSON.parse(await pollAi(() => ops.Intel.explainFinding(id))) as Explanation & { __error?: boolean; detail?: string }
+      const res = await graftOrRest(
+        (ops) => ops.Intel.explainFinding(id),
+        () => ({ path: `/nightshift/explain/${encodeURIComponent(id)}` }),
+        true,
+      )
+      via = res.transport
+      const parsed = JSON.parse(res.raw) as Explanation & { __error?: boolean; detail?: string }
       if (parsed.__error) throw new Error(String(parsed.detail ?? 'The service could not explain this finding'))
       ok = true
       setResult(parsed)
     } catch (e) {
       setError(errText(e))
     } finally {
-      recordCall({ label: 'intel.explainFinding', transport: 'graft', ms: now() - start, ok })
+      recordCall({ label: 'intel.explainFinding', transport: via, ms: now() - start, ok })
       setBusy(false)
     }
   }
@@ -693,19 +697,26 @@ function AiAnalyst() {
     setProposed((p) => ({ ...p, [key]: 'Proposing...' }))
     const start = now()
     let ok = false
+    let via: Transport = 'graft'
     try {
-      const ops = await loadGraft(true)
-      if (!ops) throw new Error('Graftcode package not loaded')
-      const res = JSON.parse(
-        await ops.Approvals.proposeContainment(a.action_type, a.target, a.why || 'Recommended by the AI analyst', '', findingId.trim(), 'nightshift-ai'),
-      ) as { __error?: boolean; detail?: string; status?: string }
+      const why = a.why || 'Recommended by the AI analyst'
+      const out = await graftOrRest(
+        (ops) => ops.Approvals.proposeContainment(a.action_type, a.target, why, '', findingId.trim(), 'nightshift-ai'),
+        () => ({
+          path: '/nightshift/propose',
+          method: 'post',
+          params: { action_type: a.action_type, target: a.target, reason: why, finding_id: findingId.trim(), agent_key: 'nightshift-ai' },
+        }),
+      )
+      via = out.transport
+      const res = JSON.parse(out.raw) as { __error?: boolean; detail?: string; status?: string }
       if (res.__error) throw new Error(String(res.detail))
       ok = true
       setProposed((p) => ({ ...p, [key]: `Pending: waiting for a person to approve on Home` }))
     } catch (e) {
       setProposed((p) => ({ ...p, [key]: `Could not propose: ${errText(e)}` }))
     } finally {
-      recordCall({ label: 'approvals.proposeContainment', transport: 'graft', ms: now() - start, ok })
+      recordCall({ label: 'approvals.proposeContainment', transport: via, ms: now() - start, ok })
     }
   }
 
@@ -836,17 +847,18 @@ function ThreatIntel() {
     setResult(null)
     const start = now()
     let ok = false
+    let via: Transport = 'graft'
     try {
-      const ops = await loadGraft(true)
-      if (!ops) throw new Error(`Graftcode package not loaded (host ${graftHost()})`)
-      const parsed = JSON.parse(await ops.Intel.enrichIndicator(value)) as Record<string, unknown>
+      const out = await graftOrRest((ops) => ops.Intel.enrichIndicator(value), () => ({ path: '/nightshift/enrich', params: { indicator: value } }))
+      via = out.transport
+      const parsed = JSON.parse(out.raw) as Record<string, unknown>
       if (parsed.__error) throw new Error(String(parsed.detail ?? 'The service refused the indicator'))
       ok = true
       setResult(parsed)
     } catch (e) {
       setError(errText(e))
     } finally {
-      recordCall({ label: 'intel.enrich', transport: 'graft', ms: now() - start, ok })
+      recordCall({ label: 'intel.enrich', transport: via, ms: now() - start, ok })
       setBusy(false)
     }
   }

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Migrate DB (idempotent) and start the Vigil/Nightshift backend on :6987
 . /mnt/d/Projects/GraftCode_hackathon/sentinelmesh/scripts/nightshift/ns_env.sh
+# Nightshift AI provider for the REST fallback routes (same key the gateways use)
+set -a; [ -f /mnt/d/Projects/GraftCode_hackathon/sentinelmesh/.env.ai ] && . /mnt/d/Projects/GraftCode_hackathon/sentinelmesh/.env.ai; set +a
 mkdir -p ~/logs; cd ~/nightshift
 PY=~/nightshift-venv/bin/python
 pkill -f "uvicorn services.api.main:app" 2>/dev/null; sleep 1

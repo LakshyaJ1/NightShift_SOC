@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { loadGraft } from '../../services/graft/graftClient'
+import { graftOrRest } from '../../services/graft/aiPoll'
 import '../home/shiftbrief.css'
 
 interface AiStatus {
@@ -20,9 +20,8 @@ export default function NightshiftAiCard() {
     let live = true
     void (async () => {
       try {
-        const ops = await loadGraft(true)
-        if (!ops) throw new Error('Graftcode is not connected')
-        const parsed = JSON.parse(await ops.Mesh.aiStatus()) as AiStatus
+        const { raw } = await graftOrRest((ops) => ops.Mesh.aiStatus(), () => ({ path: '/nightshift/ai-status' }))
+        const parsed = JSON.parse(raw) as AiStatus
         if (live) setStatus(parsed)
       } catch (e) {
         if (live) setError(e instanceof Error ? e.message : String(e))

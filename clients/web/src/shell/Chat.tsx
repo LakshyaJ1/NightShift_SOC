@@ -753,7 +753,8 @@ export default function Chat({
       if (sentCase !== null) payload.case_id = sentCase
       if (agentRef.current) payload.agent_id = agentRef.current.id
       if (sentFile) payload.document = { name: sentFile.name, text: sentFile.text }
-      const res = await streamFetch('/claude/chat/stream', {
+      // Nightshift: answered by Nightshift's own AI (live findings, decisions and the page in view), not the optional agent layer.
+      const res = await streamFetch('/nightshift/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify(payload),

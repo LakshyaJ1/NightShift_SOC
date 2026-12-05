@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { loadGraft } from '../../services/graft/graftClient'
 import { recordCall } from '../../services/graft/metrics'
-import { pollAi } from '../../services/graft/aiPoll'
+import { graftOrRest, type Transport } from '../../services/graft/aiPoll'
 import './shiftbrief.css'
 
 interface Threat {
@@ -43,23 +42,30 @@ export default function ShiftBrief() {
   const [brief, setBrief] = useState<Brief | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [transport, setTransport] = useState<Transport>('graft')
 
   const load = useCallback(async (refresh: boolean) => {
     setBusy(true)
     setError(null)
     const start = performance.now()
     let ok = false
+    let via: Transport = 'graft'
     try {
-      const ops = await loadGraft(true)
-      if (!ops) throw new Error('Graftcode is not connected')
-      const parsed = JSON.parse(await pollAi((first) => ops.Overview.shiftBrief(HOURS, first && refresh ? 1 : 0))) as Brief
+      const out = await graftOrRest(
+        (ops, first) => ops.Overview.shiftBrief(HOURS, first && refresh ? 1 : 0),
+        (first) => ({ path: '/nightshift/shift-brief', params: { hours: HOURS, refresh: first && refresh ? 1 : 0 } }),
+        true,
+      )
+      via = out.transport
+      setTransport(out.transport)
+      const parsed = JSON.parse(out.raw) as Brief
       if (parsed.__error) throw new Error(String(parsed.detail ?? 'The handover could not be written'))
       ok = true
       setBrief(parsed)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
-      recordCall({ label: 'overview.shiftBrief', transport: 'graft', ms: performance.now() - start, ok })
+      recordCall({ label: 'overview.shiftBrief', transport: via, ms: performance.now() - start, ok })
       setBusy(false)
     }
   }, [])
@@ -168,7 +174,7 @@ export default function ShiftBrief() {
           <footer className="sb-foot">
             <span>
               {engine}
-              {brief.latency_ms !== undefined ? ` · ${(brief.latency_ms / 1000).toFixed(1)} s` : ''} · Overview.shiftBrief over Graftcode
+              {brief.latency_ms !== undefined ? ` · ${(brief.latency_ms / 1000).toFixed(1)} s` : ''} · Overview.shiftBrief over {transport === 'graft' ? 'Graftcode' : 'REST (Graftcode unreachable from this browser)'}
             </span>
             <span>The AI advises. Every containment still needs a person.</span>
           </footer>

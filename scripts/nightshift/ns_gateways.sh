@@ -12,7 +12,7 @@ export HYPERTUBE_PYTHON_RUNTIME_PATH=$UVPY/lib/libpython3.12.so
 export PYTHONHOME=$UVPY
 export PYTHONPATH=$HOME/nightshift:$HOME/nightshift-venv/lib/python3.12/site-packages
 export PATH="$HOME/nightshift-venv/bin:$PATH"
-CORS="http://localhost:6988,http://127.0.0.1:6988"
+CORS="http://localhost:6988,http://127.0.0.1:6988,https://nightshift-soc.vercel.app"
 (cd ~/work/gg1 && nohup $GG --modules ~/nightshift/services/graft_ops/ --runtime python --port 8090 --httpPort 8091 --corsAllowedOrigins "$CORS" > ~/logs/gg1.log 2>&1 &)
 (cd ~/work/gg2 && nohup $GG --modules ~/nightshift/services/graft_ai/ --runtime python --port 8092 --httpPort 8093 --corsAllowedOrigins "$CORS" > ~/logs/gg2.log 2>&1 &)
 for p in 8090 8092; do

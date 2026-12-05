@@ -216,13 +216,13 @@ def _llm_config():
     }
 
 
-def _llm_chat(cfg, system, user):
+def _llm_chat(cfg, system, user, json_mode=True):
     body = {
         "model": cfg["model"],
         "temperature": 0.2,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
     }
-    if cfg["provider"] in ("gemini", "openrouter"):
+    if json_mode and cfg["provider"] in ("gemini", "openrouter"):
         body["response_format"] = {"type": "json_object"}
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + cfg["key"]}
     if cfg["provider"] == "openrouter":
@@ -553,6 +553,76 @@ def _advise(action_id, wait=False):
         return json.dumps(out, default=str)
 
     return _ai_async(("advise", action_id), 300, build, wait=wait)
+
+
+def _soc_context(limit=12):
+    """Compact live picture for the AI: severity counts, the top findings and what waits on a person."""
+    data, _ = _rest_json("/api/findings", {"limit": 200})
+    findings = data.get("findings", []) if isinstance(data, dict) else []
+    rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    findings.sort(key=lambda f: str(f.get("timestamp") or ""), reverse=True)
+    findings.sort(key=lambda f: rank.get(str(f.get("severity")), 5))
+    counts = {}
+    for f in findings:
+        counts[str(f.get("severity"))] = counts.get(str(f.get("severity")), 0) + 1
+    ny, _ = _rest_json("/api/approvals/needs-you")
+    items = ny.get("items", []) if isinstance(ny, dict) else []
+    return {
+        "finding_counts": counts,
+        "total_findings": len(findings),
+        "top_findings": [
+            {
+                "finding_id": f.get("finding_id"),
+                "severity": f.get("severity"),
+                "source": f.get("data_source"),
+                "when": f.get("timestamp"),
+                "title": f.get("title") or "",
+                "description": str(f.get("description") or "")[:220],
+                "entities": _entities(f),
+            }
+            for f in findings[:limit]
+        ],
+        "decisions_waiting": [
+            {"action_id": i.get("source_id"), "title": i.get("title"), "reason": str(i.get("reason") or "")[:300]}
+            for i in items[:10]
+        ],
+    }
+
+
+def _chat_answer(messages, page_context="", page_snapshot="", case_id=""):
+    """Answer an analyst's question in the console chat, grounded in live Nightshift data. Returns markdown text."""
+    msgs = [m for m in (messages or []) if isinstance(m, dict) and m.get("content")]
+    if not msgs:
+        return "Ask me about tonight's alerts, a finding, or what is waiting for your sign-off."
+    ctx = _soc_context()
+    if case_id:
+        case, _ = _rest_json("/api/cases/" + urllib.parse.quote(case_id, safe=""))
+        if isinstance(case, dict):
+            ctx["open_case"] = {k: case.get(k) for k in ("case_id", "title", "state", "priority", "summary", "description") if case.get(k)}
+    cfg = _llm_config()
+    if not cfg:
+        crit = ctx["finding_counts"].get("critical", 0)
+        return (
+            "Nightshift's AI provider is not configured, so here is the live picture instead: "
+            "%d findings (%d critical), %d decision(s) waiting for your sign-off." % (ctx["total_findings"], crit, len(ctx["decisions_waiting"]))
+        )
+    convo = "\n".join(("Analyst" if m.get("role") == "user" else "Nightshift") + ": " + str(m.get("content"))[:2000] for m in msgs[-8:])
+    system = (
+        "You are Nightshift, an AI security analyst working alongside a human SOC analyst. Answer the analyst's latest "
+        "question using ONLY the live context below (findings, pending decisions, the page they are viewing). Be concise "
+        "and specific: short paragraphs or bullet points in Markdown, cite finding ids, hosts and IPs exactly as given, and "
+        "never invent any. You can investigate, explain and recommend, but you cannot approve or carry out actions: "
+        "containment needs a person to approve it on the Home page. If the context does not contain the answer, say so."
+    )
+    user = (
+        "LIVE CONTEXT (JSON):\n" + json.dumps(ctx, default=str)[:9000]
+        + ("\n\nPAGE THE ANALYST IS VIEWING (%s):\n%s" % (page_context or "console", str(page_snapshot)[:4000]) if page_snapshot else "")
+        + "\n\nCONVERSATION:\n" + convo
+    )
+    try:
+        return _llm_chat(cfg, system, user, json_mode=False).strip()
+    except Exception as e:
+        return "The AI provider did not answer (%s). Try again in a moment." % type(e).__name__
 
 
 def _approve_simulated(action_id, approver):

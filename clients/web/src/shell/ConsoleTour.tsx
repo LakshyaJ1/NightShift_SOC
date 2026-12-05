@@ -37,6 +37,8 @@ function cardPosition(stop: TourStopId, rect: DOMRect | null, floor: number, car
   const left = rect && rect.width > 0
     ? Math.min(Math.max(12, rect.left), Math.max(12, vw - CARD_W - 12))
     : Math.max(12, vw - CARD_W - 24)
+  // Never place the card outside the viewport (a target below the fold used to push it off-screen).
+  const clampTop = (t: number) => Math.min(Math.max(12, t), Math.max(12, vh - cardH - 12))
   if (!rect || rect.width === 0 || rect.height === 0) return { top: 72, left }
   const below = rect.bottom + GAP
   const above = rect.top - GAP - cardH
@@ -49,12 +51,18 @@ function cardPosition(stop: TourStopId, rect: DOMRect | null, floor: number, car
           left: Math.min(rect.right + GAP + PAD.nav, Math.max(12, vw - CARD_W - 12)),
         }
       }
-      return { top: below + cardH < vh ? below : Math.max(12, above), left }
+      return { top: clampTop(below + cardH < vh ? below : above), left }
     case 'attention':
-      return { top: below + cardH < vh ? below : Math.max(12, above), left }
+      if (below + cardH < vh) return { top: below, left }
+      if (above >= 12 && rect.top < vh) return { top: above, left }
+      // A tall section: sit inside it, on its right edge, next to its top.
+      return {
+        top: clampTop(rect.top + GAP),
+        left: Math.max(12, Math.min(rect.right - CARD_W - GAP, vw - CARD_W - 12)),
+      }
     // Under the button. When it sits in the header, clear that bar's bottom edge.
     case 'ask':
-      return { top: Math.max(below, floor + 8), left }
+      return { top: clampTop(Math.max(below, floor + 8)), left }
     default: {
       const neverStop: never = stop
       return neverStop
@@ -106,10 +114,20 @@ export default function ConsoleTour({
       if (screen) observer.observe(screen)
       if (target) observer.observe(target)
     }
+    let scrolled = false
     const tick = () => {
       if (cancelled) return
       const found = measure()
       if (found) watch()
+      // Bring a target that sits outside the viewport into view once, so its ring and card are visible.
+      if (found && !scrolled) {
+        scrolled = true
+        const el = document.querySelector(copy.selector)
+        const r = el?.getBoundingClientRect()
+        if (el && r && (r.top < 0 || r.top > window.innerHeight - 120)) {
+          el.scrollIntoView({ block: 'start', behavior: 'smooth' })
+        }
+      }
       if (!found && frame < 8) {
         frame += 1
         raf = requestAnimationFrame(tick)
