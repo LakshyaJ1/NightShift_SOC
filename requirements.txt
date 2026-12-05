@@ -70,7 +70,7 @@ uv>=0.13.10
 bcrypt>=5.0.0
 pyjwt>=2.15.1
 pyotp>=2.10.0
-cryptography>=50.0.2
+cryptography>=51.0.0
 # Security keys (WebAuthn): BSD-3-Clause, server side only.
 webauthn>=3.0.1
 slowapi>=0.1.10
