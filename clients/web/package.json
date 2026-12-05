@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@graft/pypi-nightshift-ops": "^1.0.5",
-    "@tanstack/react-virtual": "3.14.28",
+    "@tanstack/react-virtual": "3.14.31",
     "axios": "^1.21.1",
     "date-fns": "^4.4.0",
     "qrcode": "^1.5.4",
@@ -33,16 +33,16 @@
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "autoprefixer": "^10.7.1",
     "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
-    "globals": "^17.14.0",
+    "globals": "^17.15.0",
     "openapi-typescript": "^7.13.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.3.3",
     "typescript-eslint": "^8.74.0",
-    "vite": "^8.4.0"
+    "vite": "^8.4.1"
   }
 }
