@@ -1,0 +1,1627 @@
+# The built-in backend tools, and the one place they are executed. BACKEND_TOOLS
+# is the manifest: a name absent from it is not a backend tool.
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import functools
+import inspect
+import json
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import asdict
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
+
+from core.agents.attribution import current_claims
+from core.agents.mcp_tools import MCPFailure
+from core.agents.projections import pack_completed_hunts, read_replay
+from core.auth.permissions import APPROVE_PERMISSION, permission_refusal
+from core.cases.agent_closure import actor, service_session, title_edited_activities
+from core.cases.assignee import OwnerNotReader, require_owner_reads
+from core.cases.case_handoff import (
+    OwnerCannotWrite,
+    OwnerOffTeam,
+    assignee_needs_assign,
+    newly_set_owner,
+    require_case_owner_on_team,
+    require_owner_can_write,
+    require_owner_on_team,
+)
+from core.cases.case_sla_service import open_case
+from core.cases.case_status import (
+    CASE_STATUSES,
+    CLOSED,
+    CaseStatus,
+    StatusChange,
+    record_status_change,
+    status_change,
+)
+from core.cases.closure import (
+    ClosedByKind,
+    FalsePositiveCause,
+    false_positive_cause_value,
+)
+from core.cases.linked_entities import finding_entity_summary
+from core.detections.inventory.catalog import rule_for_finding
+from core.findings.anomaly_score import stored_anomaly_score
+from core.integrations.mcp.surface import current_caller
+from core.llm.tool_schemas import ALL_TOOLS as BACKEND_TOOLS
+from core.llm.tool_schemas import FIND_INTEGRATION_TOOLS, INTEGRATION_TOOLS
+from core.memory.recall_contract import RECALL_TOOL
+from core.skills.skill_hold import agent_skills
+from core.skills.skill_library import READ_SKILL_TOOL, read_skill
+from core.storage.models import Finding
+from core.teams import default_team
+from core.workflows.workflow_run_service import run_unreadable
+
+if TYPE_CHECKING:
+    from core.integrations.mcp.registry import MCPRegistry
+
+logger = logging.getLogger(__name__)
+
+# The integration tools are chat's alone (#1959), so they are not in ALL_TOOLS.
+# call_integration_tool is unwrapped by tools_router into the call it stands for.
+MANIFEST: Dict[str, Dict[str, Any]] = {
+    tool["name"]: tool for tool in (*BACKEND_TOOLS, *INTEGRATION_TOOLS)
+}
+
+Args = Dict[str, Any]
+
+# The run-start fact read (#4742): a backend tool in no catalogue, see _entity_facts.
+FACTS_TOOL = "read_entity_facts"
+# The site proposal's save (#5229): core/site_proposal.py; not on /mcp.
+SITE_PROPOSAL_TOOL = "save_site_proposal"
+
+# Every chat tool names the permission execute_backend_tool checks, except
+# call_integration_tool: it is checked as the tool it names. A run no
+# person started is bound by its run claims and holds no role: the autonomy
+# ceiling governs it at invoke. A caller bound to nothing is refused.
+TOOL_PERMISSIONS: Dict[str, str] = {
+    "analyze_coverage": "detections.read",
+    "search_detections": "detections.read",
+    "identify_gaps": "detections.read",
+    "get_coverage_stats": "detections.read",
+    "detection_metrics": "detections.read",
+    "emulate_next": "detections.read",
+    "get_detection_count": "detections.read",
+    "lint_detections": "detections.read",
+    "check_detection_candidate": "detections.read",
+    "save_detection_rule": "detections.write",
+    "detection_rule_exception": "detections.write",
+    "reconstruct_run": "detections.read",
+    "link_detection_rule": "detections.write",
+    SITE_PROPOSAL_TOOL: "ai_chat.use",
+    "list_findings": "findings.read",
+    "search_findings": "findings.read",
+    "get_findings_stats": "findings.read",
+    "get_finding": "findings.read",
+    "dismiss_finding": "findings.write",
+    "list_cases": "cases.read",
+    "read_case_shell": "cases.read",
+    "create_case": "cases.write",
+    "add_finding_to_case": "cases.write",
+    "update_case": "cases.write",
+    "restrict_case": "cases.write",
+    "change_case_readers": "cases.write",
+    "add_resolution_step": "cases.write",
+    "list_completed_hunts": "automation.read",
+    "replay_hunt": "automation.read",
+    "get_technique_rollup": "findings.read",
+    "list_pending_approvals": "ai_decisions.read",
+    "get_approval_action": "ai_decisions.read",
+    "approve_action": APPROVE_PERMISSION,
+    "reject_action": APPROVE_PERMISSION,
+    "get_approval_stats": "ai_decisions.read",
+    "lookup_indicators": "findings.read",
+    "propose_feed_hunts": "findings.read",
+    RECALL_TOOL: "automation.read",
+    FACTS_TOOL: "automation.read",
+    "check_hunt_coverage": "automation.read",
+    "list_learning_episodes": "automation.read",
+    "export_learning_episodes": "automation.read",
+    READ_SKILL_TOOL: "automation.read",
+    FIND_INTEGRATION_TOOLS: "integrations.read",
+}
+
+
+def required_permission(tool: str) -> Optional[str]:
+    """The permission one of Vigil's own tools checks, or None for any other name.
+
+    A built-in names it here; a tool on Vigil's MCP server names it with
+    ``@requires``.
+    """
+    if tool in TOOL_PERMISSIONS:
+        return TOOL_PERMISSIONS[tool]
+    from core.integrations.mcp import in_process
+
+    return in_process.required_permission(tool)
+
+
+# A page of findings is what a hunt groups alerts by, so each carries the hosts,
+# users and indicators it names (#2277), bounded; the raw record stays behind
+# get_finding, which a hunt opens only for the alerts worth reading in full.
+def _compact(finding: Args, state: Optional[str] = None) -> Args:
+    return {
+        "finding_id": finding.get("finding_id"),
+        "title": finding.get("title"),
+        "severity": finding.get("severity"),
+        "anomaly_score": stored_anomaly_score(finding),
+        "data_source": finding.get("data_source"),
+        "cluster_id": finding.get("cluster_id"),
+        "timestamp": finding.get("timestamp"),
+        "state": state,
+        "summary": (finding.get("description") or "")[:200],
+        "entities": finding_entity_summary(finding.get("entity_context")),
+    }
+
+
+# Addresses each IP facet of a search lists; the rest are counted, not named.
+TOP_IPS = 10
+
+
+def _compact_page(data: Any, findings: list) -> list:
+    from core.findings.alert_outcomes import stored_finding_states
+
+    states = stored_finding_states(data, [f.get("finding_id") for f in findings])
+    return [
+        _compact(f, states.get(f.get("finding_id"), (None, None))[0]) for f in findings
+    ]
+
+
+# A page of summaries fits result_cap once rendered (#3276): the schemas cap limit at
+# PAGE_LIMIT, and a page stops before its compact JSON passes PAGE_CHARS, so the
+# counts and paging beside it are read whole. has_more and next_offset describe
+# the entries returned, not the limit asked for.
+PAGE_LIMIT = 25
+PAGE_CHARS = 12_000
+
+
+def _page(data: Any, findings: list, *, offset: int, limit: int, total: int) -> Args:
+    page, used = [], 0
+    for summary in _compact_page(data, findings):
+        used += len(_compact_json(summary)) + 1
+        if page and used > PAGE_CHARS:
+            break
+        page.append(summary)
+    end = offset + len(page)
+    more = end < total
+    return {
+        "offset": offset,
+        "limit": limit,
+        "returned": len(page),
+        "has_more": more,
+        **({"next_offset": end} if more else {}),
+        "findings": page,
+    }
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, default=str, ensure_ascii=False, separators=(",", ":"))
+
+
+def _page_limit(limit: Any) -> int:
+    try:
+        return min(max(int(limit), 1), PAGE_LIMIT)
+    except (TypeError, ValueError):
+        return 20
+
+
+# The derived states a findings read filters by (core.storage.service.FINDING_STATES).
+FINDING_STATES = ("open", "dismissed", "resolved")
+
+
+# A refused argument raises invalid_args, so a run records a defect in the call
+# and not a blind spot (#5683). Blank is unset: the filter is skipped.
+def _finding_state(state: Optional[str]) -> Optional[str]:
+    if not state:
+        return None
+    if state not in FINDING_STATES:
+        raise MCPFailure(
+            "invalid_args",
+            f"state must be one of {', '.join(FINDING_STATES)}, got {state!r}",
+        )
+    return state
+
+
+def _data():
+    from core.storage.database_data_service import get_database_data_service
+
+    return get_database_data_service()
+
+
+def _approvals():
+    from core.response.approval_service import ApprovalService
+
+    return ApprovalService()
+
+
+def list_findings(
+    *,
+    severity: Optional[str] = None,
+    data_source: Optional[str] = None,
+    state: Optional[str] = None,
+    cluster_id: Optional[str] = None,
+    min_anomaly_score: Optional[float] = None,
+    sort_by: str = "timestamp",
+    sort_order: str = "desc",
+    offset: int = 0,
+    limit: int = 20,
+) -> Args:
+    state = _finding_state(state)
+    filters = {
+        "severity": severity,
+        "data_source": data_source,
+        "state": state,
+        "cluster_id": cluster_id,
+        "min_anomaly_score": min_anomaly_score,
+        "exclusions": "hide",
+    }
+    limit = _page_limit(limit)
+    data = _data()
+    total = data.count_findings(**filters)
+    findings = data.get_findings(
+        limit=limit,
+        offset=offset,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        **filters,
+    )
+    return {
+        "total": total,
+        **_excluded_note(data, filters, total),
+        **_page(data, findings, offset=offset, limit=limit, total=total),
+    }
+
+
+def _excluded_note(data: Any, filters: Args, shown: int) -> Args:
+    """How many matches name an analyst-excluded IP. Those are left out of the
+    page and the counts, as the analysts' own queue leaves them out, and only
+    counted here so the agent knows they exist."""
+    hidden = data.count_findings(**{**filters, "exclusions": "include"}) - shown
+    return {"excluded_ip_findings": hidden} if hidden > 0 else {}
+
+
+# The counts cover every match, not the page, and come before it so a capped
+# result keeps them (#2312). Findings on an excluded IP are left out of both.
+def search_findings(**args: Any) -> Args:
+    filters = {key: args.get(key) for key in ("severity", "data_source", "state")}
+    filters["state"] = _finding_state(filters["state"])
+    filters["search_query"] = args.get("query", "")
+    filters["exclusions"] = "hide"
+    limit = _page_limit(args.get("limit", 20))
+    offset = args.get("offset", 0)
+    data = _data()
+    counts = data.get_findings_summary(**filters, top_ips=TOP_IPS)
+    total = counts.pop("total")
+    findings = data.get_findings(
+        limit=limit,
+        offset=offset,
+        sort_by=args.get("sort_by", "anomaly_score"),
+        sort_order=args.get("sort_order", "desc"),
+        **filters,
+    )
+    return {
+        "query": filters["search_query"],
+        "total": total,
+        **_excluded_note(data, filters, total),
+        **counts,
+        **_page(data, findings, offset=offset, limit=limit, total=total),
+    }
+
+
+# Counted as list_findings and search_findings count: excluded-IP findings out.
+def get_findings_stats(**_args: Any) -> Args:
+    data = _data()
+    summary = data.get_findings_summary(exclusions="hide")
+    total = summary.pop("total")
+    return {"total_findings": total, **summary, **_excluded_note(data, {}, total)}
+
+
+# What an agent reads of one finding (#3276): the small fields and the stored
+# triage first, entity_context last, its flow preview cut to a sample, so the
+# rendered result fits result_cap. The REST endpoints still serve it whole.
+# records_offset pages through the stored records, SAMPLE_RECORDS at a time, a
+# page stopping early once its compact JSON passes RECORDS_CHARS (#4916).
+SAMPLE_RECORDS = 5
+RECORDS_CHARS = 8_000
+SAMPLE_RAW_TEXT = 2_000
+SAMPLE_PORT_RANGES = 16
+_HEAD = (
+    "finding_id",
+    "title",
+    "severity",
+    "data_source",
+    "timestamp",
+    "created_at",
+    "updated_at",
+    "anomaly_score",
+    "cluster_id",
+    "external_id",
+    "description",
+    "mitre_predictions",
+)
+_TRIAGE_KEYS = (
+    "ai_triage",
+    "ai_triage_error",
+    "triage_confidence",
+    "category",
+    "recommended_action",
+    "triage_reasoning",
+)
+
+
+# FindingSchema drops these. The frozen finding response stays without them;
+# the agent read puts the columns back on the dict it already returns.
+_NOISE_FIELDS = (
+    "noise_marked_at",
+    "noise_marked_by",
+    "noise_marked_by_kind",
+    "noise_reason",
+    "noise_cause",
+)
+
+
+def _iso_utc(value: Any) -> Any:
+    if not isinstance(value, datetime):
+        return value
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
+
+
+def _attach_noise(shaped: Args, finding_id: str) -> None:
+    with service_session() as session:
+        row = session.get(Finding, finding_id)
+        if row is None:
+            return
+        for key in _NOISE_FIELDS:
+            shaped[key] = _iso_utc(getattr(row, key))
+
+
+def get_finding(*, finding_id: str, records_offset: Any = 0) -> Any:
+    finding = _data().get_finding(finding_id)
+    if not isinstance(finding, dict):
+        return finding
+    try:
+        records_offset = max(int(records_offset or 0), 0)
+    except (TypeError, ValueError):
+        records_offset = 0
+    shaped = _for_agent(finding, records_offset)
+    shaped["detection_rule"] = rule_for_finding(finding)
+    if _data().is_using_database():
+        _attach_noise(shaped, finding_id)
+    return shaped
+
+
+def _for_agent(finding: Args, records_offset: int = 0) -> Args:
+    enrichment = finding.get("ai_enrichment")
+    enrichment = dict(enrichment) if isinstance(enrichment, dict) else enrichment
+    shaped: Args = {key: finding.get(key) for key in _HEAD if key in finding}
+    if isinstance(enrichment, dict) and (triage := _triage(enrichment)):
+        shaped["triage"] = triage
+        for key in _TRIAGE_KEYS:
+            enrichment.pop(key, None)
+    rest = {k: v for k, v in finding.items() if k not in _HEAD}
+    rest.pop("entity_context", None)
+    rest.pop("ai_enrichment", None)
+    shaped.update(rest)
+    if enrichment:
+        shaped["ai_enrichment"] = enrichment
+    if "entity_context" in finding:
+        shaped["entity_context"] = _sampled_context(
+            finding["entity_context"], records_offset
+        )
+    return shaped
+
+
+# The daemon's triage as one labelled block, rather than scattered ai_enrichment keys.
+def _triage(enrichment: Args) -> Optional[Args]:
+    stored = enrichment.get("ai_triage")
+    result = stored.get("result") if isinstance(stored, dict) else None
+    triage = dict(result) if isinstance(result, dict) else {}
+    for key, name in (
+        ("triage_confidence", "confidence"),
+        ("category", "category"),
+        ("recommended_action", "recommended_action"),
+        ("triage_reasoning", "reasoning"),
+    ):
+        if enrichment.get(key) is not None:
+            triage.setdefault(name, enrichment[key])
+    if isinstance(stored, dict) and stored.get("timestamp"):
+        triage["triaged_at"] = stored["timestamp"]
+    if enrichment.get("ai_triage_error"):
+        triage["error"] = enrichment["ai_triage_error"]
+    return triage or None
+
+
+def _records_page(records: list, offset: int) -> Tuple[list, str]:
+    page, used = [], 0
+    for record in records[offset : offset + SAMPLE_RECORDS]:
+        used += len(_compact_json(record)) + 1
+        if page and used > RECORDS_CHARS:
+            break
+        page.append(record)
+    total, end = len(records), offset + len(page)
+    if not page:
+        return page, f"none: records_offset {offset} is past the {total} stored"
+    shown = f"records {offset + 1}-{end} of the {total} stored; "
+    if end < total:
+        return page, shown + f"has_more, next_offset {end}: pass records_offset={end}"
+    return page, shown + "none remain"
+
+
+def _sampled_context(context: Any, records_offset: int = 0) -> Any:
+    if not isinstance(context, dict):
+        return context
+    context = dict(context)
+    evidence = context.get("source_evidence")
+    if isinstance(evidence, dict):
+        evidence = dict(evidence)
+        records = evidence.get("records")
+        if isinstance(records, list):
+            page, shown = _records_page(records, records_offset)
+            # Labelled only when the page is not every record.
+            if len(page) < len(records):
+                evidence["records"] = page
+                evidence["records_shown"] = (
+                    f"{shown}; netflow_digest counts every flow"
+                    if "netflow_digest" in context
+                    else shown
+                )
+        raw = evidence.get("raw_text")
+        if isinstance(raw, str) and len(raw) > SAMPLE_RAW_TEXT:
+            evidence["raw_text"] = raw[:SAMPLE_RAW_TEXT]
+            evidence["raw_text_shown"] = f"{SAMPLE_RAW_TEXT} of {len(raw)} characters"
+        # Last, so whatever still overflows is cut from the preview.
+        context.pop("source_evidence")
+        context["source_evidence"] = evidence
+    digest = context.get("netflow_digest")
+    if isinstance(digest, dict) and isinstance(digest.get("pairs"), list):
+        # A pair's port ranges run to 256 entries; port_count and top_ports stay.
+        digest = dict(digest)
+        digest["pairs"] = [
+            (
+                {k: v for k, v in pair.items() if k != "port_ranges"}
+                if isinstance(pair, dict)
+                and len(pair.get("port_ranges") or ()) > SAMPLE_PORT_RANGES
+                else pair
+            )
+            for pair in digest["pairs"]
+        ]
+        context["netflow_digest"] = digest
+    return context
+
+
+# A dismissal is the finding's terminal state. The actor is the caller and the
+# kind is agent, as with a status edit that closes a case; the reason is what makes it a record.
+def dismiss_finding(
+    *, finding_id: str, reason: str, noise_cause: Optional[str] = None
+) -> Args:
+    if refusal := permission_refusal("findings.write"):
+        return refusal
+    from core.cases.agent_closure import actor, service_session
+    from core.time import utcnow
+
+    reason = (reason or "").strip()
+    if not reason:
+        raise MCPFailure("invalid_args", "A reason is required to dismiss a finding")
+    try:
+        cause = false_positive_cause_value(noise_cause)
+    except ValueError:
+        causes = ", ".join(member.value for member in FalsePositiveCause)
+        raise MCPFailure(
+            "invalid_args",
+            f"{noise_cause!r} is not a false-positive cause; use one of {causes}",
+        ) from None
+    with service_session() as session:
+        finding = session.get(Finding, finding_id)
+        if finding is None:
+            return {"error": f"Finding {finding_id} not found"}
+        finding.noise_marked_at = utcnow()
+        finding.noise_marked_by = actor()
+        finding.noise_marked_by_kind = ClosedByKind.AGENT.value
+        finding.noise_reason = reason
+        finding.noise_cause = cause
+        return {
+            "success": True,
+            "finding_id": finding_id,
+            "noise_marked_by": finding.noise_marked_by,
+            "noise_marked_by_kind": finding.noise_marked_by_kind,
+            "noise_reason": reason,
+            "noise_cause": cause,
+        }
+
+
+# The case fields a list row carries; the full record stays behind get_case.
+CASE_ROW_FIELDS = (
+    "case_id",
+    "title",
+    "status",
+    "priority",
+    "assignee",
+    "owner_state",
+    "team",
+    "tags",
+    "created_at",
+    "updated_at",
+    "restricted",
+)
+CASE_PAGE_LIMIT = 100
+
+
+def list_cases(
+    *,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    priority: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> Args:
+    try:
+        limit = min(max(int(limit), 1), CASE_PAGE_LIMIT)
+    except (TypeError, ValueError):
+        limit = 50
+    offset = max(int(offset or 0), 0)
+    # Cases have no severity column: severity names a priority, so both
+    # filters, and the cap, run in SQL. Two different priorities match nothing.
+    if severity and priority and severity != priority:
+        cases = []
+    else:
+        # One row past the page says whether another page exists.
+        cases = _data().get_cases(
+            limit=limit + 1,
+            offset=offset,
+            status=status,
+            priority=priority or severity,
+        )
+    rows, used = [], 0
+    for case in _with_owner_state([dict(c) for c in cases[:limit]]):
+        row = {k: case.get(k) for k in CASE_ROW_FIELDS}
+        row["finding_count"] = len(case.get("finding_ids") or [])
+        used += len(_compact_json(row)) + 1
+        if rows and used > PAGE_CHARS:
+            break
+        rows.append(row)
+    end = offset + len(rows)
+    more = len(rows) < len(cases)
+    return {
+        "offset": offset,
+        "limit": limit,
+        "returned": len(rows),
+        "has_more": more,
+        **({"next_offset": end} if more else {}),
+        "cases": rows,
+    }
+
+
+def get_case(*, case_id: str) -> Any:
+    case = _data().get_case(case_id)
+    return _with_owner_state([dict(case)])[0] if case else case
+
+
+def _with_owner_state(cases: list) -> list:
+    """Copies of ``cases`` with ``owner_state``, from one lookup. Demo has no accounts."""
+    from core.cases.agent_closure import service_session
+    from core.cases.assignee import with_owner_state
+
+    if not _data().is_using_database():
+        return with_owner_state(None, cases)
+    with service_session() as session:
+        return with_owner_state(session, cases)
+
+
+def _check_status(status: str) -> None:
+    if status not in CASE_STATUSES:
+        raise MCPFailure(
+            "invalid_args",
+            f"Unknown case status {status!r}; use one of {list(CASE_STATUSES)}",
+        )
+
+
+def held_close(
+    case_id: Optional[str] = None,
+    *,
+    finding_ids: Optional[list] = None,
+    left_open: bool = True,
+    priority: Any = None,
+) -> Optional[Args]:
+    """The refusal when autonomy holds a model's close (#4819), else None.
+
+    The run is the bound one, never an argument; none (an /mcp caller) or one
+    with no workflow (chat) follows the fleet. The case's findings, or for a
+    case not yet opened those ``finding_ids`` names, are checked for a declared
+    crown jewel (#5227). A workflow with a cap holds a case whose ``priority``
+    (a callable, read only under a cap) is above it or unrated (#5770). A close
+    here has no step score, so a workflow with a bar holds it as unknown
+    (#5276). A cap or bar hold writes one trail entry. A held close of an
+    existing case leaves a "Left open for a person" activity, unless
+    ``left_open`` is False, and writes nothing else.
+    """
+    from core.cases import case_journal_service
+    from core.response.ceiling import (
+        BarHeld,
+        CapHeld,
+        close_held,
+        finding_keys,
+        record_hold,
+    )
+
+    claims = current_claims()
+    run_id = claims.run_id if claims else None
+    held = close_held(
+        run_id,
+        lambda: finding_keys(case_id=case_id, finding_ids=finding_ids or ()),
+        priority=priority,
+    )
+    if not held:
+        return None
+    message = f"Left open for a person: {held}"
+    if not case_id and isinstance(held, CapHeld):
+        # A case not yet opened: nothing on a case, so the trail says it.
+        record_hold(held, "close", None, run_id)
+    if case_id and left_open:
+        # Once per hold, where the case says so; not on each retried call.
+        if isinstance(held, (BarHeld, CapHeld)):
+            record_hold(held, "close", case_id, run_id)
+        details = {"reason": held, **({"run_id": run_id} if run_id else {})}
+        case_journal_service.append_activity(
+            _data(), case_id, "case_left_open", message, details
+        )
+    return {"error": message}
+
+
+def _resolve_assignee(
+    raw: str, current: Optional[str] = None
+) -> Tuple[Optional[str], Optional[Args]]:
+    """The username ``raw`` names, or the refusal to hand back to the agent."""
+    from core.cases.agent_closure import service_session
+    from core.cases.assignee import AssigneeRefused, resolve_assignee
+
+    try:
+        with service_session() as session:
+            return resolve_assignee(session, raw, current=current), None
+    except AssigneeRefused as exc:
+        return None, {"error": exc.message}
+
+
+def _stated_priority(
+    stated: Optional[str], finding_ids: Optional[list]
+) -> Optional[str]:
+    from core.response.ceiling import finding_priorities, highest_priority
+
+    return highest_priority([stated, *finding_priorities(finding_ids or ())])
+
+
+def _closing_priority(stored: Any, requested: Optional[str]) -> Optional[str]:
+    from core.response.ceiling import highest_priority, priority_band
+
+    return highest_priority([stored, requested]) if priority_band(stored) else None
+
+
+def _lowering_refused(before: Any, after: str) -> Optional[Args]:
+    """The refusal when the bound run's cap forbids this priority change (#5770)."""
+    from core.response.ceiling import lowers_capped, read_ceiling, workflow_of
+
+    claims = current_claims()
+    run_id = claims.run_id if claims else None
+    if not run_id:
+        return None
+    try:
+        held = lowers_capped(read_ceiling(), workflow_of(run_id), before, after)
+    except Exception as exc:  # noqa: BLE001 — no answer is not permission
+        logger.exception("autonomy not read; priority change for run %s held", run_id)
+        held = f"the autonomy setting could not be read ({type(exc).__name__})"
+    return {"error": f"Priority not lowered to {after}: {held}"} if held else None
+
+
+def create_case(
+    *,
+    title: str,
+    description: str = "",
+    severity: Optional[str] = None,
+    priority: Optional[str] = None,
+    finding_ids: Optional[list] = None,
+    status: CaseStatus = "new",
+    assignee: Optional[str] = None,
+    tags: Optional[list] = None,
+) -> Args:
+    if refusal := permission_refusal("cases.write"):
+        return refusal
+    if assignee is not None and (refusal := permission_refusal("cases.assign")):
+        return refusal
+    _check_status(status)
+    # Before the case is opened, so a held close leaves no case behind.
+    closing = status == CLOSED
+    if closing and (
+        refusal := held_close(
+            finding_ids=finding_ids,
+            # The stated priority or the findings' bands, whichever is higher;
+            # the "medium" default below is no rating (#5770).
+            priority=lambda: _stated_priority(priority or severity, finding_ids),
+        )
+    ):
+        return refusal
+    # A stated owner, including a clear, stands over the closer (#4983).
+    named_owner = assignee is not None
+    if assignee is not None:
+        # Before the case is opened, so a refusal leaves no case behind.
+        assignee, refusal = _resolve_assignee(assignee)
+        if refusal:
+            return refusal
+        if assignee:
+            try:
+                with service_session() as session:
+                    require_owner_can_write(session, assignee)
+                    # Before the insert, against the team the insert will use.
+                    team = default_team(session)
+                    require_owner_on_team(session, assignee, team.team_id, "{case_id}")
+            except (OwnerCannotWrite, OwnerOffTeam) as exc:
+                return {"error": exc.message, "code": exc.code}
+    data = _data()
+    ids = finding_ids or []
+    case = open_case(
+        data,
+        title=title,
+        finding_ids=ids,
+        priority=priority or severity or "medium",
+        description=description,
+        # A closed case is opened, then closed, so it gets its closure row.
+        status="new" if closing else status,
+        assignee=assignee,
+    )
+    if not case:
+        return {"error": "Failed to create case"}
+    if closing:
+        try:
+            with service_session() as session:
+                record_status_change(
+                    session,
+                    case["case_id"],
+                    StatusChange.CLOSE,
+                    closed_by=actor(),
+                    by_model=True,
+                    take_ownership=not named_owner,
+                )
+        except Exception:  # noqa: BLE001 — no open case left behind for a retry
+            logger.exception("could not close new case %s", case["case_id"])
+            data.delete_case(case["case_id"])
+            return {"error": "Failed to create case"}
+        case = data.get_case(case["case_id"]) or case
+    # Tags are an edit after the case exists. The owner is on the creation entry.
+    edits: Args = {}
+    if tags:
+        edits["tags"] = tags
+    if edits:
+        data.update_case(case["case_id"], **edits)
+        case = data.get_case(case["case_id"]) or case
+    return {
+        "success": True,
+        "case_id": case.get("case_id"),
+        "title": case.get("title"),
+        "status": case.get("status"),
+        "finding_count": len(ids),
+    }
+
+
+def update_case(
+    *,
+    case_id: str,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
+    status: Optional[CaseStatus] = None,
+    priority: Optional[str] = None,
+    assignee: Optional[str] = None,
+    add_note: Optional[str] = None,
+) -> Args:
+    if refusal := permission_refusal("cases.write"):
+        return refusal
+    status = status or None  # blank is no change
+    if status is not None:
+        _check_status(status)
+    from core.time import utcnow
+
+    data = _data()
+    case = data.get_case(case_id)
+    if not case:
+        return {"error": f"Case {case_id} not found"}
+    change = status_change(case.get("status"), status)
+    # Before anything is written, so a held close leaves the case as it was.
+    if change is StatusChange.CLOSE and (
+        refusal := held_close(
+            case_id,
+            # A raise in the same call counts; unrated stays unrated (#5770).
+            priority=lambda: _closing_priority(case.get("priority"), priority),
+        )
+    ):
+        return refusal
+    # A run under a cap may not lower a case above it, or unrated, to it or under.
+    if priority and (refusal := _lowering_refused(case.get("priority"), priority)):
+        return refusal
+
+    updates: Args = {}
+    if title:
+        updates["title"] = title
+        # Marked only when a principal stands behind the call (chat, /mcp): a run's
+        # own agent renaming the case must not hold off the run's retitle.
+        if current_caller() and (edited := title_edited_activities(case, title)):
+            updates["activities"] = edited
+    if description:
+        updates["description"] = description
+    if status is not None:
+        updates["status"] = status
+    if priority:
+        updates["priority"] = priority
+    if assignee is not None:
+        # Blank unassigns; re-sending the stored value keeps it.
+        stored_owner = case.get("assignee")
+        updates["assignee"], refusal = _resolve_assignee(assignee, current=stored_owner)
+        if refusal:
+            return refusal
+        new_owner = updates["assignee"]
+        if assignee_needs_assign(stored_owner, new_owner, actor()):
+            if refusal := permission_refusal("cases.assign"):
+                return refusal
+        if named := newly_set_owner(stored_owner, new_owner):
+            try:
+                with service_session() as session:
+                    require_owner_can_write(session, named)
+                    require_case_owner_on_team(session, case, named, case_id)
+                    require_owner_reads(session, case, named)
+            except (OwnerCannotWrite, OwnerOffTeam, OwnerNotReader) as exc:
+                return {"error": exc.message, "code": exc.code}
+    if add_note:
+        notes = list(case.get("notes") or [])
+        notes.append({"timestamp": utcnow().isoformat() + "Z", "content": add_note})
+        updates["notes"] = notes
+
+    # Open work keeps a current owner or none, refused before anything is
+    # written. Demo mode has no accounts to judge against.
+    from core.cases.assignee import OwnerNotCurrent, require_current_owner
+
+    owner = updates["assignee"] if "assignee" in updates else case.get("assignee")
+    if data.is_using_database():
+        try:
+            with service_session() as session:
+                require_current_owner(
+                    session,
+                    owner,
+                    is_open=updates.get("status", case.get("status")) != CLOSED,
+                )
+        except OwnerNotCurrent as exc:
+            return {"error": exc.message, "code": exc.code}
+
+    # The write and a close share one session, so a refused close leaves the
+    # case as it was. A write with no close owns its own session.
+    with service_session() if change else nullcontext() as session:
+        if not data.update_case(case_id, session=session, **updates):
+            return {"error": "Failed to update case"}
+        if change:
+            record_status_change(
+                session,
+                case_id,
+                change,
+                closed_by=actor(),
+                by_model=change is StatusChange.CLOSE,
+                take_ownership=assignee is None,
+            )
+    return {"success": True, "case_id": case_id}
+
+
+# Restricting a case and removing readers (#4358). Both narrow, so any caller
+# holding cases.write may; widening (adding a reader, lifting) is a person's own
+# act in the console and is refused here by case_readers itself. A case the
+# caller can't read is not found.
+PERSON_IN_CONSOLE = "A person must do this in the console"
+
+
+def _restricter(session: Any) -> Any:
+    """Never a person acting directly. A chat turn or run acts for its bound person
+    (none when unattended); an MCP caller for its credential's person, or as
+    itself when that is a service account."""
+    from core.auth import principals
+    from core.cases.agent_closure import principal_for_username
+    from core.cases.case_readers import Restricter
+    from core.integrations.mcp.surface import current_caller
+    from core.storage.models import Principal
+
+    claims = current_claims()
+    if claims is not None:
+        return Restricter(principal_id=None, for_person=claims.person_id)
+    caller = current_caller()
+    principal = principal_for_username(session, caller) if caller else None
+    row = session.get(Principal, principal) if principal else None
+    if row is not None and row.kind == principals.SERVICE_ACCOUNT:
+        return Restricter(principal_id=principal, service_account=True)
+    return Restricter(principal_id=None, for_person=principal)
+
+
+def _named(session: Any, names: Optional[list]) -> Optional[list]:
+    """Principal ids for usernames or ids; one that names nobody is passed on as
+    sent, for case_readers to refuse."""
+    from core.cases.agent_closure import principal_for_username
+    from core.storage.models import Principal
+
+    if names is None:
+        return None
+    ids = []
+    for name in names:
+        text = str(name or "").strip()
+        if text and session.get(Principal, text) is None:
+            text = principal_for_username(session, text) or text
+        ids.append(text)
+    return ids
+
+
+def _change_readers(case_id: str, change: Callable[[Any, Any, Any], Any]) -> Args:
+    from core.auth.permissions import may_read_case
+    from core.cases.case_readers import ReadersRefused
+    from core.storage.models import Case
+
+    if not _data().is_using_database():
+        return {"error": "Demo cases can't be restricted"}
+    try:
+        with service_session() as session:
+            case = session.get(Case, case_id, with_for_update=True)
+            if case is None or not may_read_case(case):
+                return {"error": f"Case {case_id} not found"}
+            readers = change(session, case, _restricter(session))
+            teams = list(case.reader_team_ids or [])
+    except ReadersRefused as exc:
+        # Chat and MCP have no direct person: say where it can be done.
+        message = exc.message
+        if message.startswith("A person must do this"):
+            message = message.replace("A person must do this", PERSON_IN_CONSOLE, 1)
+        return {"error": message, "code": exc.code}
+    return {
+        "success": True,
+        "case_id": case_id,
+        "readers": readers,
+        "reader_teams": teams,
+    }
+
+
+def restrict_case(
+    *, case_id: str, readers: Optional[list] = None, reader_teams: Optional[list] = None
+) -> Args:
+    if refusal := permission_refusal("cases.write"):
+        return refusal
+    from core.cases import case_readers
+
+    def change(session: Any, case: Any, actor: Any) -> Any:
+        # An unattended run names nobody of its own: only the defaults, then removals.
+        if readers is not None and actor.principal_id is None and not actor.for_person:
+            raise case_readers.ReadersRefused(
+                "A run no person started names no reader: restrict without a "
+                "list (the owner and task assignees), then remove names"
+            )
+        return case_readers.restrict(
+            session, case, _named(session, readers), actor, reader_teams
+        )
+
+    return _change_readers(case_id, change)
+
+
+def change_case_readers(
+    *,
+    case_id: str,
+    remove: Optional[list] = None,
+    add: Optional[list] = None,
+    remove_teams: Optional[list] = None,
+    add_teams: Optional[list] = None,
+) -> Args:
+    if refusal := permission_refusal("cases.write"):
+        return refusal
+    from core.cases import case_readers
+
+    return _change_readers(
+        case_id,
+        lambda session, case, actor: case_readers.change_readers(
+            session,
+            case,
+            actor,
+            add=_named(session, add) or (),
+            remove=_named(session, remove) or (),
+            add_teams=add_teams or (),
+            remove_teams=remove_teams or (),
+        ),
+    )
+
+
+# One read-only bash command over a case's view, run in the agent-shell sidecar
+# (#4199). Named for its lead verb: attribution.effectful reads it as a read.
+# A non-zero exit is an answer; a sidecar that is down or a command past its
+# limit is unavailable, which a run records as a visibility gap.
+async def _read_case_shell(args: Args) -> Args:
+    import base64
+
+    import httpx
+
+    from core.cases.case_view import render_case_view, shell_address, shell_token
+    from core.memory.recall import _run_case
+
+    command = str(args.get("command") or "")
+    if not command.strip():
+        raise MCPFailure("invalid_args", "read_case_shell needs a command")
+    # A run started on a case reads it without retyping its id (#5708).
+    own_case = await asyncio.to_thread(_run_case, current_claims())
+    case_id = str(args.get("case_id") or "").strip() or own_case or ""
+    if not case_id:
+        raise MCPFailure(
+            "invalid_args",
+            "read_case_shell needs a case_id: this run isn't tied to a case",
+        )
+    socket, url = shell_address()
+    if not socket and not url:
+        raise MCPFailure(
+            "unavailable", "no case shell is configured on this deployment"
+        )
+    view = await render_case_view(case_id)
+    if view is None:
+        # An id that exists is always honoured; a wrong one names the run's case.
+        hint = f"; this run's case is {own_case}" if own_case else ""
+        raise MCPFailure("invalid_args", f"case {case_id} not found{hint}")
+    transport = httpx.AsyncHTTPTransport(uds=socket) if socket else None
+    token = shell_token()
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=url or "http://shell",
+            timeout=httpx.Timeout(None, connect=5.0),
+            headers={"Authorization": f"Bearer {token}"} if token else None,
+        ) as client:
+            response = await client.post(
+                "/run",
+                json={"command": command, "view": base64.b64encode(view).decode()},
+            )
+    except httpx.HTTPError as exc:
+        raise MCPFailure(
+            "unavailable", f"the case shell could not be reached: {exc}"
+        ) from None
+    answer = (
+        response.json()
+        if response.headers.get("content-type", "").startswith("application/json")
+        else {}
+    )
+    if response.status_code == 400:
+        raise MCPFailure("invalid_args", str(answer.get("error") or response.text))
+    if response.status_code == 401:
+        raise MCPFailure(
+            "unavailable",
+            (
+                "the case shell refused this backend's SHELL_TOKEN"
+                if token
+                else "the case shell requires a bearer and this backend has no SHELL_TOKEN"
+            ),
+        )
+    if response.status_code != 200:
+        raise MCPFailure(
+            "unavailable",
+            f"the case shell answered {response.status_code}: {answer.get('error') or response.text[:300]}",
+        )
+    if answer.get("timed_out"):
+        raise MCPFailure(
+            "unavailable",
+            f"the command passed its {answer.get('timeout_ms')} ms limit and was killed",
+        )
+    return {
+        "case_id": case_id,
+        "exit_code": answer.get("exit_code"),
+        "stdout": answer.get("stdout", ""),
+        "stderr": answer.get("stderr", ""),
+        # Cut by the shell, so nothing downstream cuts it again unannounced.
+        "truncated": bool(answer.get("truncated")),
+        # The full length of stdout, so the agent knows how much a tail -c has left.
+        "stdout_bytes": answer.get("stdout_bytes"),
+    }
+
+
+def add_finding_to_case(*, case_id: str, finding_id: str) -> Args:
+    if refusal := permission_refusal("cases.write"):
+        return refusal
+    from core.cases import case_journal_service
+
+    linked = case_journal_service.link_finding(_data(), case_id, finding_id)
+    if linked is None:
+        return {"error": f"Failed to add {finding_id} to {case_id}"}
+    return {
+        "success": True,
+        "message": (
+            f"Added {finding_id} to {case_id}"
+            if linked
+            else f"{finding_id} was already on {case_id}"
+        ),
+    }
+
+
+def add_resolution_step(
+    *,
+    case_id: str,
+    description: str,
+    action_taken: str,
+    result: Optional[str] = None,
+) -> Args:
+    if refusal := permission_refusal("cases.write"):
+        return refusal
+    from core.cases import case_journal_service
+
+    step = case_journal_service.append_resolution_step(
+        _data(),
+        case_id,
+        description=description,
+        action_taken=action_taken,
+        result=result,
+    )
+    if step is None:
+        return {"error": f"Failed to add resolution step to {case_id}"}
+    return {
+        "success": True,
+        "message": f"Added resolution step to {case_id}",
+        "step": step,
+    }
+
+
+def get_technique_rollup(
+    *, min_confidence: float = 0.0, time_range: str = "all"
+) -> Args:
+    from core.threat_intel.occurrence_rollup import occurrence_rollup
+
+    return occurrence_rollup(
+        min_confidence=min_confidence,
+        time_range=time_range,
+        service=_data(),
+    )
+
+
+async def list_completed_hunts(*, start: str, end: str, limit: int = 200) -> Any:
+    return await pack_completed_hunts(start=start, end=end, limit=limit)
+
+
+# A whole replay carries two digests per decision and ran to ~450,000 characters,
+# which the tool result cap truncated to nothing useful. The tool answers a
+# bounded summary of a step or range instead: no digests, the latest steps when
+# none is asked for, and a hard ceiling on the text either way.
+REPLAY_MAX_STEPS = 5
+REPLAY_MAX_RECALLED = 5
+REPLAY_NOTE_CHARS = 200
+REPLAY_MAX_CHARS = 8_000
+
+
+def _step(value: Any, name: str) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise MCPFailure(
+            "invalid_args", f"replay_hunt {name} must be a whole step number"
+        ) from None
+
+
+def _clip(text: Any, limit: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _replay_summary(report: Args, first: Optional[int], last: Optional[int]) -> Args:
+    decisions = [d for d in report.get("decisions") or [] if isinstance(d, dict)]
+    if first is None and last is None:
+        picked = decisions[-REPLAY_MAX_STEPS:]
+        window = "latest steps"
+    else:
+        lo = first if first is not None else 0
+        picked = [
+            d
+            for d in decisions
+            if lo
+            <= int(d.get("iteration") or 0)
+            <= (last if last is not None else 10**9)
+        ]
+        window = f"steps {lo} to {last if last is not None else 'the end'}"
+    omitted = max(len(picked) - REPLAY_MAX_STEPS, 0)
+    picked = picked[:REPLAY_MAX_STEPS]
+    steps = [
+        {
+            "step": d.get("iteration"),
+            "decision_id": d.get("decision_id"),
+            "action": d.get("action"),
+            "target": d.get("target"),
+            "cost_usd": d.get("cost_usd"),
+            "reproduced": d.get("mismatch") is None,
+            "mismatch": _clip(d.get("mismatch"), REPLAY_NOTE_CHARS) or None,
+            "exact": d.get("exact"),
+        }
+        for d in picked
+    ]
+    recalled = [str(n) for n in report.get("recalled") or []]
+    summary: Args = {
+        "hunt_id": report.get("hunt_id"),
+        "window": window,
+        "steps_in_run": len(decisions),
+        "steps": steps,
+        "recalled": [
+            _clip(n, REPLAY_NOTE_CHARS) for n in recalled[:REPLAY_MAX_RECALLED]
+        ],
+    }
+    if omitted:
+        summary["omitted_steps"] = (
+            f"{omitted} more steps matched; ask for a narrower step or range"
+        )
+    if len(recalled) > REPLAY_MAX_RECALLED:
+        summary["omitted_recalled"] = len(recalled) - REPLAY_MAX_RECALLED
+    # Shed from the oldest end until it fits, saying so rather than cutting a row.
+    while len(json.dumps(summary, default=str)) > REPLAY_MAX_CHARS and summary["steps"]:
+        summary["steps"] = summary["steps"][1:]
+        summary["omitted_steps"] = (
+            "output limit reached; ask for a narrower step or range"
+        )
+    return summary
+
+
+# None from the read is "nothing to replay"; a model needs a body, not null.
+async def replay_hunt(
+    *,
+    run_id: str,
+    decision_id: Optional[str] = None,
+    step: Any = None,
+    from_step: Any = None,
+    to_step: Any = None,
+) -> Any:
+    if not run_id:
+        raise MCPFailure(
+            "invalid_args", "replay_hunt is missing a required argument: run_id"
+        )
+    first, last = _step(from_step, "from_step"), _step(to_step, "to_step")
+    only = _step(step, "step")
+    if only is not None:
+        first = last = only
+    # agent-serve answers any run id, so a run on a case the caller can't read
+    # (#4359) is refused here, worded as one with nothing to replay.
+    if await asyncio.to_thread(run_unreadable, str(run_id)):
+        report = None
+    else:
+        report = await read_replay(str(run_id), decision_id or None)
+    if report is None:
+        return {"error": f"Nothing to replay for run {run_id}"}
+    return _replay_summary(report, first, last)
+
+
+_SECURITY_TOOLS = frozenset(
+    {
+        "analyze_coverage",
+        "search_detections",
+        "identify_gaps",
+        "get_coverage_stats",
+        "detection_metrics",
+        "emulate_next",
+        "get_detection_count",
+        "lint_detections",
+        "check_detection_candidate",
+        "save_detection_rule",
+        "detection_rule_exception",
+        "reconstruct_run",
+        "link_detection_rule",
+    }
+)
+
+
+def _decided(action: Any, verb: str) -> Args:
+    if action:
+        return asdict(action)
+    return {"error": f"Action not found or cannot be {verb}"}
+
+
+# The tool names a hash the way an analyst does. Feed rows store hash_*.
+_TOOL_HASH_TYPES = {"md5": "hash_md5", "sha1": "hash_sha1", "sha256": "hash_sha256"}
+
+
+# The local indicator database, fed by the threat-feed poller. A miss is returned
+# as a row: an indicator no feed knows is a finding, not an empty answer.
+def _indicator_lookup(args: Args) -> Any:
+    from core.threat_intel.threat_feed_service import lookup_indicators
+
+    values = args.get("values") or ([args["value"]] if args.get("value") else [])
+    if not values:
+        raise MCPFailure(
+            "invalid_args", "lookup_indicators is missing a required argument: values"
+        )
+
+    indicator_type = args.get("indicator_type", "ip")
+    hits = lookup_indicators(
+        _TOOL_HASH_TYPES.get(indicator_type, indicator_type),
+        [str(v) for v in values],
+    )
+    return [
+        {
+            **(hits.get(value) or {}),
+            # The row names the value as asked, not the feed's stored spelling.
+            "indicator_type": indicator_type,
+            "indicator_value": value,
+            "known": value in hits,
+        }
+        for value in values
+    ]
+
+
+# Recent feed rows through the coverage check (#905). Proposes; never hunts.
+def _propose_feed_hunts(args: Args) -> Any:
+    from core.threat_intel.threat_feed_service import (
+        RECENT_INDICATOR_LIMIT,
+        propose_hunts_from_recent_indicators,
+    )
+
+    try:
+        limit = int(args.get("limit", RECENT_INDICATOR_LIMIT))
+    except (TypeError, ValueError):
+        raise MCPFailure(
+            "invalid_args", f"limit must be an integer, got {args.get('limit')!r}"
+        ) from None
+    return propose_hunts_from_recent_indicators(limit=limit)
+
+
+_INTEL_TOOLS: Dict[str, Callable[[Args], Any]] = {
+    "lookup_indicators": _indicator_lookup,
+    "propose_feed_hunts": _propose_feed_hunts,
+}
+
+
+# Episodic memory (#732). One mapping and not a list of rows, so
+# tools_router._rows does not slice the Sightings, Verdicts and Gaps into rows of
+# their own and lose which list each came from. The import is deferred as the
+# other families' are: this module is imported to answer "is this a backend
+# tool", which must not drag a database session factory in behind it.
+def _recall(args: Args) -> Any:
+    from core.memory.recall import recall_entity
+
+    return recall_entity(args)
+
+
+# The run-start fact read on a run's trigger Entity Keys (#4742). The harness
+# calls it the way it calls Recall; it is in no catalogue, so no agent is offered
+# it. One mapping, for the same reason as _recall.
+async def _entity_facts(args: Args) -> Any:
+    from core.integrations import entity_facts
+
+    keys = args.get("entity_keys")
+    if not isinstance(keys, list):
+        raise MCPFailure("invalid_args", "entity_keys must be a list of Entity Keys")
+    case_id = args.get("case_id") or None
+    # declared_only (#5211): the applied site revision's rows alone; no source asked.
+    try:
+        held = await entity_facts.read_keys(
+            [str(k) for k in keys], case_id, args.get("declared_only") is True
+        )
+    except entity_facts.CaseUnreadable as exc:
+        raise MCPFailure("denied", str(exc)) from None
+    return held.journaled()
+
+
+# Report in, one of three answers out (#903). Reads only; never starts a hunt.
+def _check_hunt_coverage(args: Args) -> Any:
+    from core.memory.hunt_coverage import check_coverage
+
+    try:
+        return check_coverage(
+            report=args.get("report"),
+            entity_keys=args.get("entity_keys") or (),
+            techniques=args.get("techniques") or (),
+        )
+    except ValueError as exc:
+        raise MCPFailure("invalid_args", str(exc)) from None
+
+
+# Learning episodes (#906): a window over Distil markers, and a JSONL export of a
+# chosen subset. Mappings, for the same reason as _recall.
+def _list_learning_episodes(args: Args) -> Any:
+    from core.memory.learning_episodes import list_learning_episodes
+
+    return list_learning_episodes(args)
+
+
+def _export_learning_episodes(args: Args) -> Any:
+    from core.memory.learning_episodes import export_learning_episodes
+
+    return export_learning_episodes(args)
+
+
+_MEMORY_TOOLS: Dict[str, Callable[[Args], Any]] = {
+    RECALL_TOOL: _recall,
+    FACTS_TOOL: _entity_facts,
+    "check_hunt_coverage": _check_hunt_coverage,
+    "list_learning_episodes": _list_learning_episodes,
+    "export_learning_episodes": _export_learning_episodes,
+}
+
+
+def list_pending_approvals(**args: Any) -> Any:
+    from core.response.approval_service import screen_actions
+
+    limit = args.get("limit", 50)
+    actions = _approvals().list_pending_approvals()[:limit]
+    return [asdict(action) for action in screen_actions(actions)]
+
+
+# A containment is resolved, or its requested state read again, as it is read (#5059).
+async def get_approval_action(*, action_id: str) -> Args:
+    from core.response import containment
+    from core.response.approval_service import screen_action
+
+    action = await asyncio.to_thread(_approvals().get_action, action_id)
+    action = await containment.on_read(action, await containment.live_registry())
+    return _decided(screen_action(action), "read")
+
+
+# Chat and MCP do not approve. The row stays as it is; a person confirms it
+# on the Approvals screen. A run no person started passes permission_refusal,
+# and this does not add a second denial for that case.
+def approve_action(*, action_id: str) -> Args:
+    if refusal := permission_refusal(APPROVE_PERMISSION):
+        return refusal
+    from core.response.approval_service import may_decide
+
+    action = _approvals().get_action(action_id)
+    # One on a case the caller can't read is not found, as on the route (#4359).
+    if action is None or not may_decide(action):
+        return {"error": f"Action {action_id} was not found"}
+    return {
+        "action_id": action.action_id,
+        "status": action.status,
+        "message": "Confirm this action in Approvals. Chat cannot approve it.",
+    }
+
+
+async def reject_action(*, action_id: str, reason: str) -> Args:
+    from core.cases.agent_closure import acting_principal, actor
+    from core.response.approval_decisions import ActionNotFound, decide_reject
+    from core.response.approval_service import AlreadyDecided
+
+    if refusal := permission_refusal(APPROVE_PERMISSION):
+        return refusal
+    claims = current_claims()
+    # A run no person started holds no role, so it may withdraw only what its own
+    # run raised, never a decision that is waiting on someone else.
+    if claims is not None and not claims.username:
+        action = _approvals().get_action(action_id)
+        if action is None:
+            return {"error": f"Action {action_id} was not found"}
+        origin = action.workflow_run_id or (action.parameters or {}).get("run_id")
+        if not origin or origin != claims.run_id:
+            return {"error": f"Action {action_id} was not raised by this run"}
+    try:
+        decided = await decide_reject(
+            _approvals(), action_id, reason, actor(), acting_principal()
+        )
+    except ActionNotFound:
+        decided = None
+    except AlreadyDecided as e:
+        return {"error": str(e)}
+    return _decided(decided and decided[0], "rejected")
+
+
+def get_approval_stats(**_args: Any) -> Any:
+    return _approvals().get_stats()
+
+
+# Names executed by the function of the same name in this module. Looked up
+# when called, so the MCP wrappers and this door share that function.
+# get_case is not here: agents read a case through read_case_shell, and
+# get_case is kept only for the MCP tool that calls it.
+_OWNED = frozenset(
+    {
+        "list_findings",
+        "search_findings",
+        "get_findings_stats",
+        "get_finding",
+        "dismiss_finding",
+        "list_cases",
+        "create_case",
+        "add_finding_to_case",
+        "update_case",
+        "add_resolution_step",
+        "restrict_case",
+        "change_case_readers",
+        "get_technique_rollup",
+        "list_completed_hunts",
+        "replay_hunt",
+        "list_pending_approvals",
+        "get_approval_action",
+        "approve_action",
+        "reject_action",
+        "get_approval_stats",
+    }
+)
+
+# The owned tools that only read. Each is a plain function over blocking
+# database reads, and one slow read on the event loop holds every other
+# request on the worker, so these run in threads. The tools that write stay
+# on the loop: they are short, and what they start may need it.
+_READS = frozenset(
+    {
+        "list_findings",
+        "search_findings",
+        "get_findings_stats",
+        "get_finding",
+        "list_cases",
+        "get_technique_rollup",
+        "list_pending_approvals",
+        "get_approval_stats",
+    }
+)
+
+
+# Their own few threads, so a slow read that outlives its caller's timeout
+# holds one of these and its database connection, not a thread the rest of
+# the app shares. A read waiting for a free thread is dropped when its caller
+# gives up.
+_READ_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tool-read")
+
+
+async def _run_read(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(_READ_POOL, call)
+
+
+# Returns (result, handled). handled is False only when the name is no backend
+# tool at all, which is the caller's cue to try MCP.
+async def execute_backend_tool(
+    tool_name: str,
+    tool_input: Optional[Args],
+    registry: Optional["MCPRegistry"] = None,
+) -> Tuple[Any, bool]:
+    args = dict(tool_input or {})
+    # permission_refusal reads the permissions-module binding. A caller bound to
+    # nothing is refused.
+    permission = TOOL_PERMISSIONS.get(tool_name)
+    if permission and (refusal := permission_refusal(permission)):
+        return refusal, True
+
+    if tool_name == FIND_INTEGRATION_TOOLS and registry is not None:
+        from core.agents.integration_tools import find_integration_tools
+
+        return find_integration_tools(registry, **args), True
+
+    if tool_name == "read_case_shell":
+        return await _read_case_shell(args), True
+
+    if tool_name == SITE_PROPOSAL_TOOL:
+        from core.site_proposal import save_site_proposal
+
+        fields = ("files", "provenance", "questions")
+        saved = await save_site_proposal(
+            **{k: args.get(k) for k in fields}, registry=registry
+        )
+        return saved, True
+
+    if tool_name in _READS:
+        return await _run_read(globals()[tool_name], **args), True
+
+    if tool_name in _OWNED:
+        result = globals()[tool_name](**args)
+        if inspect.isawaitable(result):
+            result = await result
+        return result, True
+
+    if tool_name in _SECURITY_TOOLS:
+        from core.detections.tools import get_security_detection_tools
+
+        return await getattr(get_security_detection_tools(), tool_name)(**args), True
+
+    if tool_name in _INTEL_TOOLS:
+        return _INTEL_TOOLS[tool_name](args), True
+
+    if tool_name in _MEMORY_TOOLS:
+        result = _MEMORY_TOOLS[tool_name](args)
+        if inspect.isawaitable(result):
+            result = await result
+        return result, True
+
+    # Agent skills: read from disk, except those the scan holds, which read as
+    # absent so the agent cannot learn their content. The verdicts come from the
+    # database, hence off the event loop.
+    if tool_name == READ_SKILL_TOOL:
+        visible = await asyncio.to_thread(agent_skills)
+        return read_skill(args.get("name"), args.get("file"), skills=visible), True
+
+    return None, False

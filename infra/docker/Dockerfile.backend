@@ -1,0 +1,201 @@
+# docker/Dockerfile.backend
+# =============================================================================
+# Multi-stage build: React SPA → Python FastAPI backend
+#
+# Final image runs:  uvicorn services.api.main:app --host 0.0.0.0 --port 6987
+# Forwarded headers are not trusted unless VIGIL_TRUSTED_PROXIES names the
+# proxy. Do not add --forwarded-allow-ips=* : a direct client could then
+# choose the address anonymous rate-limit buckets use.
+# Serves static SPA at /app/clients/web/build  (via FastAPI StaticFiles mount)
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Stage 1: build the React frontend
+# ---------------------------------------------------------------------------
+# Pin to the build host's arch: the output is arch-independent static assets,
+# and Vite's bundler, Rolldown, is a native binary that we keep off QEMU
+# (cross-arch build), where esbuild, its predecessor, crashed (write EPIPE).
+# The Python version comes from .python-version, the repo's single pin. The
+# default below only applies to a bare `docker build` with no --build-arg; every
+# path that ships an image (docker-compose.yml, release.yml) passes the value
+# read from that file, so the images cannot drift from the venv and CI.
+ARG PYTHON_VERSION=3.12
+FROM --platform=$BUILDPLATFORM node:22-slim AS web-builder
+
+WORKDIR /build/web
+
+# Install deps before copying source so layer is cached on package.json changes
+COPY clients/web/package*.json ./
+RUN npm ci --prefer-offline
+
+COPY clients/web/ .
+# SocConsole imports this from the repo's docs tree, outside clients/web.
+# From /build/web/src/shell the relative path is /docs/design/...
+COPY docs/design/console/tokens/tokens.css /docs/design/console/tokens/tokens.css
+RUN npm run build
+# Output: /build/web/build
+
+# ---------------------------------------------------------------------------
+# Stage 2: install Python dependencies
+# (separate stage so dep layer is cached independently of app code)
+# ---------------------------------------------------------------------------
+FROM python:${PYTHON_VERSION}-slim AS python-deps
+
+WORKDIR /install
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.lock .
+RUN pip install --no-cache-dir --prefix=/install/deps -r requirements.lock
+
+# ---------------------------------------------------------------------------
+# Stage 3: SkillSpector, the skill scanner (core.skills.skill_scan)
+# ---------------------------------------------------------------------------
+# Its own venv, run as a separate program: it pulls LangChain, boto3 and
+# yara-python, which must not mix with the backend's pinned requirements. It is
+# not on PyPI, so it is installed from git at a pinned commit (2.12.0), its
+# dependencies held to skillspector-constraints.txt. git and
+# the compilers exist only in this stage; the venv alone is copied forward.
+# The venv is built at its final path so its scripts' shebangs stay valid.
+FROM python:${PYTHON_VERSION}-slim AS skillspector
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      git \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY infra/docker/skillspector-constraints.txt /tmp/skillspector-constraints.txt
+RUN python -m venv /opt/skillspector \
+    && /opt/skillspector/bin/pip install --no-cache-dir \
+      -c /tmp/skillspector-constraints.txt \
+      "git+https://github.com/NVIDIA/skillspector.git@c81615007d40e86051a302a3cf897f8a05264928"
+
+# ---------------------------------------------------------------------------
+# Stage 4: runtime image
+# ---------------------------------------------------------------------------
+FROM python:${PYTHON_VERSION}-slim AS runtime
+
+ARG VIGIL_VERSION=
+ARG TARGETARCH
+LABEL org.opencontainers.image.version="${VIGIL_VERSION}"
+
+# Runtime system deps only. git: detection rule sources are cloned at runtime.
+# No node and no MCP packages: MCP servers run in the MCP runner (#2303).
+# restic 0.19.1 is the CI pin. postgresql-client-16 lands in
+# /usr/lib/postgresql/16/bin, which is not on PATH; core.backup selects a
+# client whose major is at least 16 from there.
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      libpq5 curl git bzip2 ca-certificates gnupg; \
+    curl -fsSL -o /tmp/postgresql.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc; \
+    gpg --batch --yes --dearmor -o /usr/share/keyrings/postgresql.gpg /tmp/postgresql.asc; \
+    rm -f /tmp/postgresql.asc; \
+    . /etc/os-release; \
+    echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+      > /etc/apt/sources.list.d/pgdg.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends postgresql-client-16; \
+    arch="${TARGETARCH:-}"; \
+    if [ -z "$arch" ]; then \
+      case "$(uname -m)" in \
+        x86_64) arch=amd64 ;; \
+        aarch64) arch=arm64 ;; \
+        *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;; \
+      esac; \
+    fi; \
+    version=0.19.1; \
+    case "$arch" in \
+      amd64) sha=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c ;; \
+      arm64) sha=a5f64aaab53d51e311fa3829124c5b703f2d14cf187d8640b6be3b2b49376465 ;; \
+      *) echo "unsupported architecture ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/restic.bz2 \
+      "https://github.com/restic/restic/releases/download/v${version}/restic_${version}_linux_${arch}.bz2"; \
+    echo "${sha}  /tmp/restic.bz2" | sha256sum -c -; \
+    bunzip2 -f /tmp/restic.bz2; \
+    install -m 0755 /tmp/restic /usr/local/bin/restic; \
+    rm -f /tmp/restic; \
+    apt-get purge -y gnupg bzip2; \
+    apt-get autoremove -y; \
+    rm -rf /var/lib/apt/lists/*
+
+# OCR's English language data (core/documents/extract.py). LiteParse otherwise
+# fetches it on first use, which fails with no route out. Root-owned and outside
+# HOME, which a Helm pod may not share. tessdata_best pinned by commit and sha256.
+ENV TESSDATA_PREFIX=/usr/share/vigil/tessdata
+RUN set -eu; \
+    mkdir -p "$TESSDATA_PREFIX"; \
+    curl -fsSL -o "$TESSDATA_PREFIX/eng.traineddata" \
+      https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/e12c65a915945e4c28e237a9b52bc4a8f39a0cec/eng.traineddata; \
+    echo "8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba  $TESSDATA_PREFIX/eng.traineddata" | sha256sum -c -; \
+    chmod 0755 "$TESSDATA_PREFIX"; \
+    chmod 0644 "$TESSDATA_PREFIX/eng.traineddata"
+
+# Non-root user (matching UID/GID 1000 from podSecurityContext in Helm chart)
+RUN groupadd -g 1000 vigil && useradd -u 1000 -g 1000 -d /home/vigil -m -s /sbin/nologin vigil
+
+WORKDIR /app
+
+# Installed Python packages from the deps stage
+COPY --from=python-deps /install/deps /usr/local
+
+# The skill scanner's venv. Same base image and Python as the runtime, so its
+# interpreter symlink resolves here too.
+COPY --from=skillspector /opt/skillspector /opt/skillspector
+
+# Application source — copy each top-level package separately so
+# modifying one doesn't bust the cache for all the others.
+COPY --chown=vigil:vigil core/        ./core/
+COPY --chown=vigil:vigil services/    ./services/
+COPY --chown=vigil:vigil tools/       ./tools/
+# Schema SQL the process reads at runtime (adoption, the reference seeder).
+# Desktop packaging does not copy this tree out of the image.
+COPY --chown=vigil:vigil infra/database/init/ ./database/init/
+COPY --chown=vigil:vigil data/        ./data/
+COPY --chown=vigil:vigil VERSION      ./VERSION
+COPY --chown=vigil:vigil setup.cfg    ./setup.cfg
+# Declared intent. .dockerignore excludes *.md except this file.
+COPY --chown=vigil:vigil INTENT.md    ./INTENT.md
+COPY --chown=vigil:vigil mcp-config.json ./mcp-config.json
+# Operator password-reset link tool (docker exec deeptempo-backend python scripts/reset_password.py)
+COPY --chown=vigil:vigil scripts/reset_password.py ./scripts/reset_password.py
+
+# Built SPA — served by FastAPI StaticFiles (or nginx sidecar)
+COPY --from=web-builder --chown=vigil:vigil /build/web/build ./clients/web/build/
+
+# Writable dirs the app needs at runtime. Debian 13's useradd -m makes the home
+# 0700; start.sh's backup one-shots run as the host uid and must traverse it.
+RUN mkdir -p /app/data/investigations /home/vigil/.vigil /home/vigil/security-detections \
+        /var/lib/vigil-upgrade \
+    && chown -R vigil:vigil /app/data /home/vigil /var/lib/vigil-upgrade \
+    && chmod 0755 /home/vigil
+
+# core/version.py reads VERSION from disk. The COPY above already ships the repo
+# version; only an explicit --build-arg overrides it (an empty default keeps a
+# plain `docker compose build` from clobbering it).
+RUN if [ -n "${VIGIL_VERSION}" ]; then echo "${VIGIL_VERSION}" > /app/VERSION; fi
+
+USER vigil
+
+# The image ships the skill scanner, so scanning is on here; elsewhere the
+# setting defaults to off (core/config.py).
+ENV HOME=/home/vigil \
+    PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    PORT=6987 \
+    VIGIL_SKILL_SCANNER=/opt/skillspector/bin/skillspector
+
+EXPOSE 6987
+
+# Liveness by intent: /api/health is 200 whenever the process is up. Compose and
+# desktop startup wait on it, so readiness (/api/health/ready) would deadlock them.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD curl -fsS http://localhost:6987/api/health || exit 1
+
+CMD ["python", "-m", "uvicorn", "services.api.main:app", \
+     "--host", "0.0.0.0", "--port", "6987", \
+     "--workers", "2"]

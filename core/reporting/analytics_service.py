@@ -1,0 +1,1050 @@
+"""Analytics queries behind the /analytics endpoints.
+
+Aggregations over findings, cases, and LLM interaction logs. Callers pass the
+request-scoped ``Session``; nothing here commits — the unit of work owns that.
+"""
+
+import logging
+import math
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy import and_, func, literal, select, text
+from sqlalchemy.orm import Session, noload
+
+from core.auth.permissions import CaseReader, case_read_clause
+from core.cases.closure import closed_by_person, closure_says_real
+from core.llm.providers.registry import get_registry, infer_provider_type
+from core.storage.models import (
+    Case,
+    CaseClosureInfo,
+    Finding,
+    FindingMitrePrediction,
+    LLMInteractionLog,
+    WorkflowRun,
+)
+from core.threat_intel.mitre_lookup import get_time_range, resolve_technique
+
+logger = logging.getLogger(__name__)
+
+# Known-answer probes (#923) are the daemon testing itself, not activity in the
+# estate: out of the headline totals, the trend buckets and the severity,
+# entity and heatmap breakdowns, so those add up to the total. Left in the
+# per-source breakdown, so they stay visible there as what they are.
+_NOT_PROBE = Finding.data_source != "probe"
+
+
+def collect_insights_inputs(
+    db: Session, time_range: str
+) -> tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Collect the metrics + time_series inputs that the insights model needs."""
+    start_time, end_time = get_time_range(time_range)
+    period_duration = end_time - start_time
+    prev_start = start_time - period_duration
+    # The insights are cached for every caller, so they count open cases only:
+    # the read rule for a reader named on no restricted case (#4356).
+    readable = case_read_clause(CaseReader())
+    metrics = calculate_metrics(
+        db, start_time, end_time, prev_start, start_time, readable
+    )
+    time_series = get_time_series_data(db, start_time, end_time, time_range, readable)
+    return metrics, time_series
+
+
+def calculate_metrics(
+    db: Session,
+    start_time: datetime,
+    end_time: datetime,
+    prev_start: datetime,
+    prev_end: datetime,
+    readable=None,
+) -> Dict[str, Any]:
+    """Calculate key SOC metrics and their period-over-period changes.
+
+    Cases are those ``readable`` (the caller's read rule by default) admits;
+    ``restrictedNotCounted`` is how many it left out, over every case (#4356).
+    """
+    readable = case_read_clause() if readable is None else readable
+
+    # Current period metrics
+    total_findings = (
+        db.query(func.count(Finding.finding_id))
+        .filter(Finding.created_at.between(start_time, end_time), _NOT_PROBE)
+        .scalar()
+        or 0
+    )
+
+    total_cases = (
+        db.query(func.count(Case.case_id))
+        .filter(Case.created_at.between(start_time, end_time), readable)
+        .scalar()
+        or 0
+    )
+
+    # Get average response time (time from case creation to first analyst interaction)
+    avg_response_time_result = (
+        db.query(
+            func.avg(func.extract("epoch", Case.updated_at - Case.created_at) / 60)
+        )
+        .filter(
+            and_(
+                Case.created_at.between(start_time, end_time),
+                Case.status != "new",
+                readable,
+            )
+        )
+        .scalar()
+    )
+
+    avg_response_time = float(round(avg_response_time_result or 0, 1))
+
+    # Calculate false positive rate
+    total_closed = (
+        db.query(func.count(Case.case_id))
+        .filter(
+            and_(
+                Case.created_at.between(start_time, end_time),
+                Case.status == "closed",
+                readable,
+            )
+        )
+        .scalar()
+        or 0
+    )
+
+    false_positives = (
+        db.query(func.count(CaseClosureInfo.case_id))
+        .join(Case, Case.case_id == CaseClosureInfo.case_id)
+        .filter(
+            and_(
+                Case.created_at.between(start_time, end_time),
+                CaseClosureInfo.closure_category == "false_positive",
+                readable,
+            )
+        )
+        .scalar()
+        or 0
+    )
+
+    false_positive_rate = round(
+        (false_positives / total_closed * 100) if total_closed > 0 else 0, 1
+    )
+
+    # Previous period metrics for comparison
+    prev_total_findings = (
+        db.query(func.count(Finding.finding_id))
+        .filter(Finding.created_at.between(prev_start, prev_end), _NOT_PROBE)
+        .scalar()
+        or 0
+    )
+
+    prev_total_cases = (
+        db.query(func.count(Case.case_id))
+        .filter(Case.created_at.between(prev_start, prev_end), readable)
+        .scalar()
+        or 0
+    )
+
+    prev_avg_response_time_result = (
+        db.query(
+            func.avg(func.extract("epoch", Case.updated_at - Case.created_at) / 60)
+        )
+        .filter(
+            and_(
+                Case.created_at.between(prev_start, prev_end),
+                Case.status != "new",
+                readable,
+            )
+        )
+        .scalar()
+    )
+
+    # float() to match avg_response_time above — SQL AVG() returns Decimal, and
+    # subtracting a float from a Decimal (when the previous period has data but
+    # the current one doesn't) raises TypeError. This is why 7d 500s while 30d,
+    # whose previous window is usually empty, short-circuits the subtraction.
+    prev_avg_response_time = float(round(prev_avg_response_time_result or 0, 1))
+
+    prev_total_closed = (
+        db.query(func.count(Case.case_id))
+        .filter(
+            and_(
+                Case.created_at.between(prev_start, prev_end),
+                Case.status == "closed",
+                readable,
+            )
+        )
+        .scalar()
+        or 0
+    )
+
+    prev_false_positives = (
+        db.query(func.count(CaseClosureInfo.case_id))
+        .join(Case, Case.case_id == CaseClosureInfo.case_id)
+        .filter(
+            and_(
+                Case.created_at.between(prev_start, prev_end),
+                CaseClosureInfo.closure_category == "false_positive",
+                readable,
+            )
+        )
+        .scalar()
+        or 0
+    )
+
+    prev_false_positive_rate = round(
+        (
+            (prev_false_positives / prev_total_closed * 100)
+            if prev_total_closed > 0
+            else 0
+        ),
+        1,
+    )
+
+    # Calculate percentage changes
+    findings_change = round(
+        (
+            ((total_findings - prev_total_findings) / prev_total_findings * 100)
+            if prev_total_findings > 0
+            else 0
+        ),
+        1,
+    )
+
+    cases_change = round(
+        (
+            ((total_cases - prev_total_cases) / prev_total_cases * 100)
+            if prev_total_cases > 0
+            else 0
+        ),
+        1,
+    )
+
+    response_time_change = round(
+        (
+            (
+                (avg_response_time - prev_avg_response_time)
+                / prev_avg_response_time
+                * 100
+            )
+            if prev_avg_response_time > 0
+            else 0
+        ),
+        1,
+    )
+
+    false_positive_change = round(false_positive_rate - prev_false_positive_rate, 1)
+
+    return {
+        "totalFindings": total_findings,
+        "totalCases": total_cases,
+        "avgResponseTime": avg_response_time,
+        "falsePositiveRate": false_positive_rate,
+        "findingsChange": findings_change,
+        "casesChange": cases_change,
+        "responseTimeChange": response_time_change,
+        "falsePositiveChange": false_positive_change,
+        "restrictedNotCounted": db.query(func.count(Case.case_id))
+        .filter(~readable)
+        .scalar()
+        or 0,
+    }
+
+
+_BUCKET_COUNTS = {"24h": 24, "7d": 28}
+
+
+def get_time_series_data(
+    db: Session,
+    start_time: datetime,
+    end_time: datetime,
+    time_range: str,
+    readable=None,
+) -> List[Dict[str, Any]]:
+    """Get time series data for findings, cases (those ``readable`` admits, the
+    caller's read rule by default), and alerts."""
+    readable = case_read_clause() if readable is None else readable
+    bucket_count = _BUCKET_COUNTS.get(time_range, 30)
+    window = end_time - start_time
+
+    time_series = []
+    current_time = start_time
+
+    for i in range(1, bucket_count + 1):
+        bucket_end = start_time + window * i / bucket_count
+
+        findings_count = (
+            db.query(func.count(Finding.finding_id))
+            .filter(Finding.created_at.between(current_time, bucket_end), _NOT_PROBE)
+            .scalar()
+            or 0
+        )
+
+        cases_count = (
+            db.query(func.count(Case.case_id))
+            .filter(Case.created_at.between(current_time, bucket_end), readable)
+            .scalar()
+            or 0
+        )
+
+        # Alerts are high/critical severity findings
+        alerts_count = (
+            db.query(func.count(Finding.finding_id))
+            .filter(
+                and_(
+                    Finding.created_at.between(current_time, bucket_end),
+                    Finding.severity.in_(["high", "critical"]),
+                    _NOT_PROBE,
+                )
+            )
+            .scalar()
+            or 0
+        )
+
+        time_series.append(
+            {
+                "timestamp": current_time.isoformat(),
+                "findings": findings_count,
+                "cases": cases_count,
+                "alerts": alerts_count,
+            }
+        )
+
+        current_time = bucket_end
+
+    return time_series
+
+
+def get_severity_distribution(
+    db: Session, start_time: datetime, end_time: datetime
+) -> List[Dict[str, Any]]:
+    """Get distribution of findings by severity."""
+
+    severity_colors = {
+        "critical": "#d32f2f",
+        "high": "#f57c00",
+        "medium": "#fbc02d",
+        "low": "#388e3c",
+        "informational": "#757575",
+    }
+
+    severity_counts = (
+        db.query(Finding.severity, func.count(Finding.finding_id).label("count"))
+        .filter(Finding.created_at.between(start_time, end_time), _NOT_PROBE)
+        .group_by(Finding.severity)
+        .all()
+    )
+
+    return [
+        {
+            "name": severity.capitalize() if severity else "Unknown",
+            "value": count,
+            "color": severity_colors.get(severity, "#757575"),
+        }
+        for severity, count in severity_counts
+    ]
+
+
+def get_top_alert_sources(
+    db: Session, start_time: datetime, end_time: datetime, limit: int = 10
+) -> List[Dict[str, Any]]:
+    """Get top alert sources by finding count."""
+
+    top_sources = (
+        db.query(Finding.data_source, func.count(Finding.finding_id).label("count"))
+        .filter(Finding.created_at.between(start_time, end_time))
+        .group_by(Finding.data_source)
+        .order_by(func.count(Finding.finding_id).desc())
+        .limit(limit)
+        .all()
+    )
+
+    return [
+        {"name": source or "Unknown", "count": count} for source, count in top_sources
+    ]
+
+
+def get_affected_entities(
+    db: Session, start_time: datetime, end_time: datetime, limit: int = 15
+) -> List[Dict[str, Any]]:
+    """Get top affected entities/devices from findings."""
+
+    findings = (
+        db.query(Finding)
+        .options(noload(Finding.cases), noload(Finding.mitre_prediction_rows))
+        .filter(Finding.created_at.between(start_time, end_time), _NOT_PROBE)
+        .all()
+    )
+
+    entity_counts = {}
+    entity_severities = {}
+
+    for finding in findings:
+        if not finding.entity_context:
+            continue
+
+        # Extract entities from entity_context
+        entities = []
+        ctx = finding.entity_context
+
+        # Common entity types
+        if isinstance(ctx, dict):
+            # Network entities
+            for key in [
+                "hostname",
+                "host",
+                "device",
+                "src_ip",
+                "dst_ip",
+                "dest_ip",
+                "ip_address",
+                "src_host",
+                "dst_host",
+            ]:
+                if key in ctx and ctx[key]:
+                    value = ctx[key]
+                    if value and value != "null":  # Skip null values
+                        entities.append(str(value))
+
+            # User entities
+            for key in ["username", "user", "user_id", "account"]:
+                if key in ctx and ctx[key]:
+                    value = ctx[key]
+                    if value and value != "null":
+                        entities.append(str(value))
+
+        for entity in entities:
+            if entity not in entity_counts:
+                entity_counts[entity] = 0
+                entity_severities[entity] = {
+                    "critical": 0,
+                    "high": 0,
+                    "medium": 0,
+                    "low": 0,
+                }
+
+            entity_counts[entity] += 1
+            severity = finding.severity or "low"
+            if severity in entity_severities[entity]:
+                entity_severities[entity][severity] += 1
+
+    # Convert to list and sort by count
+    entities_list = [
+        {
+            "entity": entity,
+            "count": count,
+            "critical": entity_severities[entity]["critical"],
+            "high": entity_severities[entity]["high"],
+            "medium": entity_severities[entity]["medium"],
+            "low": entity_severities[entity]["low"],
+            "riskScore": (
+                entity_severities[entity]["critical"] * 10
+                + entity_severities[entity]["high"] * 5
+                + entity_severities[entity]["medium"] * 2
+                + entity_severities[entity]["low"]
+            ),
+        }
+        for entity, count in entity_counts.items()
+    ]
+
+    # Sort by risk score
+    entities_list.sort(key=lambda x: x["riskScore"], reverse=True)
+
+    return entities_list[:limit]
+
+
+def get_attack_time_heatmap(
+    db: Session, start_time: datetime, end_time: datetime
+) -> List[Dict[str, Any]]:
+    """Get attack time heatmap data (hour of day x day of week).
+
+    Binned in SQL on ``Finding.timestamp``. That column is nullable (LogLM
+    ingest leaves it NULL when a row has no event time), and an undated
+    finding has no hour or weekday to land in, so it is left out of the grid.
+    """
+
+    # isodow is Monday=1 .. Sunday=7; minus one (below) matches Python's
+    # weekday(). Plain dow would put Sunday at 0.
+    day_col = func.extract("isodow", Finding.timestamp).label("isodow")
+    hour_col = func.extract("hour", Finding.timestamp).label("hour")
+    rows = (
+        db.query(
+            day_col,
+            hour_col,
+            func.count().label("count"),
+            func.count().filter(Finding.severity == "critical").label("critical"),
+            func.count().filter(Finding.severity == "high").label("high"),
+        )
+        .filter(
+            Finding.created_at.between(start_time, end_time),
+            Finding.timestamp.isnot(None),
+            _NOT_PROBE,
+        )
+        .group_by(day_col, hour_col)
+        .all()
+    )
+
+    # Initialize heatmap grid (7 days x 24 hours)
+    heatmap = {}
+    for day in range(7):  # 0 = Monday, 6 = Sunday
+        for hour in range(24):
+            key = f"{day}:{hour}"
+            heatmap[key] = {"count": 0, "critical": 0, "high": 0}
+
+    # Populate heatmap
+    for row in rows:
+        key = f"{int(row.isodow) - 1}:{int(row.hour)}"
+        heatmap[key] = {"count": row.count, "critical": row.critical, "high": row.high}
+
+    # Convert to list format
+    heatmap_data = []
+    day_names = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ]
+
+    for day in range(7):
+        for hour in range(24):
+            key = f"{day}:{hour}"
+            heatmap_data.append(
+                {
+                    "day": day_names[day],
+                    "dayNum": day,
+                    "hour": hour,
+                    "count": heatmap[key]["count"],
+                    "critical": heatmap[key]["critical"],
+                    "high": heatmap[key]["high"],
+                    "intensity": heatmap[key]["count"],  # For heatmap color intensity
+                }
+            )
+
+    return heatmap_data
+
+
+def get_mitre_technique_distribution(
+    db: Session, start_time: datetime, end_time: datetime, limit: int = 10
+) -> List[Dict[str, Any]]:
+    """Get distribution of MITRE ATT&CK techniques from findings.
+
+    Counts child-table rows only. Nested / list-shaped JSONB maps were never a
+    findings column contract; numeric ``{key: confidence}`` values are what
+    create/update persist and what the backfill copies.
+    """
+
+    rows = (
+        db.query(
+            FindingMitrePrediction.technique_id,
+            func.count(FindingMitrePrediction.finding_id),
+        )
+        .join(Finding, Finding.finding_id == FindingMitrePrediction.finding_id)
+        .filter(Finding.created_at.between(start_time, end_time))
+        .group_by(FindingMitrePrediction.technique_id)
+        .order_by(func.count(FindingMitrePrediction.finding_id).desc())
+        .limit(limit)
+        .all()
+    )
+
+    techniques_list = []
+    for tech_id, count in rows:
+        resolved_id, name, tactic = resolve_technique(tech_id)
+        if not resolved_id:
+            continue
+        techniques_list.append(
+            {
+                "techniqueId": resolved_id,
+                "techniqueName": name,
+                "tactic": tactic,
+                "count": count,
+            }
+        )
+
+    return techniques_list
+
+
+def _cache_hit_rate(input_tokens: int, cache_read_tokens: int) -> float:
+    """Fraction of prompt-side tokens served from Anthropic's cache.
+
+    Denominator is `input_tokens + cache_read_tokens` — Anthropic reports
+    uncached input and cached reads as disjoint counters.
+    """
+    denom = input_tokens + cache_read_tokens
+    if denom <= 0:
+        return 0.0
+    return round(cache_read_tokens / denom, 4)
+
+
+# Rows stored as unpriced (#1115). ``sum`` skips them, so ``cost_usd`` beside
+# this is the total over priced calls only.
+_UNPRICED_CALLS = func.count(LLMInteractionLog.id).filter(
+    LLMInteractionLog.cost_usd.is_(None)
+)
+
+
+def _cost_totals(db: Session, base_filter) -> Dict[str, Any]:
+    row = (
+        db.query(
+            func.coalesce(func.sum(LLMInteractionLog.input_tokens), 0),
+            func.coalesce(func.sum(LLMInteractionLog.output_tokens), 0),
+            func.coalesce(func.sum(LLMInteractionLog.cache_read_tokens), 0),
+            func.coalesce(func.sum(LLMInteractionLog.cache_creation_tokens), 0),
+            func.coalesce(func.sum(LLMInteractionLog.cost_usd), 0),
+            func.count(LLMInteractionLog.id),
+            _UNPRICED_CALLS,
+        )
+        .filter(base_filter)
+        .one()
+    )
+
+    (
+        input_tokens,
+        output_tokens,
+        cache_read,
+        cache_creation,
+        cost_usd,
+        calls,
+        unpriced,
+    ) = row
+    return {
+        "calls": int(calls or 0),
+        "unpriced_calls": int(unpriced or 0),
+        "input_tokens": int(input_tokens or 0),
+        "output_tokens": int(output_tokens or 0),
+        "cache_read_tokens": int(cache_read or 0),
+        "cache_creation_tokens": int(cache_creation or 0),
+        "cost_usd": float(cost_usd or 0),
+        "cache_hit_rate": _cache_hit_rate(int(input_tokens or 0), int(cache_read or 0)),
+    }
+
+
+def _cost_group_by_model(db: Session, base_filter) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(
+            LLMInteractionLog.model,
+            func.count(LLMInteractionLog.id).label("calls"),
+            func.coalesce(func.sum(LLMInteractionLog.input_tokens), 0).label(
+                "input_tokens"
+            ),
+            func.coalesce(func.sum(LLMInteractionLog.output_tokens), 0).label(
+                "output_tokens"
+            ),
+            func.coalesce(func.sum(LLMInteractionLog.cache_read_tokens), 0).label(
+                "cache_read"
+            ),
+            func.coalesce(func.sum(LLMInteractionLog.cache_creation_tokens), 0).label(
+                "cache_creation"
+            ),
+            func.coalesce(func.sum(LLMInteractionLog.cost_usd), 0).label("cost_usd"),
+            _UNPRICED_CALLS.label("unpriced_calls"),
+        )
+        .filter(base_filter)
+        .group_by(LLMInteractionLog.model)
+        .order_by(func.sum(LLMInteractionLog.cost_usd).desc().nullslast())
+        .all()
+    )
+
+    # #184 Phase 3: surface pricing_source per row so the dashboard can
+    # badge "unknown" models — the gateway prices none of their calls — apart
+    # from "exact" rows. Provider is inferred from the model id since
+    # LLMInteractionLog doesn't carry provider_type.
+
+    registry = get_registry()
+    return [
+        {
+            "model": model or "unknown",
+            "provider_type": infer_provider_type(model or ""),
+            "pricing_source": registry.get_pricing_source(
+                model or "", infer_provider_type(model or "")
+            ),
+            "calls": int(calls or 0),
+            "unpriced_calls": int(unpriced or 0),
+            "input_tokens": int(input_tokens or 0),
+            "output_tokens": int(output_tokens or 0),
+            "cache_read_tokens": int(cache_read or 0),
+            "cache_creation_tokens": int(cache_creation or 0),
+            "cost_usd": float(cost_usd or 0),
+            "cache_hit_rate": _cache_hit_rate(
+                int(input_tokens or 0), int(cache_read or 0)
+            ),
+        }
+        for model, calls, input_tokens, output_tokens, cache_read, cache_creation, cost_usd, unpriced in rows
+    ]
+
+
+def get_cost_breakdown(db: Session, time_range: str) -> Dict[str, Any]:
+    """LLM cost + token breakdown for the window named by ``time_range``."""
+    start_time, end_time = get_time_range(time_range)
+    base_filter = and_(
+        LLMInteractionLog.created_at >= start_time,
+        LLMInteractionLog.created_at <= end_time,
+    )
+    return {
+        "totals": _cost_totals(db, base_filter),
+        "by_model": _cost_group_by_model(db, base_filter),
+    }
+
+
+# Agent agreement: the investigation's verdict scored against the closure.
+#
+# Each Case closed in the window, with the newest investigate-kind terminal of a
+# run started on it (trigger_context.case_id, not deleted) that carries a disposition and was
+# sealed at or before the close. ``closed_at`` is naive UTC and ``ts`` timestamptz,
+# so the close is cast rather than read in the server's zone. A run id that is not
+# a uuid has no ledger rows, and is cast to NULL rather than failing the query.
+# A Case opened from a re-check carries cases.recheck_mark and is left out.
+_CLOSURE_VERDICTS = text("""
+    SELECT ci.case_id, ci.closure_category, ci.close_channel,
+           ci.closed_at, ci.sampled_at, ci.evidence_opened,
+           t.run_id, t.workflow_id, t.disposition, t.confidence, t.step_score
+    FROM case_closure_info ci
+    JOIN cases c ON c.case_id = ci.case_id AND c.status = 'closed'
+    JOIN LATERAL (
+        SELECT r.run_id, r.workflow_id, r.step_score,
+               e.payload->>'disposition' AS disposition,
+               e.payload->>'confidence' AS confidence
+        FROM workflow_runs r
+        JOIN agent_events e
+          ON e.run_id = CAST(substring(r.run_id FROM
+                 '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+             ) AS uuid)
+        WHERE r.trigger_context->>'case_id' = ci.case_id
+          AND r.deleted_at IS NULL
+          AND e.kind = 'terminal'
+          AND e.run_kind = 'investigate'
+          AND coalesce(e.payload->>'disposition', '') <> ''
+          AND e.ts <= (ci.closed_at AT TIME ZONE 'UTC')
+        ORDER BY e.ts DESC, e.seq DESC
+        LIMIT 1
+    ) t ON true
+    WHERE c.recheck_mark IS NULL
+      AND (
+        (ci.closed_at >= :start AND ci.closed_at <= :end)
+        OR (ci.sampled_at >= :start AND ci.sampled_at <= :end)
+      )
+    """)
+
+# 95% two-sided Wilson interval. z is the standard normal 0.975 quantile.
+_WILSON_Z = 1.959963984540054
+
+# A blocked attempt is a real claim that was stopped, never a dismissal (#5365).
+_REAL = {"malicious", "suspicious", "blocked_attempt"}
+_NOT_REAL = {"benign", "false_positive"}
+_CONFIDENCES = ("low", "medium", "high")
+# Step-score bands as stored (core.response.step_confidence): "none" is no factors
+# in force; unknown, none and unscored are counted apart from the three bands.
+_STEP_BANDS = ("high", "medium", "low", "unknown", "none", "unscored")
+_SCORED_STEPS = ("dismissal", "blocked_attempt")
+
+
+def _band_split() -> Dict[str, Dict[str, Any]]:
+    return {band: {"agreed": 0, "disagreed": 0} for band in _STEP_BANDS}
+
+
+def _stored_band(score: Any) -> str:
+    """The band stored on the run's score, never recomputed from its value."""
+    if not isinstance(score, dict) or score.get("unscored") or not score.get("band"):
+        return "unscored"
+    band = score["band"]
+    return band if band in _STEP_BANDS[:-1] else "unknown"
+
+
+def _step_band(score: Any, disposition: str) -> Tuple[Optional[str], str]:
+    """(step, band) of a scored close; step is None when neither the score nor the
+    disposition names one."""
+    from core.workflows.run_bridge_router import CLOSES
+
+    step = score.get("step") if isinstance(score, dict) else None
+    if not step:
+        close = CLOSES.get(disposition)
+        if close is None:
+            return None, "unscored"
+        step = close[2]
+    return step, _stored_band(score)
+
+
+def _agreement_tally() -> Dict[str, Any]:
+    return {
+        "agreed": 0,
+        "disagreed": 0,
+        "agreement_rate": None,
+        # 95% Wilson range on agreed / (agreed + disagreed). The wilson_* pair
+        # below is the false-close range; the two are not interchangeable.
+        "agreement_wilson_low": None,
+        "agreement_wilson_high": None,
+        "abstained": 0,
+        "closed_without_determination": 0,
+        "closed_by_agent_alone": 0,
+        "agreed_unchecked": 0,
+        "draws": 0,
+        "answered": 0,
+        "false_closes": 0,
+        "false_close_rate": None,
+        "wilson_low": None,
+        "wilson_high": None,
+        "by_confidence": {
+            level: {"agreed": 0, "disagreed": 0}
+            for level in (*_CONFIDENCES, "unstated")
+        },
+        # Agreed and disagreed by the run's stored step and band; a close whose run
+        # names no step is no_step. Sums to agreed and disagreed above.
+        "by_step_score": {step: _band_split() for step in _SCORED_STEPS},
+        "no_step": {"agreed": 0, "disagreed": 0},
+    }
+
+
+def _wilson(successes: int, n: int) -> Optional[Tuple[float, float]]:
+    """95% Wilson low and high for ``successes`` out of ``n``, or None when ``n`` is 0."""
+    if n <= 0:
+        return None
+    z2 = _WILSON_Z * _WILSON_Z
+    p = successes / n
+    denom = 1 + z2 / n
+    center = (p + z2 / (2 * n)) / denom
+    margin = _WILSON_Z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / denom
+    low = min(1.0, max(0.0, center - margin))
+    high = min(1.0, max(0.0, center + margin))
+    return round(low, 4), round(high, 4)
+
+
+def _in_window(moment: Optional[datetime], start: datetime, end: datetime) -> bool:
+    return moment is not None and start <= moment <= end
+
+
+def _finish(tally: Dict[str, Any]) -> None:
+    """Fill the rates and the Wilson bounds from the counts."""
+    scored = tally["agreed"] + tally["disagreed"]
+    tally["agreement_rate"] = round(tally["agreed"] / scored, 4) if scored else None
+    spread = _wilson(tally["agreed"], scored)
+    if spread is not None:
+        tally["agreement_wilson_low"], tally["agreement_wilson_high"] = spread
+    answered = tally["answered"]
+    if answered:
+        tally["false_close_rate"] = round(tally["false_closes"] / answered, 4)
+        bounds = _wilson(tally["false_closes"], answered)
+        if bounds is not None:
+            tally["wilson_low"], tally["wilson_high"] = bounds
+    for bands in tally["by_step_score"].values():
+        for cell in bands.values():
+            n = cell["agreed"] + cell["disagreed"]
+            cell["rate"] = round(cell["agreed"] / n, 4) if n else None
+            span = _wilson(cell["agreed"], n) or (None, None)
+            cell["wilson_low"], cell["wilson_high"] = span
+
+
+def _run_models(db: Session, run_ids: set) -> Dict[str, str]:
+    """Each investigate run's model, by the rule the run judge reads; a run under
+    no model is left out."""
+    if not run_ids:
+        return {}
+    from core.supervisory.run_model import attributed, ledger_of, run_model
+
+    model, models = run_model(literal("investigate"), ledger_of(WorkflowRun.run_id))
+    rows = db.execute(
+        select(WorkflowRun.run_id, model, models).where(WorkflowRun.run_id.in_(run_ids))
+    )
+    return {
+        run_id: name for run_id, m, n in rows if (name := attributed(m, n)) is not None
+    }
+
+
+def get_agent_agreement(
+    db: Session, start_time: datetime, end_time: datetime
+) -> Dict[str, Any]:
+    # Shown to a person: closures of cases they may not read are not scored.
+    readable = case_read_clause()
+    return {
+        **agent_agreement(db, start_time, end_time, readable=readable),
+        "step_scores": step_score_tally(db, start_time, end_time, readable),
+    }
+
+
+def _after_hold() -> Dict[str, int]:
+    return {"open": 0, "not_real": 0, "real": 0, "no_determination": 0, "by_agent": 0}
+
+
+def step_score_tally(
+    db: Session, start_time: datetime, end_time: datetime, readable=None
+) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """Each workflow's scored steps in the window, from ``workflow_runs.step_score`` (#5276),
+    keyed by the stored step (a row without one is an older dismissal).
+
+    ``bands``: scored runs by stored band; ``none`` is no factors in force,
+    ``unscored`` a score that could not be worked out or carries no band. ``held_by_bar``
+    and ``passed_bar``: those a bar held, and those that closed past one.
+    ``held_by_cap``: those a priority cap held (#5770).
+    ``held_by_autonomy``: held by the tier, stop, the lock or a crown jewel.
+    ``after_hold``: how each kind of hold's cases stand now: still open, or
+    closed by a person as not real, real or neither, or closed by an agent.
+    """
+    query = (
+        select(
+            WorkflowRun.workflow_id,
+            WorkflowRun.step_score,
+            Case.status,
+            CaseClosureInfo.closure_category,
+            CaseClosureInfo.close_channel,
+        )
+        .join(Case, Case.case_id == WorkflowRun.trigger_context["case_id"].astext)
+        .outerjoin(CaseClosureInfo, CaseClosureInfo.case_id == Case.case_id)
+        .where(
+            WorkflowRun.step_score.isnot(None),
+            WorkflowRun.deleted_at.is_(None),
+            WorkflowRun.started_at >= start_time,
+            WorkflowRun.started_at <= end_time,
+        )
+    )
+    if readable is not None:
+        query = query.where(readable)
+    out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for workflow_id, score, status, category, channel in db.execute(query):
+        steps = out.setdefault(workflow_id, {})
+        tally = steps.setdefault(
+            score.get("step") or "dismissal",
+            {
+                "bands": {band: 0 for band in _STEP_BANDS},
+                "held_by_bar": 0,
+                "held_by_cap": 0,
+                "passed_bar": 0,
+                "held_by_autonomy": 0,
+                "after_hold": {
+                    "bar": _after_hold(),
+                    "cap": _after_hold(),
+                    "autonomy": _after_hold(),
+                },
+            },
+        )
+        tally["bands"][_stored_band(score)] += 1
+        check = score.get("check")
+        if check == "closed":
+            tally["passed_bar"] += score.get("bar") is not None
+            continue
+        kind = {"held_by_bar": "bar", "held_by_cap": "cap"}.get(check, "autonomy")
+        tally[f"held_by_{kind}"] += 1
+        if status != "closed":
+            key = "open"
+        elif not closed_by_person(channel):
+            key = "by_agent"
+        else:
+            real = closure_says_real(category)
+            key = (
+                "no_determination" if real is None else ("real" if real else "not_real")
+            )
+        tally["after_hold"][kind][key] += 1
+    return out
+
+
+def agent_agreement(
+    db: Session, start_time: datetime, end_time: datetime, readable=None
+) -> Dict[str, Any]:
+    """How often the investigation's verdict matched the closure, overall and per workflow.
+
+    Only closures of a Case with a dispositioned investigation count. A person's
+    closure is scored: agreed or disagreed when both sides took a side, abstained
+    when the agent said inconclusive or needs_review, closed without a
+    determination when the closure was neither resolved nor false_positive.
+    An agreement with ``evidence_opened`` false is ``agreed_unchecked`` and stays
+    out of ``agreed`` and out of the rate. A closure by the agent's own channel
+    is counted apart and never scored.
+
+    The sample is the same rows whose ``sampled_at`` falls in the window: draws,
+    how many a person answered, and false closes (an answered draw whose
+    disposition is not-real and whose closure says real). The rate and the Wilson
+    bounds are null when none are answered.
+
+    Each workflow's tally is also split ``by_model``, the model that ran the
+    investigation whose verdict is scored (:mod:`core.supervisory.run_model`);
+    ``unattributed`` counts its rows whose run used more than one model or none.
+    ``readable``, a read clause on cases, leaves out the closures it does not admit.
+    """
+    rows = list(db.execute(_CLOSURE_VERDICTS, {"start": start_time, "end": end_time}))
+    if readable is not None and rows:
+        kept = set(
+            db.scalars(
+                select(Case.case_id).where(
+                    Case.case_id.in_({row.case_id for row in rows}), readable
+                )
+            )
+        )
+        rows = [row for row in rows if row.case_id in kept]
+    run_models = _run_models(db, {row.run_id for row in rows})
+    overall = _agreement_tally()
+    by_workflow: Dict[str, Dict[str, Any]] = {}
+    # Per workflow: model id -> tally, and the rows under no model.
+    by_model: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    unattributed: Dict[str, int] = {}
+    for row in rows:
+        tallies = (overall, by_workflow.setdefault(row.workflow_id, _agreement_tally()))
+        models = by_model.setdefault(row.workflow_id, {})
+        model = run_models.get(row.run_id)
+        if model is None:
+            unattributed[row.workflow_id] = unattributed.get(row.workflow_id, 0) + 1
+        else:
+            tallies += (models.setdefault(model, _agreement_tally()),)
+        if _in_window(row.closed_at, start_time, end_time):
+            if not closed_by_person(row.close_channel):
+                key = "closed_by_agent_alone"
+            else:
+                disposition = (row.disposition or "").strip().lower()
+                closure = closure_says_real(row.closure_category)
+                if closure is None:
+                    key = "closed_without_determination"
+                elif disposition in _REAL or disposition in _NOT_REAL:
+                    agreed = (disposition in _REAL) == closure
+                    # An agreement the person did not open stays out of the rate.
+                    if agreed and row.evidence_opened is False:
+                        key = "agreed_unchecked"
+                    else:
+                        key = "agreed" if agreed else "disagreed"
+                else:
+                    key = "abstained"
+            level = row.confidence if row.confidence in _CONFIDENCES else "unstated"
+            step, band = _step_band(
+                row.step_score, (row.disposition or "").strip().lower()
+            )
+            for tally in tallies:
+                tally[key] += 1
+                if key in ("agreed", "disagreed"):
+                    tally["by_confidence"][level][key] += 1
+                    if step is None:
+                        tally["no_step"][key] += 1
+                    else:
+                        split = tally["by_step_score"]
+                        split.setdefault(step, _band_split())[band][key] += 1
+        if not _in_window(row.sampled_at, start_time, end_time):
+            continue
+        disposition = (row.disposition or "").strip().lower()
+        false_close = (
+            closed_by_person(row.close_channel)
+            and disposition in _NOT_REAL
+            and closure_says_real(row.closure_category) is True
+        )
+        for tally in tallies:
+            tally["draws"] += 1
+            if closed_by_person(row.close_channel):
+                tally["answered"] += 1
+                if false_close:
+                    tally["false_closes"] += 1
+    for tally in (overall, *by_workflow.values()):
+        _finish(tally)
+    for models in by_model.values():
+        for tally in models.values():
+            _finish(tally)
+    return {
+        "overall": overall,
+        "by_workflow": [
+            {
+                "workflow_id": workflow_id,
+                **tally,
+                "by_model": [
+                    {"model": model, **m}
+                    for model, m in sorted(by_model[workflow_id].items())
+                ],
+                "unattributed": unattributed.get(workflow_id, 0),
+            }
+            for workflow_id, tally in sorted(by_workflow.items())
+        ],
+    }

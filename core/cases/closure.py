@@ -1,0 +1,130 @@
+"""How a Case closes: the categories, and who did it.
+
+One module rather than a constant in each writer, because three of them close a
+Case — the HTTP close, the MCP tool, and the status edit the console actually
+uses — and episodic memory reads what all three wrote. A vocabulary spelled in
+four places is a vocabulary that disagrees with itself the first time one is
+edited.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Mapping, Sequence
+
+# No repo imports there, so no cycle back into memory.
+from core.memory.recall_contract import VerdictOutcome
+
+
+class ClosureCategory(str, Enum):
+    """What closing the Case determined.
+
+    ``UNSPECIFIED`` is the one that is not a determination. It exists because
+    the console closes a Case by setting its status and asks for no category,
+    and the alternative to recording that plainly is either dropping the close
+    from memory or picking a determination on the analyst's behalf. Recorded, it
+    reads as what it is — closed, no reason stated — and becomes an inconclusive
+    Verdict rather than a claim nobody made.
+    """
+
+    RESOLVED = "resolved"
+    FALSE_POSITIVE = "false_positive"
+    DUPLICATE = "duplicate"
+    UNABLE_TO_RESOLVE = "unable_to_resolve"
+    UNSPECIFIED = "unspecified"
+
+
+class FalsePositiveCause(str, Enum):
+    """Which kind of fix a false-positive determination is.
+
+    It refines a ``false_positive`` close and a noise mark. Absence is a null
+    column, not a member: ``not_given`` is not stored.
+    """
+
+    EXPECTED = "expected"
+    TOO_BROAD = "too_broad"
+    DATA = "data"
+    OTHER = "other"
+
+
+def false_positive_cause_value(value: str | None) -> str | None:
+    """The cause to store. ``None`` stays null; anything else must be in the set."""
+    if value is None:
+        return None
+    try:
+        return FalsePositiveCause(value.strip()).value
+    except ValueError:
+        raise ValueError(f"{value!r} is not a false-positive cause") from None
+
+
+class ClosedByKind(str, Enum):
+    """The Trust word a reader shows, and the kind a noise mark stores.
+
+    A closure does not store this word. It stores how the caller authenticated,
+    and Trust is derived from that: ``analyst`` only for a person on the
+    console cookie. Noise marking still writes the word itself; that path has
+    no session to derive from.
+    """
+
+    ANALYST = "analyst"
+    AGENT = "agent"
+
+
+# What each closure category concluded: the one mapping episodic memory writes
+# Verdicts from and agent agreement scores against. ``duplicate`` is absent on
+# purpose: a Case closed as a duplicate concluded nothing about the activity, it
+# said this record is the same record as another one. Writing an inconclusive
+# Verdict for it would put a claim in memory that nobody made, and writing a
+# proven one would count one determination twice.
+CLOSURE_OUTCOMES: Mapping[ClosureCategory, VerdictOutcome] = {
+    ClosureCategory.RESOLVED: VerdictOutcome.PROVEN,
+    ClosureCategory.FALSE_POSITIVE: VerdictOutcome.FALSE_POSITIVE,
+    ClosureCategory.UNABLE_TO_RESOLVE: VerdictOutcome.INCONCLUSIVE,
+    ClosureCategory.UNSPECIFIED: VerdictOutcome.INCONCLUSIVE,
+}
+
+# ``close_channel`` values. Trust is derived; the client cannot send either.
+CHANNEL_COOKIE = "cookie"
+CHANNEL_AGENT = "agent"
+# The channels that read as a person; the SQL filters match this same set.
+PERSON_CHANNELS = (CHANNEL_COOKIE,)
+
+
+def trust_word(channel: str | None) -> str:
+    """``analyst`` only when the close was a person's console cookie."""
+    if channel in PERSON_CHANNELS:
+        return ClosedByKind.ANALYST.value
+    return ClosedByKind.AGENT.value
+
+
+def closed_by_person(channel: str | None) -> bool:
+    """A person closed it; no closure row (``None``) counts as an agent close."""
+    return trust_word(channel) == ClosedByKind.ANALYST.value
+
+
+def closure_says_real(category: str | None) -> bool | None:
+    """Real or not by the closure vocabulary; None when it determined neither."""
+    try:
+        outcome = CLOSURE_OUTCOMES.get(ClosureCategory(category))
+    except ValueError:
+        return None
+    if outcome is VerdictOutcome.PROVEN:
+        return True
+    if outcome is VerdictOutcome.FALSE_POSITIVE:
+        return False
+    return None
+
+
+__all__: Sequence[str] = (
+    "CHANNEL_AGENT",
+    "CHANNEL_COOKIE",
+    "CLOSURE_OUTCOMES",
+    "ClosedByKind",
+    "ClosureCategory",
+    "FalsePositiveCause",
+    "PERSON_CHANNELS",
+    "closed_by_person",
+    "closure_says_real",
+    "false_positive_cause_value",
+    "trust_word",
+)

@@ -1,0 +1,160 @@
+# Test-only override for the Medic fault injectors (tests/medic_eval/inject/).
+# Never for installs.
+#
+# The stack the injectors break: the real backend, Postgres, upgrade, Redis,
+# soc-daemon, agent-serve and agent-worker, since the faults live in those
+# services (compose.v1.yml has a real backend only, compose.test.yml none).
+# Stand-ins: Bifrost, the backup, mcp-runner and the Elastic and Splunk the daemon polls.
+# Medic, its gateway and its Docker proxy join once the stack is up: Stack
+# runs scripts/medic/enable-compose.sh with this file as
+# VIGIL_MEDIC_COMPOSE_OVERRIDE, so they come from the shipped overlay and
+# `--profile medic`. Every verify still reads Vigil directly.
+# Auth is on (DEV_MODE off, the shipped CSRF): Stack.api signs in.
+#
+# Names and host ports are reset so it runs beside a developer's deeptempo-*
+# stack, under its own project (medic-eval-*). Written out per service:
+# merge keys drop !reset. Images are tagged <project>-<name>:local so a build never
+# replaces one a developer is running.
+services:
+  postgres:
+    container_name: !reset null
+    ports: !reset []
+  upgrade:
+    container_name: !reset null
+    image: ${COMPOSE_PROJECT_NAME:?}-backend:local
+  redis:
+    container_name: !reset null
+    ports: !reset []
+
+  backend:
+    container_name: !reset null
+    image: ${COMPOSE_PROJECT_NAME:?}-backend:local
+    pull_policy: never
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.backend
+    ports: !reset []
+    restart: "no"
+
+  # Medic: images are the ones enable-compose.sh builds (vigil-medic*:local).
+  medic:
+    container_name: !reset null
+  medic-gateway:
+    container_name: !reset null
+  medic-dockerproxy:
+    container_name: !reset null
+
+  soc-daemon:
+    container_name: !reset null
+    image: ${COMPOSE_PROJECT_NAME:?}-daemon:local
+    pull_policy: never
+    ports: !reset []
+    restart: "no"
+    environment:
+      # Empty is the I-5.a fault: the daemon then refuses every push with 503.
+      DAEMON_WEBHOOK_TOKEN: ${MEDIC_EVAL_WEBHOOK_TOKEN-}
+      # sitecustomize.py (below): SIGUSR1 fails the scheduler task (P-3.a).
+      # SIGUSR2 stalls that loop without failing the task (P-3.d).
+      PYTHONPATH: /app:/eval-site
+    volumes:
+      - ${MEDIC_EVAL_SITE:?}:/eval-site/sitecustomize.py:ro
+
+  # Drains the arq:llm queue the backend enqueues onto (L-2, L-5); it calls the
+  # bifrost stub. Shares the image `backend` builds.
+  llm-worker:
+    container_name: !reset null
+    image: ${COMPOSE_PROJECT_NAME:?}-backend:local
+    pull_policy: never
+    build: !reset null
+    restart: "no"
+
+  agent-serve:
+    container_name: !reset null
+    image: ${COMPOSE_PROJECT_NAME:?}-agent:local
+    pull_policy: never
+    restart: "no"
+    environment:
+      # Empty is the P-1.c fault; the backend keeps the real one.
+      AGENT_INTERNAL_TOKEN: ${MEDIC_EVAL_AGENT_TOKEN-}
+  agent-worker:
+    container_name: !reset null
+    image: ${COMPOSE_PROJECT_NAME:?}-agent:local
+    pull_policy: never
+    restart: "no"
+    environment:
+      AGENT_INTERNAL_TOKEN: ${MEDIC_EVAL_AGENT_TOKEN-}
+
+  # Builds the agent image the two above use; the backend depends on it.
+  agent-shell:
+    image: ${COMPOSE_PROJECT_NAME:?}-agent:local
+
+  # The token one-shots only need a shell and Python.
+  mcp-runner-token:
+    image: python:3.12-slim
+    pull_policy: missing
+    build: !reset null
+  metrics-token:
+    image: python:3.12-slim
+    pull_policy: missing
+
+  mcp-runner:
+    image: python:3.12-slim
+    pull_policy: missing
+    container_name: !reset null
+    entrypoint: !override ["sleep", "infinity"]
+    environment: !reset {}
+    volumes: !reset []
+    depends_on: !reset {}
+    restart: "no"
+
+  backup-pre-upgrade:
+    image: python:3.12-slim
+    build: !reset null
+    container_name: !reset null
+    entrypoint: !override ["true"]
+    command: !reset null
+    volumes: !reset []
+    environment: !reset {}
+    depends_on: !reset {}
+
+  bifrost:
+    image: python:3.12-slim
+    build: !reset null
+    container_name: !reset null
+    ports: !reset []
+    depends_on: !reset {}
+    extra_hosts: !reset []
+    entrypoint: !reset null
+    command: !override ["python", "/stub/stub.py"]
+    volumes: !override ["${MEDIC_EVAL_STUB_DIR:?}/stub.py:/stub/stub.py:ro"]
+    healthcheck: !override {test: ["CMD", "python", "-c", "0"], interval: 5s}
+    restart: "no"
+    environment: !override
+      STUB_ROLE: bifrost
+
+  # The Elastic the daemon polls (I-3): no alerts unless a cell writes
+  # /tmp/elastic-hits.json, and it logs every request.
+  siem-stub:
+    image: python:3.12-slim
+    pull_policy: missing
+    command: ["python", "/stub/stub.py"]
+    volumes: ["${MEDIC_EVAL_STUB_DIR:?}/stub.py:/stub/stub.py:ro"]
+    environment:
+      STUB_ROLE: elastic
+    healthcheck: {test: ["CMD", "python", "-c", "0"], interval: 5s}
+    restart: "no"
+    networks:
+      - deeptempo-network
+
+  # The Splunk the daemon polls (I-1.g): it logs in and fails every search.
+  splunk-stub:
+    image: python:3.12-slim
+    pull_policy: missing
+    command: ["python", "/stub/stub.py"]
+    volumes: ["${MEDIC_EVAL_STUB_DIR:?}/stub.py:/stub/stub.py:ro"]
+    environment:
+      STUB_ROLE: splunk
+    healthcheck: {test: ["CMD", "python", "-c", "0"], interval: 5s}
+    restart: "no"
+    networks:
+      - deeptempo-network

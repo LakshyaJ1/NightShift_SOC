@@ -1,0 +1,14 @@
+{
+  "name": "nightshift-intel",
+  "version": "1.0.0",
+  "description": "Nightshift threat-intel receiver (plain JS, static IntelService) hosted by Graftcode Gateway",
+  "main": "index.js",
+  "type": "commonjs",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node test.js"
+  }
+}

@@ -1,0 +1,404 @@
+name: Medic
+
+# Medic (System Watcher) has its own lock and its own gates, so it has its own
+# workflow rather than steps in ci-cd.yml. Path-filtered: a PR that doesn't
+# touch Medic doesn't pay for it. No repository condition: nothing here needs a
+# secret, so it runs on forks as well.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "services/medic/**"
+      - "infra/docker/Dockerfile.medic"
+      - "services/medic_gateway/**"
+      - "infra/docker/Dockerfile.medic-gateway"
+      - "services/medic_dockerproxy/**"
+      - "infra/docker/Dockerfile.medic-dockerproxy"
+      - ".importlinter"
+      - ".dockerignore"
+      - ".github/workflows/medic.yml"
+      - "scripts/medic/**"
+      - "start.sh"
+      - "shutdown_all.sh"
+      - "scripts/lib.sh"
+      - "infra/docker/docker-compose.yml"
+      - "infra/docker/medic/**"
+      - "tests/medic_compose/**"
+  pull_request:
+    paths:
+      - "services/medic/**"
+      - "infra/docker/Dockerfile.medic"
+      - "services/medic_gateway/**"
+      - "infra/docker/Dockerfile.medic-gateway"
+      - "services/medic_dockerproxy/**"
+      - "infra/docker/Dockerfile.medic-dockerproxy"
+      - ".importlinter"
+      - ".dockerignore"
+      - ".github/workflows/medic.yml"
+      - "scripts/medic/**"
+      - "start.sh"
+      - "shutdown_all.sh"
+      - "scripts/lib.sh"
+      - "infra/docker/docker-compose.yml"
+      - "infra/docker/medic/**"
+      - "tests/medic_compose/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UV_PROJECT_ENVIRONMENT: ../../.venv
+
+jobs:
+  # Medic's lint and its import fence (A3-1).
+  medic-contracts:
+    name: Medic contracts
+    runs-on: ubuntu-latest
+    steps:
+      # Full history: the pack diff needs the medic-core-v* tags and the merge base.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.7"
+
+      # uv picks Python 3.12 from services/medic/pyproject.toml's requires-python.
+      - name: Install Medic's locked dependencies
+        run: uv sync --project services/medic --frozen
+
+      - name: Ruff
+        run: |
+          uv run --project services/medic --frozen ruff check services/medic
+          uv run --project services/medic --frozen ruff format --check services/medic
+
+      # The whole .importlinter file, not only Medic's contract: it is one
+      # command and the others are cheap.
+      - name: Import fence
+        run: uv run --project services/medic --frozen lint-imports
+
+      # Shipped Medic content never sends the operator to the vendor or to an
+      # evidence report (#3919); medic-core 0.4.0 did and nothing caught it.
+      - name: Copy check
+        run: uv run --project services/medic --frozen python -m services.medic.packs.copy_check
+
+      # What a medic-core change does and the version bump it needs (F5), against
+      # the last medic-core-v* tag or, before the first tag, the merge base. The
+      # report goes to the job summary (a fork PR's token can't comment); the step
+      # fails when pack.yaml's version is below the bump.
+      - name: Pack diff
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          pack=services/medic/packs/medic-core
+          tag=$(git tag --list 'medic-core-v*' --sort=-v:refname | sed -n 1p)
+          ref=${tag:-$(git merge-base "origin/$BASE_REF" HEAD)}
+          mkdir -p "$RUNNER_TEMP/base"
+          git archive "$ref" "$pack" | tar -x -C "$RUNNER_TEMP/base"
+          set +e
+          uv run --project services/medic --frozen python -m services.medic.packs.diff \
+            "$RUNNER_TEMP/base/$pack" "$pack" >"$RUNNER_TEMP/pack-diff.md"
+          code=$?
+          set -e
+          {
+            echo "Baseline: \`${tag:-merge base}\` (\`$ref\`)"
+            echo
+            cat "$RUNNER_TEMP/pack-diff.md"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+
+  medic-image:
+    name: Medic image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: infra/docker/Dockerfile.medic
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Medic image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: infra/docker/Dockerfile.medic
+          push: false
+          load: true
+          tags: vigil-medic:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Off by default: the flag unset, `run` exits 0 with the reason.
+      - name: Smoke test, flag off
+        run: |
+          out=$(docker run --rm --read-only vigil-medic:ci 2>&1)
+          echo "$out"
+          grep -q "VIGIL_MEDIC_ENABLED" <<<"$out"
+
+      # On, as it will run: read-only root, no capabilities, a fresh named
+      # volume. `check` must go green from the image's own HEALTHCHECK command.
+      - name: Smoke test, flag on
+        run: |
+          docker volume create medic_ci
+          docker run -d --name medic --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -e VIGIL_MEDIC_ENABLED=true -e DEV_MODE=true \
+            -v medic_ci:/var/lib/vigil-medic vigil-medic:ci
+          for _ in $(seq 1 30); do
+            if docker exec medic python -m services.medic check; then
+              docker exec medic id -u | grep -qx 10001
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs medic
+          exit 1
+
+  # The read-only gateway (C3 §4.6): its own lock and its own gates, then the
+  # image it ships in.
+  medic-gateway:
+    name: Medic gateway
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.7"
+
+      - name: Install the gateway's locked dev dependencies
+        run: uv sync --project services/medic_gateway --frozen
+
+      - name: Ruff
+        run: |
+          uv run --project services/medic_gateway --frozen ruff check services/medic_gateway
+          uv run --project services/medic_gateway --frozen ruff format --check services/medic_gateway
+
+      - name: Import fence
+        run: uv run --project services/medic_gateway --frozen lint-imports
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: infra/docker/Dockerfile.medic-gateway
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build gateway image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: infra/docker/Dockerfile.medic-gateway
+          push: false
+          load: true
+          tags: vigil-medic-gateway:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # A credential in env: refuses to start (exit 2) and names it, not its value.
+      # (`if …; then exit 1` rather than `!`: set -e ignores a negated command.)
+      - name: Smoke test, credential in env
+        run: |
+          set +e
+          out=$(docker run --rm --read-only -e AGENT_INTERNAL_TOKEN=leak-me \
+            -e AGENT_INTERNAL_TOKEN_PREVIOUS=leak-prev \
+            vigil-medic-gateway:ci 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          test "$code" -eq 2
+          grep -q 'AGENT_INTERNAL_TOKEN,' <<<"$out"
+          grep -q AGENT_INTERNAL_TOKEN_PREVIOUS <<<"$out"
+          if grep -q leak-me <<<"$out"; then exit 1; fi
+          if grep -q leak-prev <<<"$out"; then exit 1; fi
+
+      # As it will run: read-only root, no capabilities, password as a file. No
+      # backend: the image's own HEALTHCHECK command must still go green.
+      - name: Smoke test, healthy
+        run: |
+          printf 'not-a-real-password' > pw && chmod 0644 pw
+          docker run -d --name gw --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -v "$PWD/pw:/run/secrets/medic_viewer_password:ro" \
+            -e VIGIL_MEDIC_GATEWAY_BACKEND=backend.invalid:6987 \
+            -e VIGIL_MEDIC_GATEWAY_MEDIC=medic.invalid:8470 \
+            -e VIGIL_MEDIC_GATEWAY_OUT_BIND=127.0.0.1:8471 \
+            -e VIGIL_MEDIC_GATEWAY_IN_BIND=127.0.0.1:8470 \
+            -e VIGIL_MEDIC_GATEWAY_VIEWER_USER=medic-viewer \
+            vigil-medic-gateway:ci
+          for _ in $(seq 1 20); do
+            if docker exec gw python -m services.medic_gateway check; then
+              docker exec gw id -u | grep -qx 10002
+              # /tmp, not /app: uid 10002 can't write /app on any filesystem.
+              if docker exec gw touch /tmp/x; then exit 1; fi
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs gw
+          exit 1
+
+  # The read-only Docker proxy (C3 §4.3, SP2): its own lock and its own gates,
+  # then the image it ships in.
+  medic-dockerproxy:
+    name: Medic Docker proxy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.7"
+
+      - name: Install the proxy's locked dev dependencies
+        run: uv sync --project services/medic_dockerproxy --frozen
+
+      - name: Ruff
+        run: |
+          uv run --project services/medic_dockerproxy --frozen ruff check services/medic_dockerproxy
+          uv run --project services/medic_dockerproxy --frozen ruff format --check services/medic_dockerproxy
+
+      - name: Import fence
+        run: uv run --project services/medic_dockerproxy --frozen lint-imports
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: infra/docker/Dockerfile.medic-dockerproxy
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build proxy image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: infra/docker/Dockerfile.medic-dockerproxy
+          push: false
+          load: true
+          tags: vigil-medic-dockerproxy:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # A credential in env: refuses to start (exit 2) and names it, not its value.
+      - name: Smoke test, credential in env
+        run: |
+          set +e
+          out=$(docker run --rm --read-only -e DAEMON_WEBHOOK_TOKEN=leak-me \
+            -e AGENT_INTERNAL_TOKEN_PREVIOUS=leak-prev \
+            -e VIGIL_MEDIC_DOCKERPROXY_BIND=127.0.0.1:8472 vigil-medic-dockerproxy:ci 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          test "$code" -eq 2
+          grep -q DAEMON_WEBHOOK_TOKEN <<<"$out"
+          grep -q AGENT_INTERNAL_TOKEN_PREVIOUS <<<"$out"
+          if grep -q leak-me <<<"$out"; then exit 1; fi
+          if grep -q leak-prev <<<"$out"; then exit 1; fi
+
+      # As it will run: read-only root, no capabilities, the socket read-only and
+      # only its group added. The image's HEALTHCHECK command must go green
+      # (it pings Docker through the proxy), and check 4 must hold in the image.
+      - name: Smoke test, healthy and read-only
+        run: |
+          docker run -d --name dp --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --group-add "$(stat -c %g /var/run/docker.sock)" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            -e VIGIL_MEDIC_DOCKERPROXY_BIND=127.0.0.1:8472 \
+            --label com.docker.compose.project=ci \
+            vigil-medic-dockerproxy:ci
+          for _ in $(seq 1 20); do
+            if docker exec dp python -m services.medic_dockerproxy check; then
+              docker exec dp id -u | grep -qx 10003
+              if docker exec dp touch /tmp/x; then exit 1; fi
+              docker exec dp python -c 'import http.client as h
+          def get(p):
+              c = h.HTTPConnection("127.0.0.1", 8472, timeout=5)
+              c.request("GET", p)
+              r = c.getresponse()
+              return r.status, r.read()
+          assert get("/containers/dp/export")[0] == 403
+          assert get("/containers/dp/archive?path=/")[0] == 403
+          st, body = get("/containers/dp/json")
+          assert st == 200 and b"Env" not in body and b"Cmd" not in body, body
+          st, body = get("/containers/json?all=1")
+          assert st == 200 and body.count(b"\"Id\"") == 1, body  # its own project only'
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs dp
+          exit 1
+
+  # Host-native opt-in (S8; C3 §4.7, C5 ENG #3): `start.sh -d` runs Medic as its
+  # own OS user under a restart loop. The e2e script does it for real, creating
+  # the vigil-medic user, a sudo rule and two directories, which is why it runs
+  # only on a throwaway runner. macOS too: that's where host-native Vigil mostly
+  # runs.
+  medic-host-native:
+    name: Medic host-native (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.7"
+
+      - name: Shell syntax
+        run: for f in start.sh shutdown_all.sh scripts/medic/host-native/*.sh scripts/medic/host-native/tests/*.sh; do bash -n "$f"; done
+
+      - name: ShellCheck
+        if: runner.os == 'Linux'
+        run: shellcheck scripts/medic/host-native/*.sh scripts/medic/host-native/tests/*.sh
+
+      - name: Install Medic's locked dependencies
+        run: uv sync --project services/medic --frozen
+
+      - name: Ruff
+        run: |
+          uv run --project services/medic --frozen ruff check scripts/medic/host-native
+          uv run --project services/medic --frozen ruff format --check scripts/medic/host-native
+
+      # Checks 8, 12 and the host-native half of 9, as a real vigil-medic user.
+      - name: End to end
+        run: scripts/medic/host-native/tests/e2e_host_native.sh
+
+  # Medic on Compose (S6), live: checks 4, 7, 10, 11 and the /readyz incident;
+  # ~6 min, three image builds, so manual dispatch only. --noconftest because
+  # tests/conftest.py imports the backend's settings.
+  medic-compose:
+    name: Medic on Compose
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.7"
+
+      - name: Live stack
+        env:
+          VIGIL_MEDIC_COMPOSE_LIVE: "1"
+        run: |
+          uv run --no-project --python 3.12 --with pytest --with pyyaml \
+            python -m pytest --noconftest -o addopts= -p no:cacheprovider -rs tests/medic_compose/test_compose_live.py

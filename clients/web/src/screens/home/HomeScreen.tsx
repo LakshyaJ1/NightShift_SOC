@@ -1,0 +1,1443 @@
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { IntakeBanners } from '../../shared/AutoOpsOffBanner'
+import { useAutoOpsOff } from '../../shared/useAutoOpsOff'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
+import type { ConsoleScreenProps } from '../../shared/types'
+import { approvalsApi, configApi, day1Api, ingestionApi, parallelRunApi, productionReportApi, productionStartApi, triageApi, type NeedsYouItem } from '../../services/api'
+import type { Schema } from '../../services/apiTypes'
+import { CallArgs } from '../../shared/CallArgs'
+import { visibleText } from '../../shared/visibleText'
+import { HoldButton } from '../../shared/HoldButton'
+import { ContainmentTargets } from '../../shared/containment'
+import { canApprove, chosenCandidate, containmentOf } from '../../shared/containmentRead'
+import { Icon } from '../../shared/icons'
+import { InfoTip } from '../../shared/InfoTip'
+import { LIVE_COMMANDS } from '../../shell/commandBarModel'
+import { useToast } from '../../shell/toast'
+import { useFusedDecision } from '../../shell/useFusedDecision'
+import {
+  HOME_SETUP_ID,
+  clearSetupHidden,
+  hideSetupStep,
+  hideSetupSteps,
+  OPTIONAL_STEPS,
+  openSetupSteps,
+  readSetupHidden,
+} from './setupHidden'
+import { errorText } from '../../shared/errorText'
+import { useAuth } from '../../contexts/AuthContext'
+import { stepUpDetailOf } from '../../services/stepUp'
+import { reportStamp } from '../report/stamp'
+import { CloseCaseDialog } from '../cases/ClosureFields'
+import { closesOnCase } from '../../shared/closesOnCase'
+import ShiftBrief from './ShiftBrief'
+import AiSecondOpinion from './AiSecondOpinion'
+import './home.css'
+import { caseLabel } from '../../shared/caseLabel'
+
+/**
+ * Demo focus. true: the AutoOps banner, production start, install readiness and the setup tiles
+ * leave the top of Home and sit in one quiet "Setup & readiness" disclosure at the bottom, so the
+ * page leads with the shift brief and the decisions that wait on a person. false: the classic layout.
+ */
+const NIGHTSHIFT_FOCUS = true
+
+const POLL_MS = 20_000
+const VISIBLE = 4
+
+/** A whole number of days within the server's bounds, else the server's own sentence. */
+function lengthProblem(text: string, length: Schema<'ParallelRunStatus'>['length']): string | null {
+  const days = Number(text)
+  return text.trim() !== '' && Number.isInteger(days) && days >= length.min && days <= length.max ? null : length.rule
+}
+
+const PARALLEL_STATE: Record<string, string> = {
+  open: 'open',
+  grace: 'in its grace period',
+  waiting_for_tickets: "waiting for the analysts' export",
+}
+
+/** What an upload kept and set aside, in one sentence. */
+function arrivalLine(source: string, counts: Schema<'TicketCounts'>): string {
+  const parts = [
+    `${counts.open} open`,
+    `${counts.closed} closed`,
+    `${counts.closed_in_bulk} closed in bulk`,
+    `${counts.closed_no_verdict} closed with no verdict`,
+    ...(counts.close_unknown ? [`${counts.close_unknown} closed, close time unknown`] : []),
+  ]
+  const aside = Object.entries(counts.set_aside).map(([why, n]) => `${n} ${why.replace(/_/g, ' ')}`)
+  return `Tickets for ${source}: kept ${counts.kept} (${parts.join(', ')})${aside.length ? `; set aside ${aside.join(', ')}` : ''}.`
+}
+
+function sameInstant(left: string | null | undefined, right: string | null | undefined): boolean {
+  if (!left || !right) return false
+  const a = Date.parse(left)
+  const b = Date.parse(right)
+  if (Number.isNaN(a) || Number.isNaN(b)) return left === right
+  return a === b
+}
+
+/** datetime-local is the viewer's zone; the server takes UTC. Seconds stay, so the minute setup finished in can still be declared. */
+function dateTimeLocal(iso: string | null): string {
+  const d = iso ? new Date(iso) : new Date()
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+type ParallelRunBlockProps = {
+  parallel: Schema<'ParallelRunStatus'>
+  canWrite: boolean
+  canUpload: boolean
+  form: 'start' | 'extend' | null
+  days: string
+  busy: boolean
+  refusal: string | null
+  setDays: (days: string) => void
+  openForm: (form: 'start' | 'extend') => void
+  run: (act: () => Promise<unknown>) => Promise<void>
+}
+
+/** The Parallel Run in Home's Production start section: its record and its controls. */
+function ParallelRunBlock({ parallel, canWrite, canUpload, form, days, busy, refusal, setDays, openForm, run }: ParallelRunBlockProps) {
+  const current = parallel.run
+  // A run waiting for its tickets is shown to those who can freeze it, and to no one else.
+  const shown = current && (current.state !== 'waiting_for_tickets' || canWrite) ? current : null
+  const problem = form ? lengthProblem(days, parallel.length) : null
+  const [source, setSource] = useState('')
+  const [file, setFile] = useState<File | null>(null)
+  const [fileKey, setFileKey] = useState(0)
+  const [arrival, setArrival] = useState<string | null>(null)
+  const outstanding = shown ? shown.sources.filter((id) => !shown.arrived.includes(id)) : []
+  const chosen = outstanding.includes(source) ? source : outstanding.length === 1 ? outstanding[0] : ''
+  const upload = () => {
+    if (!shown || !chosen || !file) return
+    void run(async () => {
+      const { data } = await parallelRunApi.uploadTickets(shown.run_id, chosen, file)
+      setArrival(arrivalLine(chosen, data.counts))
+      setFile(null)
+      setFileKey((n) => n + 1)
+    })
+  }
+  const submit = () => {
+    if (!form || problem) return
+    const length = Number(days)
+    void run(() => (form === 'start' ? parallelRunApi.start(length) : parallelRunApi.extend(current!.run_id, length)))
+  }
+  return (
+    <>
+      {shown && (
+        <p className="home-report-line">
+          {`Parallel Run ${PARALLEL_STATE[shown.state] ?? shown.state}: started ${reportStamp(shown.started_at)}, ${
+            shown.state === 'open' ? 'ends' : 'ended'
+          } ${reportStamp(shown.planned_end)}.`}
+          {canWrite && shown.state === 'open' && (
+            <button type="button" className="btn ghost" disabled={busy} onClick={() => void run(() => parallelRunApi.end(shown.run_id))}>
+              End early
+            </button>
+          )}
+          {canWrite && shown.state !== 'waiting_for_tickets' && (
+            <button type="button" className="btn ghost" aria-expanded={form === 'extend'} disabled={busy} onClick={() => openForm('extend')}>
+              Extend
+            </button>
+          )}
+          {canWrite && shown.state === 'waiting_for_tickets' && (
+            <button type="button" className="btn ghost" disabled={busy} onClick={() => void run(() => parallelRunApi.freeze(shown.run_id))}>
+              Freeze without the tickets
+            </button>
+          )}
+        </p>
+      )}
+      {shown?.state === 'waiting_for_tickets' && (
+        <p className="home-report-line">
+          {outstanding.length ? `Still waiting for the export from: ${outstanding.join(', ')}.` : 'Every source has had its tickets arrive.'}
+        </p>
+      )}
+      {shown?.state === 'waiting_for_tickets' &&
+        shown.pulls
+          .filter((pull) => pull.failure && !shown.arrived.includes(pull.source))
+          .map((pull) => (
+            <p className="home-report-line" role="alert" key={pull.source}>
+              {`Couldn't fetch the analysts' tickets: ${pull.failure}`}
+              {canUpload && (
+                <button type="button" className="btn ghost" disabled={busy} onClick={() => void run(() => parallelRunApi.pull(shown.run_id))}>
+                  Retry
+                </button>
+              )}
+            </p>
+          ))}
+      {canUpload && shown?.state === 'waiting_for_tickets' && outstanding.length > 0 && (
+        <form
+          className="home-production-form"
+          onSubmit={(event) => {
+            event.preventDefault()
+            upload()
+          }}
+        >
+          <label className="home-length">
+            Source
+            <select className="field-input home-upload-field" value={chosen} disabled={busy} onChange={(event) => setSource(event.target.value)}>
+              <option value="">Choose a source</option>
+              {outstanding.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="home-length">
+            Export file
+            <input
+              key={fileKey}
+              type="file"
+              className="field-input home-upload-field"
+              accept=".json,.csv,.jsonl,.ndjson,.parquet"
+              disabled={busy}
+              onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+            />
+          </label>
+          <button type="submit" className="btn ghost" disabled={busy || !chosen || !file}>
+            Upload tickets
+          </button>
+        </form>
+      )}
+      {arrival && <p className="home-report-line">{arrival}</p>}
+      {shown?.state === 'grace' && (
+        <p className="home-report-line">Nightshift's side is fixed at {reportStamp(shown.cutoff)}.</p>
+      )}
+      {canWrite && !current && parallel.start && (
+        <p className="home-report-line">
+          <button type="button" className="btn ghost" aria-expanded={form === 'start'} disabled={busy || !parallel.start.allowed} onClick={() => openForm('start')}>
+            Start a Parallel Run
+          </button>
+          {!parallel.start.allowed && parallel.start.reason}
+        </p>
+      )}
+      {canWrite && form && (
+        <form
+          className="home-production-form"
+          onSubmit={(event) => {
+            event.preventDefault()
+            submit()
+          }}
+        >
+          {form === 'start' && (
+            <p className="home-report-line">
+              A Parallel Run compares the team's current decisions with Nightshift's on the same live alerts.
+            </p>
+          )}
+          <label className="home-length">
+            {form === 'start' ? 'Length in days' : 'New total length in days'}
+            <input
+              type="number"
+              className="field-input"
+              aria-invalid={problem !== null}
+              min={parallel.length.min}
+              max={parallel.length.max}
+              value={days}
+              disabled={busy}
+              onChange={(event) => setDays(event.target.value)}
+            />
+          </label>
+          <button type="submit" className="btn ghost" disabled={busy || problem !== null}>
+            {form === 'start' ? 'Start' : 'Save'}
+          </button>
+          {problem && <p role="alert">{problem}</p>}
+        </form>
+      )}
+      {refusal && <p role="alert">{refusal}</p>}
+    </>
+  )
+}
+
+/** The Deployment Survey step's command for the install shape Nightshift detected, the other shape's one click away. */
+function SurveyCommands({ help }: { help: NonNullable<Schema<'SetupStepsResponse'>['deployment_survey']> }) {
+  const [first, ...others] = help.commands
+  const [more, setMore] = useState(false)
+  return (
+    <div className="home-survey">
+      <code title={first.label}>{first.command}</code>
+      {more &&
+        others.map((c) => (
+          <p key={c.shape}>
+            {c.label}
+            <code>{c.command}</code>
+          </p>
+        ))}
+      {others.length > 0 && (
+        <button type="button" className="home-step-skip" aria-expanded={more} onClick={() => setMore(!more)}>
+          {more ? 'Hide other installs' : 'Other installs'}
+        </button>
+      )}
+    </div>
+  )
+}
+
+const STEP_ACTION: Record<string, string> = {
+  connect_tools: 'Set up',
+  notify: 'Set up',
+  rules: 'Link',
+  history: 'Import',
+  per_agent: 'Pick',
+  custom_skill: 'Add',
+  deployment_survey: 'Upload',
+}
+
+const KIND_LABEL: Record<NeedsYouItem['kind'], string> = {
+  approval: 'Approval',
+  checkpoint: 'Checkpoint',
+  recommendation: 'Recommended action',
+  parked: 'Stopped at a limit',
+  open_case: 'Case',
+}
+
+// A parked hunt and a demo case are answered on the case, not approved from this card.
+function answersOnCase(item: NeedsYouItem): boolean {
+  return item.kind === 'parked' || item.kind === 'open_case'
+}
+
+type Pickup = { share: number; launched: number; today: number }
+
+const READINESS_TIP = {
+  source: 'Background service, model routability and integration health',
+  calculation: 'Computed when Home reads it',
+  limit: 'None',
+}
+
+const SETUP_TIP = {
+  source: 'Setup steps',
+  calculation: 'Fixed order; steps hidden with Not now are left out, done steps show a tick',
+  limit: 'None',
+}
+
+const NEEDS_TIP = {
+  source: 'Pending approvals, checkpoints and hunts stopped at a limit',
+  calculation: 'Oldest first, top four shown',
+}
+
+const FIRST_RUN_HEADLINE = 'Nothing is connected yet, so nothing needs you'
+
+function headline(count: number, autoOpsOff: boolean): string {
+  if (NIGHTSHIFT_FOCUS) {
+    if (count === 0) return 'Board clear.'
+    return `${count === 1 ? '1 decision waits' : `${count} decisions wait`} on you.`
+  }
+  const rest = autoOpsOff ? 'AutoOps is off, so no alert is being worked.' : 'Everything else is running.'
+  if (count === 0) return autoOpsOff ? 'Board clear. AutoOps is off, so no alert is being worked.' : 'Board clear.'
+  if (count === 1) return `1 decision waits on you. ${rest}`
+  return `${count} decisions wait on you. ${rest}`
+}
+
+function waited(createdAt: string): string {
+  const then = Date.parse(createdAt)
+  if (Number.isNaN(then)) return ''
+  const minutes = Math.max(0, Math.floor((Date.now() - then) / 60_000))
+  if (minutes < 1) return 'Waited under a minute'
+  if (minutes < 60) return `Waited ${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  const rem = minutes % 60
+  return rem ? `Waited ${hours}h ${rem}m` : `Waited ${hours}h`
+}
+
+const decisionFailText = (err: unknown) => errorText(err, 'Could not update that decision')
+
+function briefText(text: string): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  if (flat.length <= 60) return flat
+  const head = flat.slice(0, 61)
+  const cut = head.includes(' ') ? head.slice(0, head.lastIndexOf(' ')) : flat.slice(0, 60)
+  return `${cut.replace(/[\s.,;:—-]+$/, '')}…`
+}
+
+/**
+ * The ask as verb and object. A hypothesis approval names the explanation it starts
+ * testing, shortened, with every one it tests in full on hover; the benign one is what they are
+ * tested against, not what is approved. Anything else reads as served.
+ */
+function cardAsk(item: NeedsYouItem): { text: string; full: string } {
+  const tested = (item.hypotheses ?? []).filter((h) => h.provenance !== 'base_rate' && h.statement.trim())
+  if (tested.length === 0) return { text: item.title, full: item.title }
+  const more = tested.length > 1 ? ` and ${tested.length - 1} more` : ''
+  return {
+    text: `Start testing “${briefText(tested[0].statement)}”${more}`,
+    full: tested.map((h) => h.statement).join('\n'),
+  }
+}
+
+function DecisionCard({
+  item,
+  busy,
+  onApprove,
+  onReject,
+  onOpenCase,
+  onCloseCase,
+}: {
+  item: NeedsYouItem
+  busy: boolean
+  onApprove: (item: NeedsYouItem, fused: boolean, candidate?: string) => void
+  onReject: (item: NeedsYouItem, reason: string) => void
+  onOpenCase: (id: string) => void
+  /** Set when Close case answers this card. */
+  onCloseCase?: (id: string) => void
+}) {
+  const [rejecting, setRejecting] = useState(false)
+  const [reason, setReason] = useState('')
+  const [picked, setPicked] = useState<string | null>(null)
+  const caseId = item.case_id
+  const asking = item.case_ids?.length ?? 0
+  // On a restricted case you can't read: only its readers see it or decide it.
+  const restricted = Boolean(item.restricted)
+  const meta = restricted
+    ? 'Only the readers of its case can see or decide it'
+    : [caseId && caseLabel(caseId), asking > 1 && `requested by ${asking} cases`, item.waiting || item.reason]
+        .filter(Boolean)
+        .join(' · ')
+  const ask = cardAsk(item)
+  const advice = item.kind === 'recommendation'
+  // Nothing executes a recommendation: no Approve, and Reject only clears one with no case to close.
+  // An isolation or disable acts on a resolved vendor record: none, and there is nothing to approve.
+  const containment = restricted ? null : containmentOf(item.containment)
+  const decidable = !restricted && !answersOnCase(item) && !advice
+  // Nightshift: a proposed containment no connected firewall/EDR can carry is still a human decision.
+  // Approving it records the sign-off (audited) and the remediation is simulated by the ops service.
+  const simulated = advice && !restricted && !caseId && Boolean(containment && containment.candidates.length === 0)
+  const approvable = simulated || (decidable && !(containment && containment.candidates.length === 0))
+  const ready = !busy && (simulated || canApprove(containment, picked))
+  const candidate = chosenCandidate(containment, picked)
+  const rejectable = !restricted && (decidable || (advice && !caseId))
+  const linkClass = !simulated && (answersOnCase(item) || advice) ? 'home-btn primary' : 'home-btn ghost'
+
+  const reasonText = visibleText(item.waiting || item.reason || '')
+  const byWatcher = /^Watcher:\s*/i.test(reasonText)
+  // The Watcher appends the AI analyst's story as " | AI (<model>): <text>": show it as its own labelled paragraph.
+  const aiSplit = reasonText.match(/^(.*?)\s*\|\s*AI \(([^)]*)\):\s*(.*)$/s)
+  const watcherText = (aiSplit ? aiSplit[1] : reasonText).replace(/^Watcher:\s*/i, '')
+  const aiModel = aiSplit?.[2] ?? ''
+  const aiText = aiSplit?.[3] ?? ''
+  const caseMeta = restricted
+    ? 'Only the readers of its case can see or decide it'
+    : [caseId && caseLabel(caseId), asking > 1 && `requested by ${asking} cases`].filter(Boolean).join(' · ')
+
+  return (
+    <article className="home-card" data-kind={item.kind}>
+      <div className="home-card-top">
+        <span className="home-flag">
+          <span className="home-flag-pip" aria-hidden="true" />
+          Needs your sign-off
+        </span>
+        <span className="home-kind">{KIND_LABEL[item.kind]}</span>
+        <span className="home-waited">{waited(item.created_at)}</span>
+      </div>
+      <h3 title={visibleText(ask.full)}>{visibleText(ask.text)}</h3>
+      {reasonText && (
+        <p className="home-card-reason" title={meta}>
+          {byWatcher ? (
+            <>
+              <span className="home-reason-by">Watcher</span>
+              {watcherText}
+            </>
+          ) : (
+            watcherText
+          )}
+        </p>
+      )}
+      {aiText && (
+        <p className="home-card-reason home-card-ai" title={aiModel ? `Written by ${aiModel}` : undefined}>
+          <span className="home-reason-by is-ai">AI</span>
+          {aiText}
+        </p>
+      )}
+      <CallArgs tool={item.tool} args={item.args} />
+      {containment && !simulated && <ContainmentTargets containment={containment} picked={picked} onPick={setPicked} group={item.source_id} />}
+      {simulated && (
+        <p className="home-card-meta home-sim-note">
+          No firewall or EDR is connected, so approving records your sign-off in the audit trail and the action is simulated.
+        </p>
+      )}
+      {caseMeta && (
+        <p className="home-card-meta" title={caseMeta}>
+          {caseMeta}
+        </p>
+      )}
+      <AiSecondOpinion actionId={item.source_id} />
+      <div className="home-actions">
+        {/* A hunt stopped at a limit is answered with Keep going on its case, not approved here. */}
+        {!approvable ? null : simulated ? (
+          <button
+            type="button"
+            className="home-btn primary"
+            disabled={!ready}
+            title="No firewall or EDR is connected: approving records your sign-off in the audit trail and simulates the containment."
+            onClick={() => onApprove(item, false, undefined)}
+          >
+            Approve (simulated)
+          </button>
+        ) : item.reversibility === 'reversible' ? (
+          <button type="button" className="home-btn primary" disabled={!ready} onClick={() => onApprove(item, true, candidate)}>
+            Approve
+          </button>
+        ) : (
+          <HoldButton label="Approve" disabled={!ready} onConfirm={() => onApprove(item, false, candidate)} />
+        )}
+        {!rejectable ? null : rejecting ? (
+          <form
+            className="home-reject"
+            onSubmit={(event) => {
+              event.preventDefault()
+              const text = reason.trim()
+              if (!text) return
+              onReject(item, text)
+            }}
+          >
+            <textarea
+              className="feedback-box"
+              aria-label="Rejection reason"
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+              placeholder="Why is this being rejected?"
+              autoFocus
+            />
+            <button type="submit" className="home-btn secondary" disabled={busy || !reason.trim()}>
+              Reject
+            </button>
+          </form>
+        ) : (
+          <button type="button" className="home-btn secondary" disabled={busy} onClick={() => setRejecting(true)}>
+            Reject
+          </button>
+        )}
+        {caseId && (
+          <Link
+            className={linkClass}
+            to={`/cases?case=${encodeURIComponent(caseId)}`}
+            onClick={(event) => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey) return // new tab or window
+              event.preventDefault()
+              onOpenCase(caseId)
+            }}
+          >
+            View case
+          </Link>
+        )}
+        {/* Closing is the step you can't undo, so it comes after looking and is the quiet one. */}
+        {caseId && onCloseCase && (
+          <button type="button" className="home-btn ghost" aria-label={`Close case for ${ask.text}`} disabled={busy} onClick={() => onCloseCase(caseId)}>
+            Close case
+          </button>
+        )}
+        {!caseId && item.finding_id && (
+          <Link className={linkClass} to={`/overview?alert=${encodeURIComponent(item.finding_id)}`}>
+            Open alert
+          </Link>
+        )}
+        {!caseId && !item.finding_id && item.run_id && (
+          <Link
+            className={linkClass}
+            to={`/workflows?run=${encodeURIComponent(item.run_id)}`}
+          >
+            Open run
+          </Link>
+        )}
+      </div>
+    </article>
+  )
+}
+
+export default function HomeScreen({ openCase, startTour, fillCommand, onCommandHost, goSettings }: ConsoleScreenProps) {
+  const autoOpsOff = useAutoOpsOff()
+  const [items, setItems] = useState<NeedsYouItem[]>([])
+  const [loaded, setLoaded] = useState(false)
+  const [share, setShare] = useState<Pickup | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [showAll, setShowAll] = useState(false)
+  const [setup, setSetup] = useState<Schema<'SetupStepsResponse'> | null>(null)
+  const [setupError, setSetupError] = useState<string | null>(null)
+  const [readiness, setReadiness] = useState<Schema<'InstallReadiness'> | null>(null)
+  const [readinessError, setReadinessError] = useState<string | null>(null)
+  const [hidden, setHidden] = useState<string[]>(() => readSetupHidden())
+  const [demoMessage, setDemoMessage] = useState<string | null>(null)
+  const [demoBusy, setDemoBusy] = useState(false)
+  const busyRef = useRef<string | null>(null)
+  const loadTicket = useRef(0)
+  const { notify, pending, settled } = useToast()
+  const { hasPermission } = useAuth()
+  const canClose = hasPermission('cases.write')
+  const canRunReport = hasPermission('platform.write')
+  const canUploadTickets = hasPermission('findings.write')
+  const [reportLine, setReportLine] = useState<Schema<'Day1Status'> | null>(null)
+  const [reportError, setReportError] = useState<string | null>(null)
+  const [rerunning, setRerunning] = useState(false)
+  const [production, setProduction] = useState<Schema<'ProductionStart'> | null>(null)
+  const [productionError, setProductionError] = useState<string | null>(null)
+  const [productionReport, setProductionReport] = useState<Schema<'ProductionReportStatus'> | null>(null)
+  const [productionReportError, setProductionReportError] = useState<string | null>(null)
+  const [runningProduction, setRunningProduction] = useState(false)
+  const [declareOpen, setDeclareOpen] = useState(false)
+  const [declareAt, setDeclareAt] = useState('')
+  const [declaring, setDeclaring] = useState(false)
+  const [declareError, setDeclareError] = useState<string | null>(null)
+  const [closing, setClosing] = useState<string | null>(null)
+  const [parallel, setParallel] = useState<Schema<'ParallelRunStatus'> | null>(null)
+  const [parallelError, setParallelError] = useState<string | null>(null)
+  const [parallelForm, setParallelForm] = useState<'start' | 'extend' | null>(null)
+  const [parallelDays, setParallelDays] = useState('')
+  const [parallelBusy, setParallelBusy] = useState(false)
+  const [parallelRefusal, setParallelRefusal] = useState<string | null>(null)
+
+  const load = useCallback(async () => {
+    const ticket = ++loadTicket.current
+    const needs = approvalsApi.needsYou().then(
+      (res) => ({ ok: true as const, data: res.data }),
+      (err: unknown) => ({ ok: false as const, err }),
+    )
+    const shareRead = triageApi.get().then(
+      (res) => {
+        const { share: value, launched_or_merged: launched, created_today: today } = res.data.strip.picked_up
+        return typeof value === 'number' ? { share: value, launched, today } : null
+      },
+      () => null,
+    )
+    const readyRead = configApi.getInstallReadiness().then(
+      (res) => ({ ok: true as const, data: res.data }),
+      (err: unknown) => ({ ok: false as const, err }),
+    )
+    const setupRead = configApi.getSetupSteps().then(
+      (res) => ({ ok: true as const, data: res.data }),
+      (err: unknown) => ({ ok: false as const, err }),
+    )
+    const reportRead = day1Api.status().then(
+      (res) => ({ ok: true as const, data: res.data }),
+      (err: unknown) => ({ ok: false as const, err }),
+    )
+    const productionRead = productionStartApi.get().then(
+      (res) => ({ ok: true as const, data: res.data }),
+      (err: unknown) => ({ ok: false as const, err }),
+    )
+    const productionReportRead = productionReportApi.status().then(
+      (res) => ({ ok: true as const, data: res.data }),
+      (err: unknown) => ({ ok: false as const, err }),
+    )
+    const parallelRead = parallelRunApi.get().then(
+      (res) => ({ ok: true as const, data: res.data }),
+      (err: unknown) => ({ ok: false as const, err }),
+    )
+    const [needsResult, pickup, readyResult, setupResult, reportResult, productionResult, productionReportResult, parallelResult] =
+      await Promise.all([
+        needs,
+        shareRead,
+        readyRead,
+        setupRead,
+        reportRead,
+        productionRead,
+        productionReportRead,
+        parallelRead,
+      ])
+    if (ticket !== loadTicket.current) return
+    setShare(pickup)
+    if (readyResult.ok) {
+      setReadiness(readyResult.data)
+      setReadinessError(null)
+    } else {
+      setReadinessError(errorText(readyResult.err, 'Could not load install readiness'))
+    }
+    if (setupResult.ok) {
+      setSetup(setupResult.data)
+      setSetupError(null)
+    } else {
+      setSetupError(errorText(setupResult.err, 'Could not load setup steps'))
+    }
+    if (reportResult.ok) {
+      setReportLine(reportResult.data)
+      setReportError(null)
+    } else if ((reportResult.err as { response?: { status?: number } })?.response?.status === 403) {
+      setReportLine(null)
+      setReportError(null)
+    } else {
+      setReportError(errorText(reportResult.err, 'Could not load the Day 1 Report'))
+    }
+    if (productionResult.ok) {
+      setProduction(productionResult.data)
+      setProductionError(null)
+    } else if ((productionResult.err as { response?: { status?: number } })?.response?.status === 403) {
+      setProduction(null)
+      setProductionError(null)
+    } else {
+      setProductionError(errorText(productionResult.err, 'Could not load the production start'))
+    }
+    if (productionReportResult.ok) {
+      setProductionReport(productionReportResult.data)
+      setProductionReportError(null)
+    } else if ((productionReportResult.err as { response?: { status?: number } })?.response?.status === 403) {
+      setProductionReport(null)
+      setProductionReportError(null)
+    } else {
+      setProductionReportError(errorText(productionReportResult.err, 'Could not load the Production Start Report'))
+    }
+    if (parallelResult.ok) {
+      setParallel(parallelResult.data)
+      setParallelError(null)
+    } else if ((parallelResult.err as { response?: { status?: number } })?.response?.status === 403) {
+      setParallel(null)
+      setParallelError(null)
+    } else {
+      setParallelError(errorText(parallelResult.err, 'Could not load the Parallel Run'))
+    }
+    if (!needsResult.ok) {
+      setError(errorText(needsResult.err, 'Could not load what needs you'))
+      return
+    }
+    setItems(needsResult.data.items)
+    setLoaded(true)
+    setError(null)
+  }, [])
+
+  useEffect(() => {
+    void load()
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return
+      void load()
+    }, POLL_MS)
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void load()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.clearInterval(id)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [load])
+
+  // a fused commit just landed or failed (possibly after Home was left and reopened): refresh
+  const seenSettled = useRef(settled)
+  useEffect(() => {
+    if (seenSettled.current === settled) return
+    seenSettled.current = settled
+    void load()
+  }, [settled, load])
+
+  const dismiss = (id: string) => setHidden(hideSetupStep(hidden, id))
+  // Hide setup hides every served step; a step the server starts serving later shows up again
+  const hideAll = () => setHidden(hideSetupSteps(hidden, (setup?.steps ?? []).map((step) => step.id)))
+  const showHidden = () => setHidden(clearSetupHidden())
+
+  // ?section=setup (the shell's Finish setup chip) scrolls to whichever setup list is showing,
+  // once the steps have loaded and picked it
+  const [searchParams] = useSearchParams()
+  const { key: locationKey } = useLocation()
+  const wantsSetup = searchParams.get('section') === 'setup'
+  const [setupOpen, setSetupOpen] = useState(wantsSetup)
+  useEffect(() => {
+    if (wantsSetup) setSetupOpen(true)
+  }, [wantsSetup, locationKey])
+  const setupSettled = setup !== null || setupError !== null
+  useEffect(() => {
+    if (wantsSetup && setupSettled) document.getElementById(HOME_SETUP_ID)?.scrollIntoView?.({ block: 'start' })
+  }, [wantsSetup, setupSettled, locationKey])
+
+  const exploreDemo = async () => {
+    setDemoBusy(true)
+    try {
+      const res = await configApi.setDemoMode(true)
+      const message = res.data?.message
+      setDemoMessage(typeof message === 'string' ? message : '')
+      setSetup((current) => (current ? { ...current, demo_enabled: true } : current))
+    } catch (err) {
+      setSetupError(errorText(err, 'Could not enable demo mode'))
+    } finally {
+      setDemoBusy(false)
+    }
+  }
+
+  const sendSamples = async () => {
+    setDemoBusy(true)
+    try {
+      const res = await ingestionApi.loadSampleAlerts()
+      setDemoMessage(
+        `${res.data.loaded} sample alerts stored. Nightshift triages them within about five minutes; ` +
+          'clear them from Settings, Data.',
+      )
+    } catch (err) {
+      setDemoMessage(errorText(err, 'Could not load sample alerts'))
+    } finally {
+      setDemoBusy(false)
+    }
+  }
+
+  // Reversible approve and every reject commit through the toast's undo fuse, shared with the case
+  // page's decision block. A held (irreversible) approve commits at once.
+  const fused = useFusedDecision(decisionFailText)
+
+  const approve = (item: NeedsYouItem, fuse: boolean, candidate?: string) => {
+    if (fuse) return fused.approve(item, candidate)
+    void run(item.source_id, () => approvalsApi.approve(item.source_id, candidate), (res) => {
+      // An isolation or disable runs on approval: say what the vendor answered.
+      const state = (res as { data?: { action?: { execution_result?: { state?: string } } } })?.data?.action?.execution_result?.state
+      return `Approved: ${item.title}${state ? ` · ${state}` : ''}`
+    })
+  }
+
+  const run = async (id: string, act: () => Promise<unknown>, doneText: string | ((res: unknown) => string)) => {
+    if (busyRef.current) return
+    busyRef.current = id
+    setBusy(id)
+    try {
+      const res = await act()
+      notify('ok', typeof doneText === 'string' ? doneText : doneText(res))
+      await load()
+    } catch (err) {
+      setError(errorText(err, 'Could not update that decision'))
+    } finally {
+      busyRef.current = null
+      setBusy(null)
+    }
+  }
+
+  // cards whose fuse is running stay out of the list and the count, so a poll can't bring them back
+  const shown = items.filter((it) => !pending.includes(it.source_id))
+  const shownCount = loaded ? shown.length : null
+  const visible = showAll ? shown : shown.slice(0, VISIBLE)
+  const rest = shown.slice(visible.length)
+  const moreWaiting = rest.length
+  const openSteps = openSetupSteps(setup?.steps ?? [], hidden)
+  // Get more is a status board: every step not hidden with Not now, done ones included
+  const boardSteps = (setup?.steps ?? []).filter((step) => !hidden.includes(step.id))
+  const firstOpenId = boardSteps.find((step) => !step.done && !OPTIONAL_STEPS.includes(step.id))?.id
+  const noAlerts = setup !== null && setup.alerts_exist === 0
+  // optional steps (the survey) are listed but never counted toward "N of M done"
+  const counted = (setup?.steps ?? []).filter((step) => !OPTIONAL_STEPS.includes(step.id))
+  const doneCount = counted.filter((step) => step.done).length
+  const stepCount = counted.length
+  // open steps first, then done ones, each in served order; the first open step is "next"
+  const checklist = [
+    ...(setup?.steps ?? []).filter((step) => !step.done),
+    ...(setup?.steps ?? []).filter((step) => step.done),
+  ]
+  const nextStepId = checklist.find((step) => !step.done && !OPTIONAL_STEPS.includes(step.id))?.id
+  const anyHidden = (setup?.steps ?? []).some((step) => hidden.includes(step.id))
+  const hideSetupButton = (
+    <button type="button" className="home-step-skip" onClick={hideAll}>
+      Hide setup
+    </button>
+  )
+  const showHiddenButton = (
+    <button type="button" className="home-step-skip" onClick={showHidden}>
+      Show hidden steps
+    </button>
+  )
+  // Later commands stay in the palette. A trailing space is the bar's signal to open that command's preview.
+  const shownChips = fillCommand ? LIVE_COMMANDS : []
+  const boardClear = shownCount !== null && !error && shown.length === 0 && !noAlerts
+
+  const openDeclare = () => {
+    setDeclareError(null)
+    setDeclareOpen((open) => {
+      if (open) return false
+      setDeclareAt(dateTimeLocal(production?.started_at ?? null))
+      return true
+    })
+  }
+
+  const saveProduction = async (startedAt: string | null) => {
+    setDeclaring(true)
+    setDeclareError(null)
+    try {
+      await productionStartApi.set(startedAt)
+      setDeclareOpen(false)
+      await load()
+    } catch (err) {
+      if (!stepUpDetailOf(err)) setDeclareError(errorText(err, 'Could not save the production start'))
+    } finally {
+      setDeclaring(false)
+    }
+  }
+
+  const declareProduction = () => {
+    const started = new Date(declareAt)
+    if (Number.isNaN(started.getTime())) {
+      setDeclareError('Enter a time.')
+      return
+    }
+    void saveProduction(started.toISOString())
+  }
+
+  const openParallelForm = (form: 'start' | 'extend') => {
+    setParallelRefusal(null)
+    if (parallelForm === form) {
+      setParallelForm(null)
+      return
+    }
+    setParallelDays(String(form === 'start' ? parallel?.length.default ?? 7 : parallel?.run?.length_days ?? ''))
+    setParallelForm(form)
+  }
+
+  // Each control shows the server's refusal as it words it, and reloads either way.
+  const runParallel = async (act: () => Promise<unknown>) => {
+    setParallelBusy(true)
+    setParallelRefusal(null)
+    try {
+      await act()
+      setParallelForm(null)
+    } catch (err) {
+      if (!stepUpDetailOf(err)) setParallelRefusal(errorText(err, 'Could not change the Parallel Run'))
+    } finally {
+      setParallelBusy(false)
+      await load()
+    }
+  }
+
+  const runProduction = async () => {
+    setRunningProduction(true)
+    try {
+      await productionReportApi.run()
+      notify('ok', 'Production Start Report is ready.')
+      await load()
+    } catch (err) {
+      if (!stepUpDetailOf(err)) notify('err', errorText(err, 'Could not run the Production Start Report'))
+    } finally {
+      setRunningProduction(false)
+    }
+  }
+
+  const rerunReport = async () => {
+    setRerunning(true)
+    try {
+      await day1Api.run()
+      notify('ok', 'Day 1 Report is ready.')
+      await load()
+    } catch (err) {
+      if (!stepUpDetailOf(err)) notify('err', errorText(err, 'Could not run the Day 1 Report'))
+    } finally {
+      setRerunning(false)
+    }
+  }
+
+  const sectionHead = (title: string, sub: string | null, tip: ReactNode, link: ReactNode) => (
+    <div className="home-head">
+      <div className="home-head-title">
+        <h2>{title}</h2>
+        {sub && <span className="home-sub">{sub}</span>}
+        {tip}
+      </div>
+      {link}
+    </div>
+  )
+
+  // Live stats from what Home already loaded: no extra reads.
+  const caseIds = new Set(shown.flatMap((it) => (it.case_ids?.length ? it.case_ids : it.case_id ? [it.case_id] : [])))
+  const oldestMs = shown.reduce((acc, it) => {
+    const t = Date.parse(it.created_at)
+    return Number.isNaN(t) ? acc : Math.min(acc, t)
+  }, Number.POSITIVE_INFINITY)
+  const oldestWait = Number.isFinite(oldestMs) ? waited(new Date(oldestMs).toISOString()).replace(/^Waited /, '') : null
+  const stats: { label: string; value: string; note?: string; tone?: 'gold' | 'moon' }[] =
+    shownCount === null
+      ? []
+      : [
+          { label: 'Waiting on you', value: String(shownCount), tone: shownCount > 0 ? 'gold' : undefined },
+          ...(oldestWait ? [{ label: 'Oldest wait', value: oldestWait }] : []),
+          ...(caseIds.size > 0 ? [{ label: 'Cases in play', value: String(caseIds.size) }] : []),
+          ...(setup ? [{ label: 'Alerts on file', value: String(setup.alerts_exist) }] : []),
+          ...(share
+            ? [{ label: 'Picked up by AI today', value: `${Math.round(share.share * 100)}%`, note: `${share.launched} of ${share.today}`, tone: 'moon' as const }]
+            : []),
+        ]
+  const statsStrip = stats.length > 0 && (
+    <dl className="home-stats" aria-label="Live shift stats">
+      {stats.map((st) => (
+        <div key={st.label} className={`home-stat${st.tone ? ` is-${st.tone}` : ''}`}>
+          <dt>{st.label}</dt>
+          <dd>
+            {st.value}
+            {st.note && <span className="home-stat-note">{st.note}</span>}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
+
+  const commandTop = (
+    <>
+      {((!NIGHTSHIFT_FOCUS && (shownCount !== null || share !== null)) || shownChips.length > 0 || onCommandHost) && (
+          <div className={`home-top${NIGHTSHIFT_FOCUS ? ' home-ask' : ''}`}>
+            {!NIGHTSHIFT_FOCUS && shownCount !== null && (setup !== null || setupError !== null) && (
+              <p className="home-headline">{noAlerts ? FIRST_RUN_HEADLINE : headline(shownCount, autoOpsOff === true)}</p>
+            )}
+            {onCommandHost && <div ref={onCommandHost} className="home-command-host" />}
+            {((share !== null && !NIGHTSHIFT_FOCUS) || shownChips.length > 0) && (
+              <div className="home-chips">
+                {shownChips.map((command) => (
+                  <button
+                    key={command.id}
+                    type="button"
+                    className="home-chip"
+                    onClick={() => fillCommand?.(`${command.name} `)}
+                  >
+                    {command.name}
+                  </button>
+                ))}
+                {share !== null && !NIGHTSHIFT_FOCUS && (
+                  <p className="home-share">
+                    {shownChips.length > 0 && (
+                      <span className="home-dot" aria-hidden="true">
+                        ·
+                      </span>
+                    )}
+                    {Math.round(share.share * 100)}% of alerts picked up automatically today
+                    <InfoTip
+                      label="How the pickup share is calculated"
+                      align="start"
+                      source="Intake triggers"
+                      calculation={`Launched or merged ÷ arrived today (UTC), ${share.launched} of ${share.today}`}
+                      limit="None"
+                    />
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+    </>
+  )
+
+  const setupPanels = (
+    <>
+        {(production !== null || productionError !== null) && (
+          <section aria-label="Production start">
+            {productionError && <p role="alert">{productionError}</p>}
+            {production && (
+              <div className="home-readiness">
+                <p className="home-report-line">
+                  {production.started_at
+                    ? `In production since ${reportStamp(production.started_at)}`
+                    : 'Not in production'}
+                  {canRunReport && (
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      aria-expanded={declareOpen}
+                      onClick={openDeclare}
+                      disabled={declaring}
+                    >
+                      Declare
+                    </button>
+                  )}
+                </p>
+                {declareOpen && canRunReport && (
+                  <form
+                    className="home-production-form"
+                    onSubmit={(event) => {
+                      event.preventDefault()
+                      declareProduction()
+                    }}
+                  >
+                    <input
+                      type="datetime-local"
+                      className="field-input"
+                      aria-label="Production start time"
+                      step={1}
+                      value={declareAt}
+                      disabled={declaring}
+                      onChange={(event) => setDeclareAt(event.target.value)}
+                    />
+                    <button type="submit" className="btn ghost" disabled={declaring || !declareAt}>
+                      {declaring ? 'Saving…' : 'Declare'}
+                    </button>
+                    {production.started_at && (
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        disabled={declaring}
+                        onClick={() => void saveProduction(null)}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </form>
+                )}
+                {declareError && <p role="alert">{declareError}</p>}
+                {productionReportError && <p role="alert">{productionReportError}</p>}
+                {productionReport?.running_since && (
+                  <p className="home-report-line">
+                    Running since {reportStamp(productionReport.running_since)}.
+                  </p>
+                )}
+                {productionReport?.incomplete_since && (
+                  <p className="home-report-line">
+                    Didn't complete.
+                    {canRunReport && production.started_at && (
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        onClick={() => void runProduction()}
+                        disabled={runningProduction}
+                      >
+                        {runningProduction ? 'Running…' : 'Re-run'}
+                      </button>
+                    )}
+                  </p>
+                )}
+                {productionReport?.latest_id &&
+                  !sameInstant(production.started_at, productionReport.latest_started_at) && (
+                    <p className="home-report-line">
+                      The latest report used a different start.
+                      {canRunReport && production.started_at && (
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          onClick={() => void runProduction()}
+                          disabled={runningProduction}
+                        >
+                          {runningProduction ? 'Running…' : 'Run'}
+                        </button>
+                      )}
+                      {canRunReport && !production.started_at && (
+                        <button type="button" className="btn ghost" disabled>
+                          Not in production yet
+                        </button>
+                      )}
+                    </p>
+                  )}
+                {canRunReport && !production.started_at && !productionReport?.latest_id && (
+                  <p className="home-report-line">
+                    <button type="button" className="btn ghost" disabled>
+                      Not in production yet
+                    </button>
+                  </p>
+                )}
+                {productionReport?.latest_id && (
+                  <Link to={`/report?record=${encodeURIComponent(productionReport.latest_id)}`}>
+                    Latest production report
+                  </Link>
+                )}
+                {parallelError && <p role="alert">{parallelError}</p>}
+                {parallel && (
+                  <ParallelRunBlock
+                    parallel={parallel}
+                    canWrite={canRunReport}
+                    canUpload={canUploadTickets}
+                    form={parallelForm}
+                    days={parallelDays}
+                    busy={parallelBusy}
+                    refusal={parallelRefusal}
+                    setDays={setParallelDays}
+                    openForm={openParallelForm}
+                    run={runParallel}
+                  />
+                )}
+              </div>
+            )}
+          </section>
+        )}
+        {(readiness !== null || readinessError !== null) && (
+          <section aria-label="Install readiness">
+            {sectionHead(
+              'Install readiness',
+              null,
+              <InfoTip label="How install readiness is calculated" align="start" {...READINESS_TIP} />,
+              null,
+            )}
+            {readinessError && <p role="alert">{readinessError}</p>}
+            {readiness && (
+              <div className="home-readiness">
+                <p className="home-readiness-line">{readiness.line}</p>
+                {readiness.items.length > 0 && (
+                  <ul>
+                    {readiness.items.map((item) => (
+                      <li key={item.id} className={item.href ? 'has-link' : undefined}>
+                        <p>{item.text}</p>
+                        {item.href ? (
+                          <Link to={item.href}>{item.fix}</Link>
+                        ) : (
+                          <p className="home-readiness-fix">{item.fix}</p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {readiness.notes.length > 0 && (
+                  <ul className="home-readiness-notes">
+                    {readiness.notes.map((note) => (
+                      <li key={note.id}>{note.text}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+        {(reportLine !== null || reportError !== null) &&
+          (reportError !== null ||
+            reportLine?.running_since ||
+            reportLine?.incomplete_since ||
+            reportLine?.latest_id) && (
+          <section aria-label="Day 1 Report">
+            {sectionHead('Day 1 Report', null, null, null)}
+            {reportError && <p role="alert">{reportError}</p>}
+            {reportLine && (
+              <div className="home-readiness">
+                {reportLine.running_since && (
+                  <p className="home-report-line">Running since {reportStamp(reportLine.running_since)}.</p>
+                )}
+                {reportLine.incomplete_since && (
+                  <p className="home-report-line">
+                    Didn't complete.
+                    {canRunReport && (
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        onClick={() => void rerunReport()}
+                        disabled={rerunning}
+                      >
+                        {rerunning ? 'Running…' : 'Re-run'}
+                      </button>
+                    )}
+                  </p>
+                )}
+                {reportLine.latest_id && (
+                  <Link to={`/report?record=${encodeURIComponent(reportLine.latest_id)}`}>Latest report</Link>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+        {!noAlerts && (
+          <section aria-label="Setup" id={HOME_SETUP_ID}>
+            {sectionHead(
+              'Get more from Nightshift',
+              'Fixed order · most impact first',
+              <InfoTip label="How Get more from Nightshift is calculated" align="start" {...SETUP_TIP} />,
+              <div className="home-head-actions">
+                {anyHidden && showHiddenButton}
+                {boardSteps.length > 0 && hideSetupButton}
+                <Link to="/settings?section=integrations">Browse integrations →</Link>
+              </div>,
+            )}
+            {setupError && <p role="alert">{setupError}</p>}
+            {boardSteps.length > 0 ? (
+              <ul className="home-steps" style={{ '--steps': boardSteps.length } as CSSProperties}>
+                {boardSteps.map((step, index) => (
+                  <li key={step.id} className="home-step">
+                    <span
+                      className={`home-step-no${step.done ? ' done' : step.id === firstOpenId ? ' first' : ''}`}
+                      aria-hidden="true"
+                    >
+                      {step.done ? <Icon name="check" size={13} /> : index + 1}
+                    </span>
+                    <h3>
+                      {step.title}
+                      {step.done && <span className="sr-only"> (done)</span>}
+                    </h3>
+                    <p title={step.state_line}>{step.state_line}</p>
+                    {step.id === 'deployment_survey' && setup?.deployment_survey && (
+                      <SurveyCommands help={setup.deployment_survey} />
+                    )}
+                    <div className="home-step-foot">
+                      {step.done ? (
+                        <span />
+                      ) : (
+                        <button type="button" className="home-step-skip" onClick={() => dismiss(step.id)}>
+                          Not now
+                        </button>
+                      )}
+                      <Link className="home-step-act" to={step.href}>
+                        {step.done ? 'Edit' : (STEP_ACTION[step.id] ?? 'Open')}
+                        <Icon name="arrowR" size={13} />
+                      </Link>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              setup !== null && <p className="home-steps-none">Nothing to suggest right now.</p>
+            )}
+          </section>
+        )}
+    </>
+  )
+
+  return (
+    <div className="home-screen">
+      <div className="home-page">
+        {!NIGHTSHIFT_FOCUS && <IntakeBanners autoOpsOff={autoOpsOff} goSettings={goSettings} />}
+        {NIGHTSHIFT_FOCUS ? (
+          shownCount !== null &&
+          (setup !== null || setupError !== null) && (
+            <div className="home-top home-lead">
+              <p className="home-headline">{noAlerts ? FIRST_RUN_HEADLINE : headline(shownCount, autoOpsOff === true)}</p>
+              <p className="home-lede">Nightshift investigates around the clock. Nothing irreversible runs without your sign-off.</p>
+              {statsStrip}
+            </div>
+          )
+        ) : (
+          commandTop
+        )}
+        <ShiftBrief />
+        {error && <p role="alert">{error}</p>}
+        {!NIGHTSHIFT_FOCUS && setupPanels}
+        <section aria-label="Needs your attention">
+          {sectionHead(
+            'Needs your attention',
+            noAlerts || shownCount === null
+              ? null
+              : `${shownCount} open · oldest first${moreWaiting > 0 ? ` · showing ${VISIBLE}` : ''}`,
+            <InfoTip label="How Needs your attention is calculated" align="start" {...NEEDS_TIP} />,
+            <Link to="/cases">Cases →</Link>,
+          )}
+          {noAlerts && setup && (
+            <>
+          {setupError && <p role="alert">{setupError}</p>}
+          <div className="home-first-grid">
+            <div className="home-ready" id={HOME_SETUP_ID}>
+              <div className="home-ready-head">
+                <div>
+                  <h2>Get Nightshift ready</h2>
+                  <p>Tick steps off as you go.</p>
+                </div>
+                <div className="home-head-actions">
+                  {/* the checklist keeps rendering (ON-P2); hiding only drops the chip and menu count */}
+                  {anyHidden ? showHiddenButton : openSteps.length > 0 && hideSetupButton}
+                  <span className="home-ready-count" aria-live="polite">
+                    {doneCount} of {stepCount} done
+                  </span>
+                </div>
+              </div>
+              <div className="home-bar" aria-hidden="true">
+                <span
+                  className={doneCount === stepCount ? 'done' : undefined}
+                  style={{ width: `${stepCount ? (doneCount / stepCount) * 100 : 0}%` }}
+                />
+              </div>
+              <ul className="home-checks" aria-label="Setup steps">
+                {checklist.map((step) => {
+                  const next = step.id === nextStepId
+                  return (
+                    <li key={step.id} className={`home-check${step.done ? ' done' : ''}${next ? ' next' : ''}`}>
+                      <span className="home-tick" aria-hidden="true">
+                        {step.done && <Icon name="check" size={13} />}
+                      </span>
+                      <div>
+                        <h3>
+                          {step.title}
+                          {step.done && <span className="sr-only"> (done)</span>}
+                        </h3>
+                        <p>{step.state_line}</p>
+                        {step.id === 'deployment_survey' && setup?.deployment_survey && (
+                          <SurveyCommands help={setup.deployment_survey} />
+                        )}
+                      </div>
+                      <Link className={next ? 'btn primary' : 'btn'} to={step.href}>
+                        {step.done ? 'Edit' : (STEP_ACTION[step.id] ?? 'Open')}
+                      </Link>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+            <div className="home-first-side">
+              <div className="home-empty">
+                <span className="home-empty-icon" aria-hidden="true">
+                  <Icon name="link" size={20} />
+                </span>
+                <h3>No alerts yet</h3>
+                <p>
+                  Connect a SIEM, EDR or the LogLM pipeline and alerts start arriving within minutes. Decisions
+                  that need you will show up here.
+                </p>
+                <Link className="btn primary" to="/settings?section=data">
+                  <Icon name="plus" size={13} />
+                  Connect data
+                </Link>
+              </div>
+              <div className="home-notready">
+                <h3>Not ready to connect yet?</h3>
+                <p>
+                  Load a day of demo data from a sample estate, or send a few sample alerts and watch Nightshift triage
+                  them. Both are labelled and can be cleared in one click.
+                </p>
+                <div className="home-notready-actions">
+                  {!setup.demo_enabled && (
+                    <button type="button" className="btn" disabled={demoBusy} onClick={() => void exploreDemo()}>
+                      <Icon name="play" size={13} />
+                      Explore with demo data
+                    </button>
+                  )}
+                  {!setup.demo_enabled && (
+                    <button type="button" className="btn" disabled={demoBusy} onClick={() => void sendSamples()}>
+                      <Icon name="plus" size={13} />
+                      Send sample alerts
+                    </button>
+                  )}
+                  {startTour && (
+                    <button type="button" className="btn ghost" onClick={startTour}>
+                      Take the tour
+                    </button>
+                  )}
+                </div>
+                {demoMessage && <p className="home-meta">{demoMessage}</p>}
+              </div>
+            </div>
+          </div>
+            </>
+          )}
+          {boardClear && (
+            <div className="home-clear">
+              <p>Nothing waits on you. The fleet runs inside its limits; anything irreversible waits for a person.</p>
+            </div>
+          )}
+          {visible.length > 0 && (
+            <div className="home-cards">
+              {visible.map((item) => (
+                <DecisionCard
+                  key={item.source_id}
+                  item={item}
+                  busy={busy !== null}
+                  onApprove={approve}
+                  onReject={fused.reject}
+                  onOpenCase={openCase}
+                  onCloseCase={canClose && closesOnCase(item, items) ? setClosing : undefined}
+                />
+              ))}
+              {moreWaiting > 0 && (
+                <aside className="home-more" aria-label="More waiting">
+                  <h3>+{moreWaiting} more waiting</h3>
+                  <ul>
+                    {(Object.keys(KIND_LABEL) as NeedsYouItem['kind'][]).map((kind) => {
+                      const n = rest.filter((it) => it.kind === kind).length
+                      return (
+                        n > 0 && (
+                          <li key={kind}>
+                            <span>{KIND_LABEL[kind]}</span>
+                            <b>{n}</b>
+                          </li>
+                        )
+                      )
+                    })}
+                  </ul>
+                  <button type="button" className="home-btn primary" onClick={() => setShowAll(true)}>
+                    Show all
+                  </button>
+                </aside>
+              )}
+            </div>
+          )}
+        </section>
+        {NIGHTSHIFT_FOCUS && commandTop}
+        {NIGHTSHIFT_FOCUS && (
+          <details className="home-quiet" open={setupOpen} onToggle={(event) => setSetupOpen(event.currentTarget.open)}>
+            <summary>
+              <span>Setup &amp; readiness</span>
+              <span className="home-quiet-hint">AutoOps, production start, install checks, integrations</span>
+            </summary>
+            <div className="home-quiet-body">
+              <IntakeBanners autoOpsOff={autoOpsOff} goSettings={goSettings} />
+              {setupPanels}
+            </div>
+          </details>
+        )}
+      </div>
+      <CloseCaseDialog open={closing !== null} id={closing ?? ''} onClose={() => setClosing(null)} onClosed={() => void load()} />
+    </div>
+  )
+}

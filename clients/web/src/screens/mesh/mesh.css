@@ -1,0 +1,1218 @@
+/* Service mesh screen. One system: night-ink cards on the console tokens, moonlight (--ac) for Graftcode and system things,
+   gold (--fair) only where a person has to act. Numbers are tabular. Motion is a packet and a few quiet pulses, all off
+   under prefers-reduced-motion. */
+.mesh {
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  box-sizing: border-box;
+  max-width: 1284px;
+  padding: 16px 22px 48px;
+  font-family: var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  color: var(--tx0);
+  --mesh-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.mesh ::selection {
+  background: var(--ac-bg);
+  color: var(--tx0);
+}
+
+.mesh-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.mesh-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+@media (max-width: 980px) {
+  .mesh-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---------- hero ---------- */
+.mesh-hero {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 26px 28px 20px;
+  background-color: var(--bg1);
+  /* a fine night-sky dot grid that fades out toward the diagram */
+  background-image: radial-gradient(color-mix(in srgb, var(--ac) 22%, transparent) 1px, transparent 1.4px);
+  background-size: 22px 22px;
+  -webkit-mask-image: none;
+  border: 1px solid var(--ln1);
+  border-radius: var(--radius-panel, 14px);
+  overflow: hidden;
+}
+
+.mesh-hero::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  /* solid ink returns below the title so the diagram sits on a clean surface */
+  background: linear-gradient(to bottom, transparent 0, transparent 70px, var(--bg1) 250px);
+}
+
+.mesh-hero > * {
+  position: relative;
+}
+
+.mesh-hero-copy {
+  max-width: 880px;
+}
+
+.mesh .mesh-hero h1 {
+  margin: 0;
+  font-size: 32px;
+  line-height: 1.12;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+  color: var(--tx0);
+}
+
+.mesh-hero-copy p {
+  margin: 12px 0 0;
+  max-width: 72ch;
+  font-size: 14.5px;
+  line-height: 1.6;
+  color: var(--tx1);
+}
+
+/* KPI instrument strip: one surface, hairline dividers, not a row of cards */
+.mesh-kpis {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin: 0;
+  background: var(--bg2);
+  border: 1px solid var(--ln1);
+  border-radius: 12px;
+}
+
+.mesh-kpi {
+  display: grid;
+  gap: 3px;
+  align-content: start;
+  min-width: 0;
+  padding: 13px 16px 12px;
+  border-left: 1px solid var(--ln1);
+}
+
+.mesh-kpi:first-child {
+  border-left: 0;
+}
+
+.mesh-kpi dt {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tx2);
+}
+
+.mesh-kpi dd {
+  margin: 0;
+}
+
+.mesh-kpi-v {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 26px;
+  line-height: 1.15;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--tx0);
+}
+
+.mesh-kpi-v.is-text {
+  align-items: center;
+  gap: 9px;
+  font-size: 18px;
+  line-height: 1.6;
+  letter-spacing: -0.01em;
+}
+
+.mesh-kpi-v .is-good {
+  color: var(--good);
+}
+
+.mesh-kpi-v .is-warn {
+  color: var(--sev-high);
+}
+
+.mesh-kpi-u {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--tx2);
+}
+
+.mesh-kpi-s {
+  font-size: 12px;
+  color: var(--tx2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .mesh-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .mesh-kpi:nth-child(4) {
+    border-left: 0;
+  }
+  .mesh-kpi:nth-child(n + 4) {
+    border-top: 1px solid var(--ln1);
+  }
+}
+
+@media (max-width: 640px) {
+  .mesh-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mesh-kpi:nth-child(odd) {
+    border-left: 0;
+  }
+  .mesh-kpi:nth-child(n + 3) {
+    border-top: 1px solid var(--ln1);
+  }
+}
+
+/* ---------- topology diagram ---------- */
+.mesh-diagram {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mesh-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+  font-size: 12px;
+  color: var(--tx1);
+}
+
+.mesh-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mesh-key {
+  display: inline-block;
+  width: 22px;
+  height: 0;
+  border-top: 2.5px solid var(--ac);
+}
+
+.mesh-key.is-rest {
+  border-top: 2px solid var(--tx3);
+}
+
+.mesh-key.is-gate {
+  border-top: 2px dashed var(--fair);
+}
+
+.mesh-diagram-scroll {
+  overflow-x: auto;
+}
+
+.mesh-svg {
+  display: block;
+  width: 100%;
+  min-width: 820px;
+  height: auto;
+  overflow: visible;
+}
+
+.mesh-svg text {
+  font-family: var(--font-ui);
+}
+
+.mesh-edge {
+  fill: none;
+  stroke-linecap: round;
+}
+
+.mesh-edge.is-graft {
+  stroke: var(--ac);
+  stroke-width: 2.4;
+}
+
+.mesh-edge.is-rest {
+  stroke: var(--tx3);
+  stroke-width: 1.6;
+}
+
+.mesh-edge.is-gate {
+  stroke: var(--fair);
+  stroke-width: 1.8;
+}
+
+.mesh-edge.is-dash {
+  stroke-dasharray: 5 5;
+}
+
+.mesh-ah.is-graft {
+  fill: var(--ac);
+}
+
+.mesh-ah.is-rest {
+  fill: var(--tx3);
+}
+
+.mesh-ah.is-gate {
+  fill: var(--fair);
+}
+
+/* a faint pulse of dashes travelling along each Graftcode edge: the "live" signal */
+.mesh-flow {
+  fill: none;
+  stroke: var(--tx0);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-dasharray: 3 33;
+  opacity: 0.5;
+  animation: mesh-flow 3.2s linear infinite;
+}
+
+@keyframes mesh-flow {
+  to {
+    stroke-dashoffset: -72;
+  }
+}
+
+.mesh-edge-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  paint-order: stroke;
+  stroke: var(--bg1);
+  stroke-width: 5px;
+  stroke-linejoin: round;
+}
+
+.mesh-edge-label.is-graft {
+  fill: var(--ac);
+}
+
+.mesh-edge-label.is-rest {
+  fill: var(--tx2);
+  font-weight: 500;
+}
+
+.mesh-edge-label.is-gate {
+  fill: var(--fair);
+}
+
+/* nodes */
+.mesh-node rect {
+  fill: var(--bg2);
+  stroke: var(--ln2);
+  stroke-width: 1.2;
+}
+
+.mesh-node-title {
+  font-size: 14px;
+  font-weight: 700;
+  fill: var(--tx0);
+}
+
+.mesh-node-line {
+  font-size: 12px;
+  fill: var(--tx2);
+}
+
+.mesh-port {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--ac);
+}
+
+.mesh-node-dot {
+  fill: var(--tx3);
+}
+
+.mesh-node.is-up .mesh-node-dot {
+  fill: var(--good);
+}
+
+.mesh-node.is-warn .mesh-node-dot {
+  fill: var(--sev-high);
+}
+
+.mesh-node.is-down rect {
+  stroke: var(--poor);
+  stroke-dasharray: 4 3;
+}
+
+.mesh-node.is-down .mesh-node-dot {
+  fill: var(--poor);
+}
+
+.mesh-node.is-external .mesh-node-dot {
+  fill: none;
+  stroke: var(--tx3);
+  stroke-width: 1.6;
+}
+
+/* the human sign-off gate: gold, and the only gold on the diagram */
+.mesh-gate rect {
+  fill: var(--fair-bg);
+  stroke: var(--fair);
+  stroke-width: 1.6;
+}
+
+.mesh-gate-lock {
+  fill: none;
+  stroke: var(--fair);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.mesh-gate-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  fill: var(--fair);
+}
+
+.mesh-gate-line {
+  font-size: 11.5px;
+  fill: var(--tx1);
+}
+
+/* packet and ping, started when a call is recorded */
+.mesh-packet {
+  fill: var(--ac);
+  stroke: var(--bg1);
+  stroke-width: 1.5;
+  offset-rotate: 0deg;
+  offset-distance: 0%;
+  opacity: 0;
+  animation-name: mesh-travel;
+  animation-timing-function: cubic-bezier(0.45, 0, 0.25, 1);
+  animation-fill-mode: both;
+}
+
+.mesh-packet.is-rest {
+  fill: var(--tx1);
+}
+
+@keyframes mesh-travel {
+  0% {
+    offset-distance: 0%;
+    opacity: 0;
+  }
+  10% {
+    opacity: 1;
+  }
+  90% {
+    opacity: 1;
+  }
+  100% {
+    offset-distance: 100%;
+    opacity: 0;
+  }
+}
+
+.mesh-ping {
+  fill: none;
+  stroke: var(--ac);
+  stroke-width: 2;
+  opacity: 0;
+  animation: mesh-ping 800ms var(--mesh-ease) both;
+}
+
+@keyframes mesh-ping {
+  0% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.mesh-diagram-cap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ln0);
+}
+
+.mesh-latest {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 12.5px;
+  color: var(--tx1);
+}
+
+.mesh-diagram-hint {
+  max-width: 62ch;
+}
+
+/* ---------- cards ---------- */
+.mesh-card {
+  background: var(--bg1);
+  border: 1px solid var(--ln1);
+  border-radius: var(--radius-panel, 14px);
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* the analyst is the headline feature: moonlight edge light, more air */
+.mesh-card.is-feature {
+  padding: 24px 26px;
+  gap: 16px;
+  box-shadow: inset 0 1px 0 var(--ac-ln), 0 14px 40px -24px var(--shadow);
+}
+
+.mesh-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+
+.mesh-head-text {
+  flex: 1 1 340px;
+  min-width: 0;
+}
+
+.mesh .mesh-head h2 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.mesh-card.is-feature .mesh .mesh-head h2 {
+  font-size: 20px;
+}
+
+.mesh-caption {
+  margin: 5px 0 0;
+  max-width: 78ch;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--tx2);
+}
+
+.mesh-head-aside {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.mesh-sub {
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+.mesh-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--tx1);
+}
+
+.mesh-foot {
+  margin: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--ln0);
+  max-width: 96ch;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--tx2);
+}
+
+.mesh-empty {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px dashed var(--ln2);
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--tx2);
+}
+
+.mesh-error {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--poor-ln);
+  border-radius: 8px;
+  background: var(--poor-bg);
+  font-size: 13px;
+  color: var(--tx0);
+}
+
+.mesh-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.mesh-card .btn {
+  align-self: flex-start;
+}
+
+.mesh-card .btn:focus-visible,
+.mesh-input:focus-visible,
+.mesh-code:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: 2px;
+}
+
+/* gold line: where a person comes in */
+.mesh-human {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--fair-ln);
+  border-radius: 8px;
+  background: var(--fair-bg);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tx0);
+}
+
+.mesh-human-mark {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--fair);
+}
+
+/* ---------- tags, status ---------- */
+.mesh-tag {
+  display: inline-block;
+  padding: 2px 9px;
+  border: 1px solid var(--ln2);
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--tx1);
+  white-space: nowrap;
+}
+
+.mesh-tag.is-graft {
+  border-color: var(--ac-ln);
+  background: var(--ac-bg);
+  color: var(--ac);
+}
+
+.mesh-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mesh-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--tx3);
+}
+
+.mesh-dot.is-good,
+.mesh-status.is-up .mesh-dot {
+  background: var(--good);
+  box-shadow: 0 0 0 3px var(--good-bg);
+}
+
+.mesh-dot.is-warn {
+  background: var(--sev-high);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sev-high) 16%, transparent);
+}
+
+.mesh-status.is-down .mesh-dot {
+  background: var(--poor);
+  box-shadow: 0 0 0 3px var(--poor-bg);
+}
+
+/* severity pill */
+.mesh-sev {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 12px;
+  border: 1px solid var(--ln2);
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: capitalize;
+  color: var(--tx0);
+}
+
+.mesh-sev.is-crit {
+  border-color: var(--poor-ln);
+  background: var(--poor-bg);
+  color: var(--sev-crit);
+}
+
+.mesh-sev.is-high {
+  border-color: color-mix(in srgb, var(--sev-high) 45%, transparent);
+  background: color-mix(in srgb, var(--sev-high) 13%, transparent);
+  color: var(--sev-high);
+}
+
+.mesh-sev.is-med {
+  border-color: color-mix(in srgb, var(--sev-med) 45%, transparent);
+  background: color-mix(in srgb, var(--sev-med) 13%, transparent);
+  color: var(--sev-med);
+}
+
+.mesh-sev.is-low {
+  border-color: var(--ac-ln);
+  background: var(--ac-bg);
+  color: var(--sev-low);
+}
+
+/* ---------- race ---------- */
+.mesh-run {
+  align-self: flex-start;
+}
+
+.mesh-race {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mesh-race-row {
+  display: grid;
+  grid-template-columns: 172px minmax(0, 1fr);
+  grid-template-areas:
+    'name bar'
+    '. nums';
+  align-items: center;
+  gap: 4px 14px;
+}
+
+.mesh-race-name {
+  grid-area: name;
+}
+
+.mesh-bar {
+  grid-area: bar;
+  height: 14px;
+  border-radius: 7px;
+  background: var(--bg4);
+  overflow: hidden;
+}
+
+.mesh-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 7px;
+  transform-origin: left center;
+  animation: mesh-grow 700ms var(--mesh-ease) both;
+}
+
+.mesh-bar-fill.is-graft {
+  background: var(--ac);
+}
+
+.mesh-bar-fill.is-rest {
+  background: var(--tx3);
+}
+
+@keyframes mesh-grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+.mesh-race-nums {
+  grid-area: nums;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+.mesh-race-nums b {
+  font-weight: 700;
+  color: var(--tx0);
+}
+
+.mesh-verdict {
+  margin: 4px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--ln0);
+  font-size: 13.5px;
+  line-height: 1.5;
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .mesh-race-row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: 'name' 'bar' 'nums';
+  }
+}
+
+/* ---------- tables ---------- */
+.mesh-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--ln1);
+  border-radius: 10px;
+}
+
+.mesh-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.mesh-table th,
+.mesh-table td {
+  padding: 10px 14px;
+  text-align: left;
+  border-bottom: 1px solid var(--ln0);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.mesh-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+.mesh-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--ln1);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tx2);
+}
+
+.mesh-table tbody th {
+  font-weight: 650;
+  color: var(--tx0);
+}
+
+.mesh-table tbody td {
+  color: var(--tx1);
+}
+
+.mesh-table tbody tr:hover > * {
+  background: var(--bg2);
+}
+
+.mesh-table.is-dense th,
+.mesh-table.is-dense td {
+  padding: 6px 12px;
+}
+
+.mesh-table tr.is-new > * {
+  animation: mesh-fresh 1.6s var(--mesh-ease) both;
+}
+
+@keyframes mesh-fresh {
+  from {
+    background: var(--ac-bg);
+  }
+}
+
+.mesh-num {
+  text-align: right !important;
+}
+
+/* ---------- AI surface ---------- */
+.mesh-endpoint {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 2px 7px;
+  border: 1px solid var(--ac-ln);
+  border-radius: 6px;
+  background: var(--ac-bg);
+  color: var(--ac);
+}
+
+.mesh-codebox {
+  position: relative;
+}
+
+.mesh-code {
+  margin: 0;
+  padding: 14px 16px;
+  background: var(--bg0);
+  border: 1px solid var(--ln1);
+  border-radius: 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--tx1);
+  overflow-x: auto;
+}
+
+.mesh-codebox .mesh-copy {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+/* ---------- forms ---------- */
+.mesh-form {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.mesh-label {
+  flex-basis: 100%;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tx2);
+}
+
+.mesh-input {
+  flex: 1 1 260px;
+  min-width: 0;
+  height: 38px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  background: var(--bg0);
+  border: 1px solid var(--ln1);
+  border-radius: var(--radius-button, 10px);
+  color: var(--tx0);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  caret-color: var(--ac);
+}
+
+.mesh-input:hover {
+  border-color: var(--ln2);
+}
+
+.mesh-input::placeholder {
+  color: var(--tx3);
+}
+
+.mesh-form .btn {
+  height: 38px;
+}
+
+/* ---------- AI analyst result ---------- */
+.mesh-intel {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
+  gap: 28px;
+  padding-top: 18px;
+  border-top: 1px solid var(--ln0);
+  animation: mesh-rise 380ms var(--mesh-ease) both;
+}
+
+@keyframes mesh-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@media (max-width: 900px) {
+  .mesh-intel {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.mesh-intel-main,
+.mesh-intel-side {
+  min-width: 0;
+}
+
+.mesh-summary {
+  margin: 0;
+  max-width: 68ch;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--tx0);
+}
+
+.mesh .mesh-h3 {
+  margin: 20px 0 10px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--tx2);
+}
+
+.mesh .mesh-h3.is-gold {
+  color: var(--fair);
+}
+
+/* attack story as a timeline */
+.mesh-story {
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  counter-reset: story;
+  display: grid;
+  gap: 12px;
+}
+
+.mesh-story li {
+  position: relative;
+  counter-increment: story;
+  padding-left: 38px;
+  max-width: 66ch;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--tx1);
+}
+
+.mesh-story li::before {
+  content: counter(story);
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--ac-ln);
+  border-radius: 999px;
+  background: var(--bg1);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ac);
+}
+
+.mesh-story li:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: 11.5px;
+  top: 26px;
+  bottom: -12px;
+  width: 1px;
+  background: var(--ln2);
+}
+
+.mesh-caveats {
+  margin: 14px 0 0;
+  max-width: 66ch;
+  line-height: 1.5;
+}
+
+/* risk + engine + actions */
+.mesh-intel-side {
+  padding: 18px;
+  background: var(--bg2);
+  border: 1px solid var(--ln1);
+  border-radius: 12px;
+}
+
+.mesh-risk {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.mesh-score {
+  justify-self: end;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+.mesh-score b {
+  font-size: 28px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--tx0);
+}
+
+.mesh-meter {
+  grid-column: 1 / -1;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg4);
+  overflow: hidden;
+}
+
+.mesh-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--sev-none);
+  transform-origin: left center;
+  animation: mesh-grow 800ms var(--mesh-ease) both;
+}
+
+.mesh-meter-fill.is-crit {
+  background: var(--sev-crit);
+}
+
+.mesh-meter-fill.is-high {
+  background: var(--sev-high);
+}
+
+.mesh-meter-fill.is-med {
+  background: var(--sev-med);
+}
+
+.mesh-meter-fill.is-low {
+  background: var(--sev-low);
+}
+
+.mesh-engine {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 14px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--ln1);
+  color: var(--tx1);
+}
+
+.mesh-engine svg {
+  color: var(--ac);
+}
+
+.mesh-actions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.mesh-actions li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  background: var(--bg1);
+  border: 1px solid var(--ln1);
+  border-radius: 10px;
+}
+
+.mesh-action-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.mesh-action-what {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tx0);
+  overflow-wrap: anywhere;
+}
+
+.mesh-card .btn.mesh-propose {
+  align-self: center;
+  padding: 6px 14px;
+  border-color: var(--fair-ln);
+  background: var(--fair-bg);
+  color: var(--fair);
+  font-weight: 700;
+}
+
+.mesh-card .btn.mesh-propose:hover {
+  border-color: var(--fair);
+  background: color-mix(in srgb, var(--fair) 20%, transparent);
+  color: var(--fair);
+}
+
+.mesh-card .btn.mesh-propose:focus-visible {
+  outline-color: var(--fair);
+}
+
+.mesh-needs-human {
+  flex: 0 1 220px;
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--fair);
+}
+
+/* ---------- threat intel result ---------- */
+.mesh-lookup {
+  padding: 14px 16px;
+  background: var(--bg2);
+  border: 1px solid var(--ln1);
+  border-radius: 10px;
+  animation: mesh-rise 380ms var(--mesh-ease) both;
+}
+
+.mesh-kv {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 9px 18px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.mesh-kv-row {
+  display: contents;
+}
+
+.mesh-kv dt {
+  color: var(--tx2);
+  text-transform: capitalize;
+}
+
+.mesh-kv dd {
+  margin: 0;
+  color: var(--tx0);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- motion off ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .mesh *,
+  .mesh *::before,
+  .mesh *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+  .mesh-flow,
+  .mesh-packet,
+  .mesh-ping {
+    display: none;
+  }
+}

@@ -1,0 +1,114 @@
+/* Nightshift Console · design tokens (night-ink and moonlight; gold = a human must act). Apply .vg-dark or .vg-light on the root. */
+.vg-dark {
+  --bg0: #0A111B; /* Page background */
+  --bg1: #101A27; /* Panels, header, cards on page */
+  --bg2: #162233; /* Card interior, rows, inputs */
+  --bg3: #1D2C40; /* Hover, selected row */
+  --bg4: #27394F; /* Track backgrounds (bars), strong hover */
+  --ln0: #172334; /* Hairline dividers */
+  --ln1: #243549; /* Card and input borders */
+  --ln2: #364B63; /* Button borders, scrollbar */
+  --tx0: #EBF0F6; /* Primary text */
+  --tx1: #B8C5D4; /* Secondary text */
+  --tx2: #8D9FB3; /* Muted text, labels */
+  --tx3: #7488A0; /* Placeholder, tertiary */
+  --ac: #A9CBEB; /* Accent: moon blue (links, primary buttons, active tab) */
+  --ac-bg: rgba(169,203,235,0.12); /* Accent tint background */
+  --ac-ln: rgba(169,203,235,0.42); /* Accent tint border */
+  --ac-tx: #0A111B; /* Text on accent */
+  --good: #5CC49A; /* Good level */
+  --good-bg: rgba(92,196,154,0.11); /* Good tint */
+  --good-ln: rgba(92,196,154,0.38); /* Good border */
+  --fair: #F6B93B; /* Gold: a human must act (needs sign-off, fair level) */
+  --fair-bg: rgba(246,185,59,0.12); /* Gold tint */
+  --fair-ln: rgba(246,185,59,0.46); /* Gold border */
+  --poor: #F0566C; /* Poor level, destructive */
+  --poor-bg: rgba(240,86,108,0.12); /* Poor tint */
+  --poor-ln: rgba(240,86,108,0.45); /* Poor border */
+  --sev-crit: #F0566C; /* Severity critical */
+  --sev-high: #F2793A; /* Severity high */
+  --sev-med: #C3C77E; /* Severity medium */
+  --sev-low: #78A6DA; /* Severity low */
+  --sev-none: #7488A0; /* Severity noise */
+  --vio: #A5B8DC; /* AI / agent contribution (muted steel blue) */
+  --vio-bg: rgba(165,184,220,0.13); /* AI / agent tint */
+  --scrim: rgba(2,5,10,0.66); /* Drawer scrim */
+  --shadow: rgba(0,0,0,0.6); /* Elevation shadow colour */
+  --spot: rgba(2,5,10,0.7); /* Tour spotlight */
+  --dt-red: #D92424; /* DeepTempo brand red */
+  --dt-black: #0C0A0E; /* DeepTempo brand black */
+  --dt-silver: #A9B0B8; /* DeepTempo brand silver */
+}
+.vg-light {
+  --bg0: #EEF2F5; /* Page background */
+  --bg1: #FFFFFF; /* Panels, header, cards on page */
+  --bg2: #F6F8FA; /* Card interior, rows, inputs */
+  --bg3: #EAEFF3; /* Hover, selected row */
+  --bg4: #DEE5EB; /* Track backgrounds (bars), strong hover */
+  --ln0: #E1E7EC; /* Hairline dividers */
+  --ln1: #D0D9E1; /* Card and input borders */
+  --ln2: #B2BFCB; /* Button borders, scrollbar */
+  --tx0: #0F1923; /* Primary text */
+  --tx1: #34475A; /* Secondary text */
+  --tx2: #526579; /* Muted text, labels */
+  --tx3: #66798C; /* Placeholder, tertiary */
+  --ac: #2F6F9F; /* Accent: moon blue (links, primary buttons, active tab) */
+  --ac-bg: rgba(47,111,159,0.09); /* Accent tint background */
+  --ac-ln: rgba(47,111,159,0.38); /* Accent tint border */
+  --ac-tx: #FFFFFF; /* Text on accent */
+  --good: #1F7A56; /* Good level */
+  --good-bg: rgba(31,122,86,0.09); /* Good tint */
+  --good-ln: rgba(31,122,86,0.35); /* Good border */
+  --fair: #9A5F0A; /* Gold: a human must act (needs sign-off, fair level) */
+  --fair-bg: rgba(154,95,10,0.12); /* Gold tint */
+  --fair-ln: rgba(154,95,10,0.40); /* Gold border */
+  --poor: #C42A4A; /* Poor level, destructive */
+  --poor-bg: rgba(196,42,74,0.08); /* Poor tint */
+  --poor-ln: rgba(196,42,74,0.35); /* Poor border */
+  --sev-crit: #C42A4A; /* Severity critical */
+  --sev-high: #B84F0C; /* Severity high */
+  --sev-med: #6B6A14; /* Severity medium */
+  --sev-low: #3F6FA3; /* Severity low */
+  --sev-none: #66798C; /* Severity noise */
+  --vio: #4A6A93; /* AI / agent contribution (muted steel blue) */
+  --vio-bg: rgba(74,106,147,0.09); /* AI / agent tint */
+  --scrim: rgba(15,25,35,0.38); /* Drawer scrim */
+  --shadow: rgba(15,25,35,0.18); /* Elevation shadow colour */
+  --spot: rgba(15,25,35,0.55); /* Tour spotlight */
+  --dt-red: #D92424; /* DeepTempo brand red */
+  --dt-black: #0C0A0E; /* DeepTempo brand black */
+  --dt-silver: #8A939E; /* DeepTempo brand silver */
+}
+
+:root {
+  --font-ui: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-mono: 'Roboto Mono', monospace;
+  --radius-pill-sm: 8px;
+  --radius-button: 10px;
+  --radius-card-inner: 10px;
+  --radius-card: 14px;
+  --radius-panel: 12px;
+  --radius-round: 999px;
+  --size-button-sm: 28px;
+  --size-button: 36px;
+  --size-tab: 38px;
+  --size-state-pill: 22px;
+  --size-header-row: 52px;
+  --size-nav-row: 46px;
+  --size-search: 38px;
+  /* Layout (DESIGN.md §7): reading pages cap at --page-max, free text on data pages at
+     --text-max, and a table's main column never narrows below --col-main-min. */
+  --page-max: 1280px;
+  --text-max: 75ch;
+  --col-main-min: 200px;
+}
+
+/* Motion */
+@keyframes vg-rise{from{transform:translateY(8px);opacity:0}to{transform:translateY(0);opacity:1}}
+@keyframes vg-fade{from{opacity:0}to{opacity:1}}
+@keyframes vg-slide-in{from{transform:translateX(40px);opacity:0}to{transform:translateX(0);opacity:1}}
+@keyframes vg-fuse{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+@keyframes vg-blink{0%,100%{opacity:1}50%{opacity:.25}}
+@keyframes vg-breathe{0%,100%{opacity:.55}50%{opacity:1}}
+@keyframes vg-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}

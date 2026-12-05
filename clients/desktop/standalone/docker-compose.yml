@@ -1,0 +1,360 @@
+# Standalone stack: every service runs from a published image, so the app needs
+# no source tree, venv, Python or Node — only Docker. Mirrors
+# infra/docker/docker-compose.yml minus the build: contexts and the dev-only services.
+#
+# Its own project name and unnamed containers keep it isolated from a dev stack
+# (project "docker", containers deeptempo-*) so both can coexist on one machine.
+# Only the backend publishes a port; everything else stays on the internal
+# network. The app mints three Postgres passwords per install: the owner's,
+# vigil_app's and vigil_agent's, all different. It resets them on every start,
+# so older volumes pick them up too. App containers receive only the vigil_app
+# password, and the agent containers only the vigil_agent one.
+# It also mints a Redis password once per install; redis takes it on every
+# start, so a volume from before it existed is password-protected from then on.
+name: vigil
+
+# Both agent processes take the same environment (see x-agent-env in
+# infra/docker/docker-compose.yml): a URL that drifts between them is a run that
+# behaves differently depending on which process picked it up.
+x-agent-env: &agent-env
+  - POSTGRES_HOST=postgres
+  - POSTGRES_PORT=5432
+  - POSTGRES_DB=deeptempo_soc
+  # vigil_agent, not vigil_app: the agent tables and nothing else (0081_agent_role).
+  # Set by the desktop app; empty, the upgrade one-shot refuses and nothing starts.
+  - POSTGRES_USER=vigil_agent
+  - POSTGRES_PASSWORD=${POSTGRES_AGENT_PASSWORD:-}
+  - REDIS_URL=redis://redis:6379/0
+  # services/agent/core/db.ts reads the password only beside host/port, not the URL.
+  - REDIS_HOST=redis
+  - REDIS_PORT=6379
+  - REDIS_DB=0
+  - REDIS_PASSWORD=${REDIS_PASSWORD:?set by the desktop app}
+  # Each defaults to localhost:6987, which is the agent container itself here.
+  - VIGIL_PLAYBOOKS_URL=http://backend:6987/internal/playbooks
+  - VIGIL_PRICING_URL=http://backend:6987/internal/pricing
+  - VIGIL_RUNS_URL=http://backend:6987/internal/runs
+  - VIGIL_TOOLS_URL=http://backend:6987/internal/tools/invoke
+  # Same secret the backend checks; empty means every /internal call is a 503.
+  - AGENT_INTERNAL_TOKEN=${AGENT_INTERNAL_TOKEN:?set by the desktop app}
+  - BIFROST_URL=http://bifrost:8080
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    environment:
+      POSTGRES_DB: deeptempo_soc
+      POSTGRES_USER: deeptempo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set by the desktop app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set by the desktop app}
+      POSTGRES_INITDB_ARGS: "-E UTF8"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deeptempo -d deeptempo_soc"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - vigil
+
+  redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    volumes:
+      - redis_data:/data
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?set by the desktop app}
+    # The password goes to redis-server as config on stdin (`-`), never as an
+    # argument: an expanded --requirepass would sit in redis-server's
+    # /proc/<pid>/cmdline, which every host user can read, until Redis retitles
+    # itself. printf is a shell builtin; sed only sees the escape expression.
+    command:
+      - sh
+      - -c
+      - |
+        exec redis-server - --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction <<EOF
+        requirepass "$$(printf '%s' "$$REDIS_PASSWORD" | sed 's/[\\"]/\\&/g')"
+        EOF
+    healthcheck:
+      # REDISCLI_AUTH is redis-cli's own way to take the password without argv.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - vigil
+
+  bifrost:
+    # Pinned to match infra/docker/docker-compose.yml; see the note there before bumping.
+    image: maximhq/bifrost:${BIFROST_IMAGE_TAG:-v2.2.1@sha256:a8942692af7b4b89196cd8fc33653b7353488dfd58b24078fe793b8574a8084b}
+    environment:
+      - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
+      # Same file as the server stack (prepare-standalone.js copies it).
+      # Empty is rejected: an unset password would enable auth and lock /api/*.
+      - BIFROST_ADMIN_PASSWORD=${BIFROST_ADMIN_PASSWORD:?set by the desktop app}
+      # config.json names both; empty means getbifrost.ai's sheets, absent is fatal.
+      - BIFROST_PRICING_URL=
+      - BIFROST_PARAMS_URL=
+    volumes:
+      # The file is the bootstrap; the volume is where Bifrost keeps what it was
+      # told at runtime. The app runs `compose down` on quit, so without it every
+      # UI change (keys, virtual keys, budgets) lasted until the next quit.
+      - bifrost_data:/app/data
+      - ./bifrost-config.json:/app/data/config.json:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # wget --spider does HEAD and Bifrost /health only answers GET (405 on HEAD).
+      # Proxy vars cleared: busybox wget ignores no_proxy, so a gateway proxy would catch this loopback probe.
+      test: ["CMD-SHELL", "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY wget -qO- http://localhost:8080/health | grep -q '\"status\":\"ok\"'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    # Host Ollama: implicit on Docker Desktop, required on native Linux Docker.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - vigil
+
+  backend:
+    image: ghcr.io/vigil-soc/vigil-backend:${VIGIL_VERSION}
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=deeptempo_soc
+      - POSTGRES_USER=vigil_app
+      - POSTGRES_PASSWORD=${POSTGRES_APP_PASSWORD:?set by the desktop app}
+      - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
+      - BIFROST_URL=http://bifrost:8080
+      - BIFROST_ADMIN_PASSWORD=${BIFROST_ADMIN_PASSWORD:?set by the desktop app}
+      - REDIS_URL=redis://redis:6379/0
+      # core/redis_client.py applies this over REDIS_URL.
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?set by the desktop app}
+      - PYTHONUNBUFFERED=1
+      # Auth stays on (DEV_MODE defaults to false in the image). The app mints
+      # this per install and persists it; the backend fails closed without it.
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?set by the desktop app}
+      - AGENT_INTERNAL_TOKEN=${AGENT_INTERNAL_TOKEN:?set by the desktop app}
+      # core/config.py defaults to localhost:6989, which is nothing here.
+      - AGENT_URL=http://agent-serve:6989
+      # This stack has no background service. Install readiness says so
+      # instead of reporting the daemon probe's not_running.
+      - VIGIL_DESKTOP_APP=true
+      - VIGIL_UPGRADE_DIR=/var/lib/vigil-upgrade
+      - SHELL_SOCKET=/run/vigil/shell/shell.sock
+    ports:
+      - "127.0.0.1:6987:6987"
+    volumes:
+      # Must track HOME in Dockerfile.backend, or every UI-configured key dies
+      # on restart. The image pre-creates the dir owned by 1000:1000 so a fresh
+      # named volume inherits that; a volume from before #701 does not, and has
+      # to be recreated.
+      - vigil_home:/home/vigil/.vigil
+      - upgrade_state:/var/lib/vigil-upgrade
+      # Detection rule repositories, fetched from Settings. Pre-created by the
+      # image like the State Directory, and kept out of it.
+      - detection_rules:/home/vigil/security-detections
+      - agent_shell_socket:/run/vigil/shell
+    # logs/ is workdir-relative and /app is root-owned, so tmpfs is the only
+    # mount that can carry the right owner. Keep uid/gid in step with
+    # Dockerfile.backend.
+    tmpfs:
+      - /app/logs:uid=1000,gid=1000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bifrost:
+        condition: service_healthy
+      agent-shell:
+        condition: service_started
+      upgrade:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - vigil
+
+  # Agent layer: one image, two commands. The worker drains BullMQ `agent-runs`;
+  # serve answers AGENT_URL. Neither publishes a port — the private network plus
+  # the bearer token is what keeps them off the host.
+  agent-worker:
+    image: ghcr.io/vigil-soc/vigil-agent:${VIGIL_VERSION}
+    command: ["node", "dist/worker.js"]
+    environment: *agent-env
+    healthcheck:
+      # 6990 is probes only; Node 20 has global fetch, so no curl in the image.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:6990/readyz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+      upgrade:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - vigil
+
+  agent-serve:
+    image: ghcr.io/vigil-soc/vigil-agent:${VIGIL_VERSION}
+    command: ["node", "dist/serve.js"]
+    environment: *agent-env
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:6989/readyz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    # An SSE stream can sit on one model call for minutes.
+    stop_grace_period: 120s
+    # Postgres only, plus the upgrade one-shot: serve never touches the queue.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+      upgrade:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - vigil
+
+  # The read-only case shell (#4199), from the agent image already in the
+  # offline bundle. No network; the backend reaches it over a socket volume.
+  agent-shell:
+    image: ghcr.io/vigil-soc/vigil-agent:${VIGIL_VERSION}
+    command: ["node", "dist/shell.js"]
+    # Root, for setpriv, with only what it needs: SETUID/SETGID to drop each call
+    # to a pool uid, KILL to end a call's processes. The image's USER is 1000.
+    user: "0:0"
+    environment:
+      SHELL_SOCKET: /run/vigil-shell/sock/shell.sock
+    network_mode: none
+    read_only: true
+    # Each call's view, unpacked by its owner uid into a 0750 directory and
+    # deleted after. Only owners (group 60999) may create here, and nobody may
+    # list it; the command's uid may only pass through to its own directory.
+    tmpfs:
+      - /work:size=512m,mode=1731,gid=60999
+    # No /dev/shm: a file left there would outlive the call.
+    ipc: none
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL]
+    security_opt:
+      - no-new-privileges:true
+    # Reaps what a killed command's children leave re-parented to PID 1.
+    init: true
+    # Bounds every call together; each runner is also held to 64 processes and
+    # 32 MiB per file (shell.ts).
+    pids_limit: 512
+    mem_limit: 1g
+    healthcheck:
+      # Over the socket: the container has no network to fetch on.
+      test: ["CMD", "node", "-e", "require('http').get({socketPath: '/run/vigil-shell/sock/shell.sock', path: '/healthz'}, r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      # Shared with the backend alone.
+      - agent_shell_socket:/run/vigil-shell/sock
+    restart: unless-stopped
+
+  # Snapshot before the upgrade one-shot. No backups.json on a desktop install,
+  # so the point lands in the upgrade directory. Writes restore-point there;
+  # the upgrade service passes it and does not take another.
+  backup-pre-upgrade:
+    image: ghcr.io/vigil-soc/vigil-backend:${VIGIL_VERSION}
+    environment:
+      HOME: /home/vigil
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: deeptempo_soc
+      POSTGRES_USER: deeptempo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set by the desktop app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set by the desktop app}
+      VIGIL_BACKUP_OWNER_CONNECTION: "1"
+      VIGIL_UPGRADE_DIR: /var/lib/vigil-upgrade
+      VIGIL_UPGRADE_ACK_VERSION: ${VIGIL_UPGRADE_ACK_VERSION:-}
+      VIGIL_UPGRADE_ACK_REASON: ${VIGIL_UPGRADE_ACK_REASON:-}
+      # The desktop restore runs this service and empties the agent-run queue.
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set by the desktop app}
+    volumes:
+      - vigil_home:/home/vigil/.vigil
+      - upgrade_state:/var/lib/vigil-upgrade
+      - bifrost_data:/var/lib/vigil/bifrost
+    entrypoint:
+      - python
+      - -m
+      - core.backup
+      - pre-upgrade
+      - --bifrost-data
+      - /var/lib/vigil/bifrost
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+    networks:
+      - vigil
+
+  # Schema, then vigil_app's and vigil_agent's passwords. restart "no": a refusal leaves the API
+  # and the agent processes unstarted.
+  upgrade:
+    image: ghcr.io/vigil-soc/vigil-backend:${VIGIL_VERSION}
+    environment:
+      HOME: /home/vigil
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: deeptempo_soc
+      POSTGRES_USER: deeptempo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set by the desktop app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set by the desktop app}
+      POSTGRES_AGENT_PASSWORD: ${POSTGRES_AGENT_PASSWORD:-}
+      VIGIL_UPGRADE_DIR: /var/lib/vigil-upgrade
+      VIGIL_UPGRADE_ACK_VERSION: ${VIGIL_UPGRADE_ACK_VERSION:-}
+      VIGIL_UPGRADE_ACK_REASON: ${VIGIL_UPGRADE_ACK_REASON:-}
+    volumes:
+      - upgrade_state:/var/lib/vigil-upgrade
+      - ./upgrade-oneshot.sh:/upgrade-oneshot.sh:ro
+      - ./initdb/00_apply.sh:/vigil-app-password.sh:ro
+    entrypoint:
+      - /bin/sh
+      - /upgrade-oneshot.sh
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+    restart: "no"
+    networks:
+      - vigil
+
+volumes:
+  postgres_data:
+  redis_data:
+  vigil_home:
+  detection_rules:
+  bifrost_data:
+  upgrade_state:
+  agent_shell_socket:
+
+networks:
+  vigil:

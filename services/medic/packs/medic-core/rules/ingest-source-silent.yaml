@@ -1,0 +1,48 @@
+# I-1 umbrella · polls succeed, nothing arrives. The causes that still return an
+# empty, successful fetch at 8f98bdf6 land here (I-1.d inferred, its B5 line is
+# gone); the ones that now raise (I-1.a #1605, I-1.e, I-1.k) show as failing polls.
+# "Recent success" is the larger of 30 min (twice the longest default interval,
+# Security Hub 900 s) and this source's own interval plus a few minutes
+# (sources.due_at: one poll's run plus the sensor's minute).
+# A floor that skipped findings over the same quiet window is the operator's
+# filter, not a defect, so the rule stays quiet. The count is absent on an
+# older Vigil: absent_for is then true from the signal's own reads, and a bare
+# increase would make the whole rule unknown. A counter still at 0 has never
+# risen, so that is silence too, with no need to wait out the window. A higher
+# count keeps the rule quiet while it rose inside the window.
+apiVersion: medic.rules/v1
+kind: Rule
+id: ingest.source-silent
+title: Enabled source reports healthy polls but has delivered no findings
+revision: 3
+fault: {class: ingest, mode: I-1, causes: [I-1.d]}
+lane: 3
+detection: absence
+signals:
+  enabled:      {sample: {signal: federation_sources, key: sources.enabled, by: [source]}}
+  last_success: {sample: {signal: federation_sources, key: sources.last_success_at, by: [source]}}
+  due:          {sample: {signal: federation_sources, key: sources.due_at, by: [source]}}
+  arrivals:     {sample: {signal: triage, key: sources.arrivals, by: [source]}}
+  filtered:     {sample: {signal: federation_sources, key: sources.filtered_total, by: [source]}}
+group_by: [source]
+when:
+  all:
+    - {fn: latest, signal: enabled, op: "==", value: true}
+    - any:
+        - {fn: age, signal: last_success, op: "<", value: 1800}
+        - {fn: age, signal: due, op: "<", value: 300}
+    - {fn: increase, signal: arrivals, window: {param: quiet_window}, op: "==", value: 0}
+    - any:
+        - {fn: absent_for, signal: filtered, window: {param: quiet_window}}
+        - {fn: latest, signal: filtered, op: "==", value: 0}
+        - {fn: increase, signal: filtered, window: {param: quiet_window}, op: "==", value: 0}
+for: 15m
+keep_firing_for: 30m
+params:
+  quiet_window: {type: duration, default: 24h, min: 1h, max: 48h}
+advice:
+  summary: The source is polled without errors but has sent no findings for the whole quiet window.
+  fix: >-
+    Check the source's credentials and configuration in Settings, Integrations,
+    and confirm the source itself produced alerts in this period. If it did and
+    both are correct, report it as a Vigil defect with this incident.

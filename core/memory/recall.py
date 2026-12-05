@@ -1,0 +1,785 @@
+"""Reading episodic memory (#732): an entity's history, and the log of the read.
+
+One query serves both callers. A hunt worker calls ``recall_entity`` mid-run and
+gets the mapping as the single row of a ToolResult; the run-start read hands the
+same function the keys its harness extracted and journals the same mapping as the
+recall event. A second query for the second caller would be a second contract,
+and the second one drifts.
+
+Three things the query has to get right, and each of them fails quietly rather
+than loudly if it does not.
+
+**A total order.** ``LIMIT`` over a partial order lets Postgres return a
+different set on identical data. Nothing errors; the run simply remembers
+something else, and it surfaces a release later as a replay diff. Ties break on
+the primary key, which is what :data:`RECALL_ORDER` says and what the recall
+indexes are built for.
+
+**A per-key cap before the overall budget, as a LATERAL.** A trailing ``LIMIT``
+lets one entity present in every hunt -- a resolver, a domain controller -- spend
+the whole budget on itself, which makes memory *less* useful the more of it there
+is. The cap is applied per key and per kind, inside a lateral, before the overall
+cap sees a row.
+
+**The dropped count is reported.** A caller shown a partial view has no way to
+tell it apart from an entity with a short history unless it is told.
+
+``concluded_at <= as_of`` is a freshness filter and nothing more, never a
+substitute for logging the rows. ``27_episodic_read_log.sql`` says why on the
+column that carries it.
+
+The log is written here, inside the query, rather than at either call site, so a
+read through ``/internal/tools/invoke`` and a direct ``execute_backend_tool``
+leave the same record. What it is for, and why it alone is retained, is stated on
+the table in ``infra/database/init/27_episodic_read_log.sql``.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Tuple,
+)
+
+from sqlalchemy import Text as SAText
+from sqlalchemy import bindparam, text
+from sqlalchemy.dialects.postgresql import ARRAY as PGArray
+from sqlalchemy.orm import Session
+
+from core.agents.attribution import column_present, current_claims
+from core.agents.mcp_tools import MCPFailure
+from core.memory import parallel_hold
+from core.memory.entity_keys import normalise_key, normalise_keys
+from core.memory.offered import _OFFERED, _RESTRICTED_CASE  # noqa: F401 - re-exported
+from core.memory.recall_contract import (
+    DROPPED_KINDS,
+    ENTITY_KEY_TYPES,
+    RECALL_COLLAPSE_BIN,
+    RECALL_COLLAPSE_ORIGIN,
+    RECALL_IGNORED_ARGS,
+    RECALL_KEY_ARGS,
+    RECALL_ORDER,
+    RECALL_OVERALL_CAP,
+    RECALL_PER_KEY_CAP,
+    RECALL_TOOL,
+    UNKNOWN_CALLER,
+    InvestigationKind,
+    empty_dropped,
+    recall_ranking,
+)
+from core.storage.unit_of_work import unit_of_work
+from core.workflows.redecision_hold import redecision_close
+
+Args = Dict[str, Any]
+Row = Dict[str, Any]
+
+# The kinds, in the order a result presents them, and the keys of `dropped` and
+# `row_counts` too -- the contract's tuple rather than a second copy of it, so a
+# kind added there cannot be one this module quietly stops returning.
+KINDS: Tuple[str, ...] = DROPPED_KINDS
+
+# What the overall budget is spent across. Notes are a person's few words on an
+# entity, capped per key alone, so a busy read never withholds one.
+UNCAPPED_KINDS: Tuple[str, ...] = ("notes",)
+OVERALL_KINDS: Tuple[str, ...] = tuple(k for k in KINDS if k not in UNCAPPED_KINDS)
+
+
+# RECALL_ORDER as (field, descending) pairs. Both the SQL below and the overall
+# cap in Python sort on these, because the result and the read log report
+# RECALL_ORDER as the basis the rows were chosen on -- and a step that restated
+# the order instead of deriving it would go on keeping the old rows while the
+# result reported the new constant, which is the drift this exists to prevent.
+_ORDER_TERMS: Tuple[Tuple[str, bool], ...] = tuple(
+    (term.split()[0], term.split()[-1].upper() == "DESC")
+    for term in RECALL_ORDER.split(",")
+)
+
+# The term the kind has to outrank; see _apply_overall_cap.
+_PRIMARY_KEY = "id"
+
+
+def _order_by(alias: str) -> str:
+    """RECALL_ORDER as a clause on one alias."""
+    return ", ".join(f"{alias}.{term.strip()}" for term in RECALL_ORDER.split(","))
+
+
+# One statement per kind, and two laterals in it: how many distinct rows matched
+# at all, and the per-key capped page of them. Two statements would read two
+# snapshots under READ COMMITTED, and the dropped count would then describe a set
+# nobody was shown.
+#
+# The total counts distinct rows over *all* the keys, not per key. A Verdict
+# naming two of the queried keys matches twice and is returned once, so a per-key
+# sum would report ten rows withheld where five distinct conclusions were.
+#
+# The outer ORDER BY is not decoration. Without it the join order is Postgres's
+# to choose, and the dedup in _page -- that same Verdict, arriving twice -- would
+# keep whichever copy came first.
+def _statement(
+    table: str,
+    predicate: str,
+    matches_any: str,
+    columns: str,
+    scoped: bool = True,
+    collapse: bool = False,
+    hold: str = "",
+) -> Any:
+    shown = f" AND {_OFFERED}" if scoped else ""
+    # A verdict returned through two keys keeps the copy with the larger burst, so
+    # the rows _page folds away are accounted for on the row it keeps.
+    copies = " r.burst_count DESC," if collapse else ""
+    if collapse:
+        matched, page = _collapsed_laterals(table, predicate, shown, hold)
+    else:
+        # Nothing folds, so every matched row is its own representative.
+        matched = f"""
+            SELECT count(*) AS total, count(*) AS reps
+            FROM {table} AS c
+            WHERE {matches_any.format(alias="c")} AND c.concluded_at <= :as_of{shown.format(alias="c")}{hold.format(alias="c")}"""
+        page = f"""
+            SELECT *
+            FROM {table} AS p
+            WHERE {predicate.format(alias="p")} AND p.concluded_at <= :as_of{shown.format(alias="p")}{hold.format(alias="p")}"""
+    return text(f"""
+        SELECT m.total AS matched_total, m.reps AS matched_reps, {columns}
+        FROM unnest(CAST(:keys AS text[])) AS k(key)
+        CROSS JOIN LATERAL ({matched}
+        ) AS m
+        CROSS JOIN LATERAL (
+            SELECT * FROM ({page}) AS p
+            ORDER BY {_order_by("p")}
+            LIMIT :per_key_cap
+        ) AS r
+        ORDER BY {_order_by("r")},{copies} k.key ASC
+        """).bindparams(bindparam("keys", type_=PGArray(SAText)))
+
+
+def _burst_partition(alias: str) -> str:
+    """RECALL_COLLAPSE's group within one queried key: outcome, trust, UTC bin."""
+    return (
+        f"{alias}.outcome, {alias}.trust, date_bin(CAST('{RECALL_COLLAPSE_BIN}' AS interval), "
+        f"{alias}.concluded_at, CAST('{RECALL_COLLAPSE_ORIGIN}' AS timestamptz))"
+    )
+
+
+def _collapsed_laterals(
+    table: str, predicate: str, shown: str, hold: str = ""
+) -> Tuple[str, str]:
+    """The total and page laterals with bursts folded to their newest row.
+
+    In SQL and before the LIMIT, so the per-key cap counts representatives. The
+    total reports two counts over distinct rows across all keys: every match, and
+    those that represent a burst under at least one key -- the rest were folded
+    away under every key that matched them, and are what ``collapsed`` reports.
+    """
+    matched = f"""
+            SELECT count(*) AS total, count(*) FILTER (WHERE t.rep) AS reps
+            FROM (
+                SELECT c.id, bool_or(c.burst_rank = 1) AS rep
+                FROM (
+                    SELECT c.id, row_number() OVER (
+                        PARTITION BY k.key, {_burst_partition("c")}
+                        ORDER BY {_order_by("c")}) AS burst_rank
+                    FROM unnest(CAST(:keys AS text[])) AS k(key)
+                    JOIN {table} AS c ON {predicate.format(alias="c")}
+                    WHERE c.concluded_at <= :as_of{shown.format(alias="c")}{hold.format(alias="c")}
+                ) AS c
+                GROUP BY c.id
+            ) AS t"""
+    page = f"""
+            SELECT * FROM (
+                SELECT p.*,
+                    row_number() OVER (b ORDER BY {_order_by("p")}) AS burst_rank,
+                    count(*) OVER b AS burst_count,
+                    min(p.concluded_at) OVER b AS burst_first,
+                    max(p.concluded_at) OVER b AS burst_last
+                FROM {table} AS p
+                WHERE {predicate.format(alias="p")} AND p.concluded_at <= :as_of{shown.format(alias="p")}{hold.format(alias="p")}
+                WINDOW b AS (PARTITION BY {_burst_partition("p")})
+            ) AS p
+            WHERE p.burst_rank = 1"""
+    return matched, page
+
+
+# A re-decision drops imported verdicts and gaps. Sightings stay. Live reads
+# pass drop_imported false, so the predicate adds nothing.
+_IMPORTED_HOLD = (
+    " AND (NOT CAST(:drop_imported AS boolean)"
+    " OR {alias}.investigation_kind <> 'imported')"
+)
+
+# A Parallel Run's hold (#5466): under a run's claims, imported rows from the run's
+# window are left out. A verdict sits at its first_seen (the vendor's creation
+# time); a sighting spans first_seen to last_seen and is held when that overlaps.
+# Bound as aware UTC against timestamptz, so the session timezone cannot shift it.
+_HOLD_ON = "CAST(:hold_on AS boolean) AND {alias}.investigation_kind = 'imported' AND "
+_FROM, _TO = "CAST(:hold_from AS timestamptz)", "CAST(:hold_to AS timestamptz)"
+_HELD = {
+    "verdicts": f"{_HOLD_ON}{{alias}}.first_seen BETWEEN {_FROM} AND {_TO}",
+    "sightings": f"{_HOLD_ON}{{alias}}.first_seen <= {_TO} AND {{alias}}.last_seen >= {_FROM}",
+}
+_RUN_HOLD = {kind: f" AND NOT ({cond})" for kind, cond in _HELD.items()}
+
+
+# Sightings carry the key on a column. Verdicts and Gaps name their subjects in
+# an array -- typically one to three entities, not the 38 to 76 their evidence
+# touched (ADR 0016) -- and the containment operator is what the GIN indexes on
+# subject_entities answer.
+_BY_KEY = "{alias}.entity_key = k.key"
+_BY_SUBJECT = "{alias}.subject_entities @> ARRAY[k.key]"
+
+# The same joins against the whole key list at once, for the distinct total the
+# per-key cap is measured against. Both are the indexed forms: `= ANY` uses the
+# recall index and the overlap operator uses the GIN one.
+_ANY_KEY = "{alias}.entity_key = ANY(CAST(:keys AS text[]))"
+_ANY_SUBJECT = "{alias}.subject_entities && CAST(:keys AS text[])"
+
+_SIGHTING_COLUMNS = (
+    "r.id, r.entity_key, r.investigation_kind, r.investigation_id, "
+    "r.source_system, r.hit_count, r.attacker_influenceable, "
+    "r.first_seen, r.last_seen, r.concluded_at"
+)
+_VERDICT_COLUMNS = (
+    "r.id, r.investigation_kind, r.investigation_id, r.hypothesis_id, "
+    "r.statement, r.outcome, r.rationale, r.subject_entities, "
+    "r.attacker_influenceable_only, r.trust, r.first_seen, r.last_seen, "
+    "r.window_source, r.concluded_at, "
+    "k.key AS burst_key, r.burst_count, r.burst_first, r.burst_last"
+)
+_GAP_COLUMNS = (
+    "r.id, r.investigation_kind, r.investigation_id, r.hypothesis_id, "
+    "r.statement, r.disposition, r.reason, r.subject_entities, r.concluded_at"
+)
+
+_NOTE_COLUMNS = "r.id, r.entity_key, r.statement, r.written_by, r.concluded_at"
+
+_QUERIES = {
+    "sightings": _statement(
+        "episodic_sightings",
+        _BY_KEY,
+        _ANY_KEY,
+        _SIGHTING_COLUMNS,
+        hold=_RUN_HOLD["sightings"],
+    ),
+    "verdicts": _statement(
+        "episodic_verdicts",
+        _BY_SUBJECT,
+        _ANY_SUBJECT,
+        _VERDICT_COLUMNS,
+        collapse=True,
+        hold=_IMPORTED_HOLD + _RUN_HOLD["verdicts"],
+    ),
+    "gaps": _statement(
+        "episodic_gaps",
+        _BY_SUBJECT,
+        _ANY_SUBJECT,
+        _GAP_COLUMNS,
+        hold=_IMPORTED_HOLD,
+    ),
+    # Notes are an analyst's, keyed to no case: install-wide (a stated limit).
+    "notes": _statement(
+        "episodic_notes", _BY_KEY, _ANY_KEY, _NOTE_COLUMNS, scoped=False
+    ),
+}
+
+# Fetched for the Verdicts that survived both caps rather than joined into the
+# page above, which would multiply a Verdict by its sources and spend the per-key
+# cap on copies of one conclusion.
+_VERDICT_SOURCES = text("""
+    SELECT verdict_id, source_system, stance, source_tier
+    FROM episodic_verdict_sources
+    WHERE verdict_id = ANY(CAST(:verdict_ids AS bigint[]))
+    ORDER BY verdict_id ASC, source_system ASC
+    """)
+
+# Imported rows the hold withheld from a read, per kind: distinct rows the read
+# would otherwise have offered (same filters, the hold inverted).
+_HELD_COUNTS = {
+    kind: text(f"""
+        SELECT count(DISTINCT c.id) FROM {table} AS c
+        WHERE {matches.format(alias="c")} AND c.concluded_at <= :as_of
+          AND {_OFFERED.format(alias="c")}{imported.format(alias="c")}
+          AND {_HELD[kind].format(alias="c")}""").bindparams(
+        bindparam("keys", type_=PGArray(SAText))
+    )
+    for kind, table, matches, imported in (
+        ("verdicts", "episodic_verdicts", _ANY_SUBJECT, _IMPORTED_HOLD),
+        ("sightings", "episodic_sightings", _ANY_KEY, ""),
+    )
+}
+
+_LOG_CASTS = {
+    "keys": "text[]",
+    "row_counts": "jsonb",
+    "dropped": "jsonb",
+    "ranking": "jsonb",
+}
+# Columns a process started before the revision may not have yet.
+_OPTIONAL_LOG_COLUMNS = ("caller_principal_id", "own_case", "hold_run_id")
+
+
+_EXPIRE_READ_LOG = text("DELETE FROM episodic_read_log WHERE ts < :cutoff")
+
+_log_columns: Dict[str, bool] = {}
+
+
+def _log_column(session: Session, column: str) -> bool:
+    """Cached: a process started before the revision does not grow the column."""
+    if column not in _log_columns:
+        _log_columns[column] = column_present(session, "episodic_read_log", column)
+    return _log_columns[column]
+
+
+def iso(value: Any) -> Any:
+    """Timestamps travel as ISO-8601 with an offset, matching the contract."""
+    if isinstance(value, datetime):
+        return value.isoformat().replace("+00:00", "Z")
+    return value
+
+
+def _refuse(detail: str) -> MCPFailure:
+    return MCPFailure("invalid_args", f"{RECALL_TOOL}: {detail}")
+
+
+def _as_of(raw: Any) -> datetime:
+    """The freshness filter, defaulting to now.
+
+    A naive value is read as UTC rather than refused: every timestamp this tier
+    stores is offset-aware, so a caller that dropped the offset meant UTC, and
+    failing the read would tell it nothing it could act on. An unreadable one is
+    the caller's mistake and is refused as such, the same as a call naming no key.
+    """
+    if isinstance(raw, datetime):
+        moment = raw
+    elif raw is None or (isinstance(raw, str) and not raw.strip()):
+        return datetime.now(timezone.utc)
+    else:
+        stamp = str(raw).strip()
+        try:
+            moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            raise _refuse(f"as_of {stamp!r} is not ISO-8601 with an offset") from None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _window(row: Mapping[str, Any]) -> Dict[str, Any]:
+    return {"first_seen": iso(row["first_seen"]), "last_seen": iso(row["last_seen"])}
+
+
+def _provenance(row: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "investigation_kind": row["investigation_kind"],
+        "investigation_id": row["investigation_id"],
+        "concluded_at": iso(row["concluded_at"]),
+    }
+
+
+def _sighting(row: Mapping[str, Any]) -> Row:
+    return {
+        **_provenance(row),
+        "entity_key": row["entity_key"],
+        "source_system": row["source_system"],
+        "hit_count": int(row["hit_count"]),
+        "attacker_influenceable": bool(row["attacker_influenceable"]),
+        "window": _window(row),
+    }
+
+
+def verdict_row(row: Mapping[str, Any]) -> Row:
+    return {
+        **_provenance(row),
+        "hypothesis_id": row["hypothesis_id"],
+        "statement": row["statement"],
+        "outcome": row["outcome"],
+        "rationale": row["rationale"],
+        "subject_entities": list(row["subject_entities"] or []),
+        "attacker_influenceable_only": bool(row["attacker_influenceable_only"]),
+        "trust": row["trust"],
+        "window": _window(row),
+        "window_source": row["window_source"],
+        "sources": [],
+    }
+
+
+def gap_row(row: Mapping[str, Any]) -> Row:
+    return {
+        **_provenance(row),
+        "hypothesis_id": row["hypothesis_id"],
+        "statement": row["statement"],
+        "disposition": row["disposition"],
+        "reason": row["reason"],
+        "subject_entities": list(row["subject_entities"] or []),
+    }
+
+
+def note_row(row: Mapping[str, Any]) -> Row:
+    return {
+        "investigation_kind": InvestigationKind.ANALYST.value,
+        "investigation_id": str(row["id"]),
+        "concluded_at": iso(row["concluded_at"]),
+        "entity_key": row["entity_key"],
+        "statement": row["statement"],
+        "written_by": row["written_by"],
+    }
+
+
+def _recalled_verdict(row: Mapping[str, Any]) -> Row:
+    """A verdict as recall returns it: with the burst it represents, if any."""
+    count = int(row["burst_count"])
+    burst = None
+    if count > 1:
+        burst = {
+            "entity_key": row["burst_key"],
+            "count": count,
+            "first_concluded_at": iso(row["burst_first"]),
+            "last_concluded_at": iso(row["burst_last"]),
+        }
+    return {**verdict_row(row), "burst": burst}
+
+
+_SHAPES = {
+    "sightings": _sighting,
+    "verdicts": _recalled_verdict,
+    "gaps": gap_row,
+    "notes": note_row,
+}
+
+
+class _Selected(NamedTuple):
+    """A chosen row, beside the two values the total order sorts it on.
+
+    They sit alongside the row rather than in it because neither belongs in the
+    result: ``id`` is per-table and would collide across kinds, and
+    ``concluded_at`` is already on the row as a string. Named rather than a bare
+    tuple so :func:`_apply_overall_cap` can reach the field RECALL_ORDER
+    nominates by name instead of by position.
+    """
+
+    concluded_at: datetime
+    id: int
+    row: Row
+
+
+def _page(
+    session: Session, kind: str, params: Mapping[str, Any]
+) -> Tuple[List[_Selected], int, int]:
+    """One kind's rows, per-key capped, deduped, and what the cap withheld.
+
+    A Verdict or Gap naming two of the queried keys matches twice and is returned
+    once; the first copy wins, which the statement's ORDER BY makes a decision
+    rather than an accident.
+
+    The drop count is distinct rows matched minus distinct rows returned, and not
+    a per-key sum of overshoot -- that same shared Verdict would otherwise be
+    counted as withheld from each key it names, reporting ten rows lost where
+    five conclusions were. Zero rows matched means the total was never observed,
+    which is the same thing as nothing having been withheld.
+
+    Verdicts fold bursts first (RECALL_COLLAPSE): the cap's count is measured
+    against distinct representatives, and the rows folded under every key that
+    matched them are returned third, as ``collapsed``. Other kinds fold nothing.
+    """
+    shape = _SHAPES[kind]
+    selected: List[_Selected] = []
+    seen: set = set()
+    matched = reps = 0
+
+    for row in session.execute(_QUERIES[kind], dict(params)).mappings():
+        # Constant across every row -- the lateral that computes it joins on the
+        # whole key list and is uncorrelated -- so this reads the same value each
+        # time rather than accumulating one.
+        matched = int(row["matched_total"])
+        reps = int(row["matched_reps"])
+        if row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        selected.append(_Selected(row["concluded_at"], int(row["id"]), shape(row)))
+
+    return selected, max(0, reps - len(selected)), max(0, matched - reps)
+
+
+def _apply_overall_cap(
+    pages: Mapping[str, List[_Selected]],
+) -> Tuple[Dict[str, List[_Selected]], Dict[str, int]]:
+    """Spend the overall cap across sightings, verdicts and gaps, newest first.
+
+    Notes pass through with their per-key cap alone (:data:`UNCAPPED_KINDS`).
+    One budget rather than one per kind, which is what the contract's
+    ``overall_cap`` says. This is the step that decides which rows a caller
+    actually sees, so it sorts on :data:`_ORDER_TERMS` -- RECALL_ORDER parsed --
+    and not on directions written out here. Restating them would leave the
+    laterals following the constant while the budget kept the opposite rows, and
+    the result would go on reporting the constant as the basis for a set chosen
+    some other way.
+
+    Ordering across kinds needs one term more than RECALL_ORDER has. Ids are
+    per-table, so a Sighting and a Gap sharing a ``concluded_at`` and an ``id``
+    are a tie it cannot break, and an unbroken tie is the nondeterminism the
+    total order exists to prevent. The kind breaks it, and it is applied directly
+    above the primary key -- the term it exists to make meaningful -- rather than
+    appended, which would leave it below the tie it is there to settle.
+
+    That extra term decides *which* rows the budget keeps and never the order
+    they are presented in: each returned list is one kind, and within a kind the
+    order is RECALL_ORDER exactly as the result and the log report it.
+
+    One stable sort per term, applied least-significant first, rather than one
+    key over the whole tuple: the terms differ in direction, and reversing just
+    one of them by negating it would need a number -- which for ``concluded_at``
+    means a float epoch, turning two rows a microsecond apart into a tie.
+    """
+    ordered = [(kind, selected) for kind in OVERALL_KINDS for selected in pages[kind]]
+
+    for field, descending in reversed(_ORDER_TERMS):
+        ordered.sort(
+            key=lambda entry, f=field: getattr(entry[1], f), reverse=descending
+        )
+        if field == _PRIMARY_KEY:
+            ordered.sort(key=lambda entry: entry[0])
+
+    kept: Dict[str, List[_Selected]] = {kind: [] for kind in OVERALL_KINDS}
+    kept.update({kind: list(pages[kind]) for kind in UNCAPPED_KINDS})
+    for kind, selected in ordered[:RECALL_OVERALL_CAP]:
+        kept[kind].append(selected)
+
+    dropped = {kind: len(pages[kind]) - len(kept[kind]) for kind in KINDS}
+    return kept, dropped
+
+
+def attach_sources(session: Session, by_id: Mapping[int, Row]) -> None:
+    """Give each Verdict, keyed by id, its per-source Stance and stamped Source Tier."""
+    if not by_id:
+        return
+    for row in session.execute(
+        _VERDICT_SOURCES, {"verdict_ids": sorted(by_id)}
+    ).mappings():
+        by_id[row["verdict_id"]]["sources"].append(
+            {
+                "source_system": row["source_system"],
+                "stance": row["stance"],
+                "source_tier": row["source_tier"],
+            }
+        )
+
+
+def _log(
+    session: Session,
+    result: Mapping[str, Any],
+    as_of: datetime,
+    caller_kind: str,
+    caller_id: str,
+    caller_principal_id: Optional[str] = None,
+    held: Optional[Mapping[str, int]] = None,
+    own_case: Optional[str] = None,
+    hold_run_id: Optional[str] = None,
+) -> None:
+    """Record that the read happened, whoever asked.
+
+    ``held`` is the Parallel Run hold's count (#5466). It goes on the log row
+    alone, never in ``result``, which the agent sees; ``own_case`` and
+    ``hold_run_id`` tie the row to its Case and run.
+
+    In the same transaction as the read and not best-effort. "Every read is
+    logged" is the whole claim this table exists to make, and a read that
+    answered without leaving a record is indistinguishable afterwards from a read
+    nobody made. A failure here means the table is gone or the database is down,
+    in which case the query above would not have answered either.
+    """
+    dropped = dict(result["dropped"])
+    if held is not None:
+        dropped["held"] = dict(held)
+    params: Dict[str, Any] = {
+        "caller_kind": caller_kind,
+        "caller_id": caller_id,
+        "keys": list(result["keys"]),
+        "as_of": as_of,
+        "row_counts": json.dumps({kind: len(result[kind]) for kind in KINDS}),
+        "dropped": json.dumps(dropped),
+        "ranking": json.dumps(result["ranking"]),
+    }
+    optional = {
+        "caller_principal_id": caller_principal_id,
+        "own_case": own_case if held is not None else None,
+        "hold_run_id": hold_run_id,
+    }
+    for column in _OPTIONAL_LOG_COLUMNS:
+        if optional[column] and _log_column(session, column):
+            params[column] = optional[column]
+    columns = ", ".join(params)
+    values = ", ".join(
+        f"CAST(:{name} AS {_LOG_CASTS[name]})" if name in _LOG_CASTS else f":{name}"
+        for name in params
+    )
+    session.execute(
+        text(f"INSERT INTO episodic_read_log ({columns}) VALUES ({values})").bindparams(
+            bindparam("keys", type_=PGArray(SAText))
+        ),
+        params,
+    )
+
+
+def recall(
+    keys: Iterable[str],
+    *,
+    as_of: Any = None,
+    caller_kind: str = UNKNOWN_CALLER,
+    caller_id: str = UNKNOWN_CALLER,
+    caller_principal_id: Optional[str] = None,
+    own_case: Optional[str] = None,
+    session: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """What is remembered about these entities, and a log row saying it was asked.
+
+    ``own_case`` is the case this read is for: its memory is offered even when it
+    is restricted, and no other restricted case's is (#4358).
+
+    Unknown keys are empty lists and zeros rather than an error: an entity nobody
+    has investigated and an entity that does not exist are the same answer, and
+    there is nothing a caller could do differently about either.
+
+    Passing ``session`` joins the caller's transaction, and ``unit_of_work`` then
+    neither commits nor closes it. The log row is written into that transaction,
+    so committing it becomes the caller's obligation -- a caller that rolls back
+    has un-logged the read it performed. Only the tests pass one today.
+    """
+    normalised = normalise_keys(list(keys))
+    # A marked run forces the close and ignores as_of in the arguments. recall_entity
+    # reaches that here, the same way it takes own_case from the claims. Live runs
+    # pass through with the as_of they were given.
+    claims = current_claims()
+    close = (
+        redecision_close(claims.run_id)
+        if claims is not None and claims.run_id
+        else None
+    )
+    moment = close if close is not None else _as_of(as_of)
+    hold = parallel_hold.for_caller()
+    result: Dict[str, Any] = {
+        "keys": normalised,
+        "as_of": iso(moment),
+        "sightings": [],
+        "verdicts": [],
+        "gaps": [],
+        "notes": [],
+        "dropped": empty_dropped(),
+        "ranking": recall_ranking(),
+    }
+
+    held: Optional[Dict[str, int]] = None
+    with unit_of_work(session) as db:
+        if normalised:
+            params = {
+                "keys": normalised,
+                "as_of": moment,
+                "per_key_cap": RECALL_PER_KEY_CAP,
+                "own_case": own_case,
+                "drop_imported": close is not None,
+                "hold_on": hold is not None,
+                "hold_from": (hold.start if hold else parallel_hold.NO_WINDOW[0]),
+                "hold_to": (hold.end if hold else parallel_hold.NO_WINDOW[1]),
+            }
+            pages: Dict[str, List[_Selected]] = {}
+            for kind in KINDS:
+                pages[kind], over, folded = _page(db, kind, params)
+                result["dropped"][kind]["per_key_cap"] = over
+                result["dropped"][kind]["collapsed"] = folded
+
+            kept, spent = _apply_overall_cap(pages)
+            for kind in KINDS:
+                result[kind] = [selected.row for selected in kept[kind]]
+                result["dropped"][kind]["overall_cap"] = spent[kind]
+
+            attach_sources(db, {s.id: s.row for s in kept["verdicts"]})
+            if hold is not None:
+                held = {
+                    kind: int(db.execute(stmt, params).scalar() or 0)
+                    for kind, stmt in _HELD_COUNTS.items()
+                }
+
+        _log(
+            db,
+            result,
+            moment,
+            caller_kind,
+            caller_id,
+            caller_principal_id,
+            held,
+            own_case,
+            hold.run_id if hold else None,
+        )
+
+    return result
+
+
+def _run_case(claims: Any) -> Optional[str]:
+    """The case the calling run was started on, if any."""
+    if claims is None or not claims.run_id:
+        return None
+    from core.cases.case_access import run_case_id
+
+    with unit_of_work() as db:
+        return run_case_id(db, claims.run_id)
+
+
+def recall_entity(args: Args, own_case: Optional[str] = None) -> Dict[str, Any]:
+    """The backend tool, taking an args mapping rather than keyword parameters.
+
+    ``tools_router._bounded`` injects ``limit`` into every backend call, so an
+    explicit signature would answer ``invalid_args`` to every recall. That bound
+    is ignored here on purpose -- the caps are memory's own, and a row budget
+    meant for a page of findings is not one for an entity's history.
+
+    ``own_case`` is never read from ``args``: a model could name any case. The
+    case shell passes its case; a run's is the case it was started on.
+    """
+    supplied = dict(args or {})
+    for ignored in RECALL_IGNORED_ARGS:
+        supplied.pop(ignored, None)
+
+    keys = supplied.get("entity_keys")
+    if isinstance(keys, str):
+        keys = [keys]
+    if not keys:
+        single = supplied.get("entity_key")
+        keys = [single] if single else []
+    if not keys:
+        raise _refuse("a call needs " + " or ".join(RECALL_KEY_ARGS))
+    unknown = [
+        key
+        for key in keys
+        if normalise_key(str(key)).partition(":")[0] not in ENTITY_KEY_TYPES
+    ]
+    if unknown:
+        raise _refuse(
+            f"{unknown} are not type:value with a type in {list(ENTITY_KEY_TYPES)}"
+        )
+
+    claims = current_claims()
+    principal = None if claims is None else (claims.agent_id or claims.person_id)
+    return recall(
+        keys,
+        as_of=supplied.get("as_of"),
+        caller_kind=str(supplied.get("caller_kind") or UNKNOWN_CALLER),
+        caller_id=str(supplied.get("caller_id") or UNKNOWN_CALLER),
+        caller_principal_id=principal,
+        own_case=own_case or _run_case(claims),
+    )
+
+
+def expire_read_log(cutoff: datetime, *, session: Optional[Session] = None) -> int:
+    """Delete read log rows older than ``cutoff``, returning how many went.
+
+    Called by the daemon's cleanup sweep with ``scheduler.cleanup_retention_days``
+    rather than a setting of its own: a second knob would be a second thing
+    to get wrong.
+    """
+    with unit_of_work(session) as db:
+        return int(db.execute(_EXPIRE_READ_LOG, {"cutoff": cutoff}).rowcount or 0)

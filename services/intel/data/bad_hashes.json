@@ -1,0 +1,324 @@
+[
+ {
+  "value": "8c18dde247e53ed8b083c4e683ecaec4",
+  "reputation": "malicious",
+  "score": 87,
+  "tags": [
+   "malware",
+   "trojan"
+  ],
+  "first_seen": "2025-02-04",
+  "campaigns": [
+   "PHANTOM-LOADER"
+  ],
+  "mitre": [
+   "T1110"
+  ]
+ },
+ {
+  "value": "63c928e0eb2daaa75a6e9c1558c1bdd258875e3e",
+  "reputation": "suspicious",
+  "score": 55,
+  "tags": [
+   "malware",
+   "ransomware"
+  ],
+  "first_seen": "2025-03-07",
+  "campaigns": [
+   "SILENTRELAY"
+  ],
+  "mitre": [
+   "T1566"
+  ]
+ },
+ {
+  "value": "24e62d3f14d83d4c23bd98d245dbe964c7316f5bccc510fee17f3305dac7b5d2",
+  "reputation": "malicious",
+  "score": 81,
+  "tags": [
+   "malware",
+   "loader"
+  ],
+  "first_seen": "2025-04-10",
+  "campaigns": [
+   "COLDHARBOR"
+  ],
+  "mitre": [
+   "T1105"
+  ]
+ },
+ {
+  "value": "dca20f744730d94c9f5e6081806190f8",
+  "reputation": "malicious",
+  "score": 88,
+  "tags": [
+   "malware",
+   "stealer"
+  ],
+  "first_seen": "2025-05-13",
+  "campaigns": [
+   "REDLANTERN"
+  ],
+  "mitre": [
+   "T1090"
+  ]
+ },
+ {
+  "value": "28e4890d81a3060520dd01742408b77f6d3e71cc",
+  "reputation": "suspicious",
+  "score": 45,
+  "tags": [
+   "malware",
+   "trojan"
+  ],
+  "first_seen": "2025-06-16",
+  "campaigns": [
+   "MOTHDUST"
+  ],
+  "mitre": [
+   "T1498"
+  ]
+ },
+ {
+  "value": "7bbffa2f039201c1dfb88a30d5febb34d9804697aeaf24f738ad94e56477ea83",
+  "reputation": "malicious",
+  "score": 82,
+  "tags": [
+   "malware",
+   "ransomware"
+  ],
+  "first_seen": "2025-07-19",
+  "campaigns": [
+   "NIGHTOWL-C2"
+  ],
+  "mitre": [
+   "T1486",
+   "T1041"
+  ]
+ },
+ {
+  "value": "2761b59ab878635bd8d185af74375151",
+  "reputation": "malicious",
+  "score": 89,
+  "tags": [
+   "malware",
+   "loader"
+  ],
+  "first_seen": "2025-08-22",
+  "campaigns": [
+   "PHANTOM-LOADER"
+  ],
+  "mitre": [
+   "T1496"
+  ]
+ },
+ {
+  "value": "647e5f3b0db1a31b485707953ef73b37074a81ae",
+  "reputation": "suspicious",
+  "score": 60,
+  "tags": [
+   "malware",
+   "stealer"
+  ],
+  "first_seen": "2025-09-25",
+  "campaigns": [
+   "SILENTRELAY"
+  ],
+  "mitre": [
+   "T1071"
+  ]
+ },
+ {
+  "value": "fd341517064fac7218d93769134e13ae9dad73b1a637915a9dfc721010777a1e",
+  "reputation": "malicious",
+  "score": 83,
+  "tags": [
+   "malware",
+   "trojan"
+  ],
+  "first_seen": "2025-10-28",
+  "campaigns": [
+   "COLDHARBOR"
+  ],
+  "mitre": [
+   "T1110"
+  ]
+ },
+ {
+  "value": "f5bd0ab62783a3582b89111e9cbf44cd",
+  "reputation": "malicious",
+  "score": 90,
+  "tags": [
+   "malware",
+   "ransomware"
+  ],
+  "first_seen": "2025-11-03",
+  "campaigns": [
+   "REDLANTERN"
+  ],
+  "mitre": [
+   "T1566"
+  ]
+ },
+ {
+  "value": "145f96c6bb25eb93324614002e21433aaf12c40a",
+  "reputation": "suspicious",
+  "score": 50,
+  "tags": [
+   "malware",
+   "loader"
+  ],
+  "first_seen": "2025-12-06",
+  "campaigns": [
+   "MOTHDUST"
+  ],
+  "mitre": [
+   "T1105"
+  ]
+ },
+ {
+  "value": "cbcebd7fe84dab05c857b923258c3e5d12f922e8357c853758fc5c82d2914469",
+  "reputation": "malicious",
+  "score": 84,
+  "tags": [
+   "malware",
+   "stealer"
+  ],
+  "first_seen": "2025-01-09",
+  "campaigns": [
+   "NIGHTOWL-C2"
+  ],
+  "mitre": [
+   "T1090"
+  ]
+ },
+ {
+  "value": "c2c0a8ab26d4e1390f05edc3008e3e1d",
+  "reputation": "malicious",
+  "score": 91,
+  "tags": [
+   "malware",
+   "trojan"
+  ],
+  "first_seen": "2025-02-12",
+  "campaigns": [
+   "PHANTOM-LOADER"
+  ],
+  "mitre": [
+   "T1498"
+  ]
+ },
+ {
+  "value": "a86f80365a8358612284303aa7e246a4fb6e8305",
+  "reputation": "suspicious",
+  "score": 65,
+  "tags": [
+   "malware",
+   "ransomware"
+  ],
+  "first_seen": "2025-03-15",
+  "campaigns": [
+   "SILENTRELAY"
+  ],
+  "mitre": [
+   "T1486",
+   "T1041"
+  ]
+ },
+ {
+  "value": "e5c47b877df82828688d869995b0ea14948f80b627cab76f5e22f2d28f4e5ce9",
+  "reputation": "malicious",
+  "score": 85,
+  "tags": [
+   "malware",
+   "loader"
+  ],
+  "first_seen": "2025-04-18",
+  "campaigns": [
+   "COLDHARBOR"
+  ],
+  "mitre": [
+   "T1496"
+  ]
+ },
+ {
+  "value": "fca9464f9b18cf79e7c1e63edf914384",
+  "reputation": "malicious",
+  "score": 92,
+  "tags": [
+   "malware",
+   "stealer"
+  ],
+  "first_seen": "2025-05-21",
+  "campaigns": [
+   "REDLANTERN"
+  ],
+  "mitre": [
+   "T1071"
+  ]
+ },
+ {
+  "value": "540211ae765f87537a0393d514e1c553ddd8c36b",
+  "reputation": "suspicious",
+  "score": 55,
+  "tags": [
+   "malware",
+   "trojan"
+  ],
+  "first_seen": "2025-06-24",
+  "campaigns": [
+   "MOTHDUST"
+  ],
+  "mitre": [
+   "T1110"
+  ]
+ },
+ {
+  "value": "6c2e40d117f3485ef5e7f0c8c7f2fe44b157afb3475550b86e4640ebe9dd3bc8",
+  "reputation": "malicious",
+  "score": 86,
+  "tags": [
+   "malware",
+   "ransomware"
+  ],
+  "first_seen": "2025-07-27",
+  "campaigns": [
+   "NIGHTOWL-C2"
+  ],
+  "mitre": [
+   "T1566"
+  ]
+ },
+ {
+  "value": "de1596ecdeedf4bf18de30acbd362299",
+  "reputation": "malicious",
+  "score": 93,
+  "tags": [
+   "malware",
+   "loader"
+  ],
+  "first_seen": "2025-08-02",
+  "campaigns": [
+   "PHANTOM-LOADER"
+  ],
+  "mitre": [
+   "T1105"
+  ]
+ },
+ {
+  "value": "f1349c1d6f2055a9c9c05030f09ead42c00db316",
+  "reputation": "suspicious",
+  "score": 45,
+  "tags": [
+   "malware",
+   "stealer"
+  ],
+  "first_seen": "2025-09-05",
+  "campaigns": [
+   "SILENTRELAY"
+  ],
+  "mitre": [
+   "T1090"
+  ]
+ }
+]

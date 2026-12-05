@@ -1,0 +1,478 @@
+[
+ {
+  "value": "update-cdn-check.example",
+  "reputation": "suspicious",
+  "score": 55,
+  "tags": [
+   "phishing",
+   "credential-harvest"
+  ],
+  "first_seen": "2025-03-07",
+  "campaigns": [
+   "SILENTRELAY"
+  ],
+  "mitre": [
+   "T1566"
+  ]
+ },
+ {
+  "value": "login-portal-secure.test",
+  "reputation": "malicious",
+  "score": 81,
+  "tags": [
+   "malware-distribution"
+  ],
+  "first_seen": "2025-04-10",
+  "campaigns": [
+   "COLDHARBOR"
+  ],
+  "mitre": [
+   "T1105"
+  ]
+ },
+ {
+  "value": "cdn-sync.invalid",
+  "reputation": "malicious",
+  "score": 88,
+  "tags": [
+   "tor-exit",
+   "anonymizer"
+  ],
+  "first_seen": "2025-05-13",
+  "campaigns": [
+   "REDLANTERN"
+  ],
+  "mitre": [
+   "T1090"
+  ]
+ },
+ {
+  "value": "mail-verify-account.example",
+  "reputation": "suspicious",
+  "score": 45,
+  "tags": [
+   "botnet",
+   "ddos"
+  ],
+  "first_seen": "2025-06-16",
+  "campaigns": [
+   "MOTHDUST"
+  ],
+  "mitre": [
+   "T1498"
+  ]
+ },
+ {
+  "value": "dl-fileshare.test",
+  "reputation": "malicious",
+  "score": 82,
+  "tags": [
+   "ransomware",
+   "exfil"
+  ],
+  "first_seen": "2025-07-19",
+  "campaigns": [
+   "NIGHTOWL-C2"
+  ],
+  "mitre": [
+   "T1486",
+   "T1041"
+  ]
+ },
+ {
+  "value": "api-telemetry-hub.invalid",
+  "reputation": "malicious",
+  "score": 89,
+  "tags": [
+   "cryptominer"
+  ],
+  "first_seen": "2025-08-22",
+  "campaigns": [
+   "PHANTOM-LOADER"
+  ],
+  "mitre": [
+   "T1496"
+  ]
+ },
+ {
+  "value": "secure-docs-view.example",
+  "reputation": "suspicious",
+  "score": 60,
+  "tags": [
+   "c2",
+   "beacon"
+  ],
+  "first_seen": "2025-09-25",
+  "campaigns": [
+   "SILENTRELAY"
+  ],
+  "mitre": [
+   "T1071"
+  ]
+ },
+ {
+  "value": "vpn-gateway-login.test",
+  "reputation": "malicious",
+  "score": 83,
+  "tags": [
+   "scanner",
+   "bruteforce"
+  ],
+  "first_seen": "2025-10-28",
+  "campaigns": [
+   "COLDHARBOR"
+  ],
+  "mitre": [
+   "T1110"
+  ]
+ },
+ {
+  "value": "static-assets-delivery.example",
+  "reputation": "malicious",
+  "score": 90,
+  "tags": [
+   "phishing",
+   "credential-harvest"
+  ],
+  "first_seen": "2025-11-03",
+  "campaigns": [
+   "REDLANTERN"
+  ],
+  "mitre": [
+   "T1566"
+  ]
+ },
+ {
+  "value": "beacon-relay.invalid",
+  "reputation": "suspicious",
+  "score": 50,
+  "tags": [
+   "malware-distribution"
+  ],
+  "first_seen": "2025-12-06",
+  "campaigns": [
+   "MOTHDUST"
+  ],
+  "mitre": [
+   "T1105"
+  ]
+ },
+ {
+  "value": "corp-sso-reset.example",
+  "reputation": "malicious",
+  "score": 84,
+  "tags": [
+   "tor-exit",
+   "anonymizer"
+  ],
+  "first_seen": "2025-01-09",
+  "campaigns": [
+   "NIGHTOWL-C2"
+  ],
+  "mitre": [
+   "T1090"
+  ]
+ },
+ {
+  "value": "payroll-update.test",
+  "reputation": "malicious",
+  "score": 91,
+  "tags": [
+   "botnet",
+   "ddos"
+  ],
+  "first_seen": "2025-02-12",
+  "campaigns": [
+   "PHANTOM-LOADER"
+  ],
+  "mitre": [
+   "T1498"
+  ]
+ },
+ {
+  "value": "invoice-portal-secure.example",
+  "reputation": "suspicious",
+  "score": 65,
+  "tags": [
+   "ransomware",
+   "exfil"
+  ],
+  "first_seen": "2025-03-15",
+  "campaigns": [
+   "SILENTRELAY"
+  ],
+  "mitre": [
+   "T1486",
+   "T1041"
+  ]
+ },
+ {
+  "value": "dropbox-sync-live.test",
+  "reputation": "malicious",
+  "score": 85,
+  "tags": [
+   "cryptominer"
+  ],
+  "first_seen": "2025-04-18",
+  "campaigns": [
+   "COLDHARBOR"
+  ],
+  "mitre": [
+   "T1496"
+  ]
+ },
+ {
+  "value": "nightowl-c2.example",
+  "reputation": "malicious",
+  "score": 92,
+  "tags": [
+   "c2",
+   "beacon"
+  ],
+  "first_seen": "2025-05-21",
+  "campaigns": [
+   "REDLANTERN"
+  ],
+  "mitre": [
+   "T1071"
+  ]
+ },
+ {
+  "value": "phantom-loader.invalid",
+  "reputation": "suspicious",
+  "score": 55,
+  "tags": [
+   "scanner",
+   "bruteforce"
+  ],
+  "first_seen": "2025-06-24",
+  "campaigns": [
+   "MOTHDUST"
+  ],
+  "mitre": [
+   "T1110"
+  ]
+ },
+ {
+  "value": "silentrelay.test",
+  "reputation": "malicious",
+  "score": 86,
+  "tags": [
+   "phishing",
+   "credential-harvest"
+  ],
+  "first_seen": "2025-07-27",
+  "campaigns": [
+   "NIGHTOWL-C2"
+  ],
+  "mitre": [
+   "T1566"
+  ]
+ },
+ {
+  "value": "coldharbor-drop.example",
+  "reputation": "malicious",
+  "score": 93,
+  "tags": [
+   "malware-distribution"
+  ],
+  "first_seen": "2025-08-02",
+  "campaigns": [
+   "PHANTOM-LOADER"
+  ],
+  "mitre": [
+   "T1105"
+  ]
+ },
+ {
+  "value": "redlantern-panel.test",
+  "reputation": "suspicious",
+  "score": 45,
+  "tags": [
+   "tor-exit",
+   "anonymizer"
+  ],
+  "first_seen": "2025-09-05",
+  "campaigns": [
+   "SILENTRELAY"
+  ],
+  "mitre": [
+   "T1090"
+  ]
+ },
+ {
+  "value": "mothdust-gate.invalid",
+  "reputation": "malicious",
+  "score": 87,
+  "tags": [
+   "botnet",
+   "ddos"
+  ],
+  "first_seen": "2025-10-08",
+  "campaigns": [
+   "COLDHARBOR"
+  ],
+  "mitre": [
+   "T1498"
+  ]
+ },
+ {
+  "value": "xn--pple-login.example",
+  "reputation": "malicious",
+  "score": 94,
+  "tags": [
+   "ransomware",
+   "exfil"
+  ],
+  "first_seen": "2025-11-11",
+  "campaigns": [
+   "REDLANTERN"
+  ],
+  "mitre": [
+   "T1486",
+   "T1041"
+  ]
+ },
+ {
+  "value": "m1crosoft-support.test",
+  "reputation": "suspicious",
+  "score": 60,
+  "tags": [
+   "cryptominer"
+  ],
+  "first_seen": "2025-12-14",
+  "campaigns": [
+   "MOTHDUST"
+  ],
+  "mitre": [
+   "T1496"
+  ]
+ },
+ {
+  "value": "tracker-pixel-ads.invalid",
+  "reputation": "malicious",
+  "score": 88,
+  "tags": [
+   "c2",
+   "beacon"
+  ],
+  "first_seen": "2025-01-17",
+  "campaigns": [
+   "NIGHTOWL-C2"
+  ],
+  "mitre": [
+   "T1071"
+  ]
+ },
+ {
+  "value": "free-gift-claim.example",
+  "reputation": "malicious",
+  "score": 95,
+  "tags": [
+   "scanner",
+   "bruteforce"
+  ],
+  "first_seen": "2025-02-20",
+  "campaigns": [
+   "PHANTOM-LOADER"
+  ],
+  "mitre": [
+   "T1110"
+  ]
+ },
+ {
+  "value": "cloud-backup-restore.test",
+  "reputation": "suspicious",
+  "score": 50,
+  "tags": [
+   "phishing",
+   "credential-harvest"
+  ],
+  "first_seen": "2025-03-23",
+  "campaigns": [
+   "SILENTRELAY"
+  ],
+  "mitre": [
+   "T1566"
+  ]
+ },
+ {
+  "value": "win-defender-update.example",
+  "reputation": "malicious",
+  "score": 89,
+  "tags": [
+   "malware-distribution"
+  ],
+  "first_seen": "2025-04-26",
+  "campaigns": [
+   "COLDHARBOR"
+  ],
+  "mitre": [
+   "T1105"
+  ]
+ },
+ {
+  "value": "hr-benefits-portal.invalid",
+  "reputation": "malicious",
+  "score": 96,
+  "tags": [
+   "tor-exit",
+   "anonymizer"
+  ],
+  "first_seen": "2025-05-01",
+  "campaigns": [
+   "REDLANTERN"
+  ],
+  "mitre": [
+   "T1090"
+  ]
+ },
+ {
+  "value": "shipment-track-now.test",
+  "reputation": "suspicious",
+  "score": 65,
+  "tags": [
+   "botnet",
+   "ddos"
+  ],
+  "first_seen": "2025-06-04",
+  "campaigns": [
+   "MOTHDUST"
+  ],
+  "mitre": [
+   "T1498"
+  ]
+ },
+ {
+  "value": "dns-tunnel-ns1.example",
+  "reputation": "malicious",
+  "score": 90,
+  "tags": [
+   "ransomware",
+   "exfil"
+  ],
+  "first_seen": "2025-07-07",
+  "campaigns": [
+   "NIGHTOWL-C2"
+  ],
+  "mitre": [
+   "T1486",
+   "T1041"
+  ]
+ },
+ {
+  "value": "exfil-sink-04.invalid",
+  "reputation": "malicious",
+  "score": 97,
+  "tags": [
+   "cryptominer"
+  ],
+  "first_seen": "2025-08-10",
+  "campaigns": [
+   "PHANTOM-LOADER"
+  ],
+  "mitre": [
+   "T1496"
+  ]
+ }
+]

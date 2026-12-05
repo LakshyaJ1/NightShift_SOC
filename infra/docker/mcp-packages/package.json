@@ -1,0 +1,29 @@
+{
+  "name": "vigil-mcp-connectors",
+  "private": true,
+  "description": "npx connectors from mcp-config.json, installed into the MCP runner image and, by start.sh, on host-native installs at the exact versions it pins. Keep the two in step.",
+  "dependencies": {
+    "@burtthecoder/mcp-shodan": "1.0.41",
+    "@burtthecoder/mcp-virustotal": "1.0.40",
+    "@modelcontextprotocol/server-github": "2025.4.8",
+    "@pebbletek/cribl-mcp": "0.1.12",
+    "firecrawl-mcp": "3.42.0",
+    "mcp-remote": "0.17.2",
+    "security-detections-mcp": "3.3.4"
+  },
+  "scripts": {
+    "postinstall": "node ./postinstall.mjs"
+  },
+  "overrides": {
+    "axios": "^1.20.0",
+    "follow-redirects": "1.16.2",
+    "zod": "4.6.7",
+    "body-parser@<1.20.9": "1.20.9",
+    "body-parser@>=2 <2.4.0": "2.4.0",
+    "undici@>=7.18.0 <7.30.1": "7.30.1",
+    "fast-uri@>=3 <3.1.9": "3.1.9",
+    "@modelcontextprotocol/server-github": {
+      "@modelcontextprotocol/sdk": "^1.30.1"
+    }
+  }
+}

@@ -1,0 +1,287 @@
+"""
+Case Evidence Service - Evidence and artifact management.
+
+Handles file storage, chain of custody, and evidence tracking.
+"""
+
+import hashlib
+import logging
+import os
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from sqlalchemy.orm import Session
+
+from core.cases import case_trail
+from core.cases.case_records_service import readable_case
+from core.config import vigil_path
+from core.exceptions import NotFoundError
+from core.storage.models import CaseAuditLog, CaseEvidence
+from core.storage.unit_of_work import unit_of_work
+from core.time import utcnow
+
+logger = logging.getLogger(__name__)
+
+
+class CaseEvidenceService:
+    """Service for managing case evidence."""
+
+    def __init__(self, storage_path: Optional[str] = None):
+        """
+        Initialize the evidence service.
+
+        Args:
+            storage_path: Path to evidence storage directory. Defaults to
+                ``evidence`` in the State Directory, which every install shape
+                already makes writable and keeps: the compose volume, the
+                desktop app's, ``~/.vigil`` on a host. The working directory is
+                none of those -- in the image it is root-owned ``/app`` (#2280).
+
+        Touches no disk: reading a case's evidence is a database query, and a
+        store that cannot be created must not fail it. The write creates the
+        directories it needs.
+        """
+        self.storage_path = (
+            Path(storage_path) if storage_path else vigil_path("evidence")
+        )
+
+    def calculate_file_hashes(self, file_path: Path) -> Dict[str, str]:
+        """
+        Calculate MD5 and SHA256 hashes of a file.
+
+        Args:
+            file_path: Path to file
+
+        Returns:
+            Dictionary with md5 and sha256 hashes
+        """
+        # md5 is a lookup key for threat-intel feeds; sha256 is the integrity hash
+        md5_hash = hashlib.md5(usedforsecurity=False)
+        sha256_hash = hashlib.sha256()
+
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(4096), b""):
+                md5_hash.update(chunk)
+                sha256_hash.update(chunk)
+
+        return {"md5": md5_hash.hexdigest(), "sha256": sha256_hash.hexdigest()}
+
+    def resolve_stored_file(self, file_path: str) -> Path:
+        """
+        Resolve a caller-supplied path against the evidence store.
+
+        Raises:
+            ValueError: if the path escapes the store (absolute, ``..``, or a symlink out)
+        """
+        root = os.path.realpath(self.storage_path)
+        full_path = os.path.realpath(os.path.join(root, file_path))
+        if not full_path.startswith(root + os.sep):
+            raise ValueError(
+                f"file_path must be inside the evidence store: {file_path!r}"
+            )
+        return Path(full_path)
+
+    def add_evidence(
+        self,
+        case_id: str,
+        evidence_type: str,
+        name: str,
+        collected_by: str,
+        description: Optional[str] = None,
+        file_path: Optional[str] = None,
+        source: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        session: Optional[Session] = None,
+        legacy: Optional[CaseAuditLog] = None,
+    ) -> Optional[CaseEvidence]:
+        """
+        Add evidence to a case.
+
+        Args:
+            case_id: Case ID
+            evidence_type: Type of evidence
+            name: Evidence name
+            collected_by: Who collected the evidence
+            description: Evidence description
+            file_path: Path to stored file (if applicable)
+            source: Evidence source
+            tags: Tags
+            session: Database session (optional)
+            legacy: The case audit row written instead when the trail is not in use
+
+        Returns:
+            Created CaseEvidence or None
+
+        Raises:
+            ValueError: if file_path points outside the evidence store
+
+        One ``case.evidence`` trail entry in the same transaction. A failed
+        append fails the write: an owned session returns None, a joined one
+        raises ``TrailWriteError``; ``trail.Paused`` always propagates.
+        """
+        full_path = self.resolve_stored_file(file_path) if file_path else None
+        joined = session is not None
+        try:
+            with unit_of_work(session) as session:
+                readable_case(session, case_id)
+                # Calculate file hashes if file exists
+                file_hash_md5 = None
+                file_hash_sha256 = None
+                file_size = None
+
+                if full_path is not None:
+                    if full_path.is_file():
+                        hashes = self.calculate_file_hashes(full_path)
+                        file_hash_md5 = hashes["md5"]
+                        file_hash_sha256 = hashes["sha256"]
+                        file_size = full_path.stat().st_size
+
+                # Initialize chain of custody
+                chain_of_custody = [
+                    {
+                        "timestamp": utcnow().isoformat(),
+                        "action": "collected",
+                        "user": collected_by,
+                        "notes": "Evidence collected and added to case",
+                    }
+                ]
+
+                evidence = CaseEvidence(
+                    case_id=case_id,
+                    evidence_type=evidence_type,
+                    name=name,
+                    description=description,
+                    file_path=file_path,
+                    file_size=file_size,
+                    file_hash_md5=file_hash_md5,
+                    file_hash_sha256=file_hash_sha256,
+                    source=source,
+                    collected_by=collected_by,
+                    collected_at=utcnow(),
+                    chain_of_custody=chain_of_custody,
+                    tags=tags or [],
+                )
+
+                session.add(evidence)
+                # Hashes in the hashed payload; the name beside it, erasable.
+                case_trail.append_or_legacy(
+                    session,
+                    action=case_trail.EVIDENCE,
+                    signed_in=collected_by,
+                    case_id=case_id,
+                    legacy=legacy,
+                    operator_text=name,
+                    ids=lambda: {
+                        "evidence_id": evidence.evidence_id,
+                        "file_hash_sha256": file_hash_sha256,
+                        "file_hash_md5": file_hash_md5,
+                    },
+                )
+
+                logger.info(f"Added evidence {evidence.evidence_id} to case {case_id}")
+                return evidence
+
+        except Exception as exc:
+            if isinstance(exc, NotFoundError) or case_trail.propagates(exc, joined):
+                raise
+            logger.error("Error adding evidence: %s", exc)
+            return None
+
+    def add_chain_of_custody_entry(
+        self,
+        case_id: str,
+        evidence_id: int,
+        action: str,
+        user: str,
+        notes: Optional[str] = None,
+        session: Optional[Session] = None,
+    ) -> bool:
+        """
+        Add an entry to evidence chain of custody.
+
+        Args:
+            case_id: Case the evidence must belong to
+            evidence_id: Evidence ID
+            action: Action taken (accessed, transferred, analyzed, etc.)
+            user: User who performed the action
+            notes: Additional notes
+            session: Database session (optional)
+
+        Returns:
+            True if successful
+
+        One ``case.evidence.custody`` entry; a failed append fails it, as
+        ``add_evidence``. The notes go beside the hash.
+        """
+        joined = session is not None
+        try:
+            with unit_of_work(session) as session:
+                readable_case(session, case_id)
+                evidence = (
+                    session.query(CaseEvidence)
+                    .filter(
+                        CaseEvidence.evidence_id == evidence_id,
+                        CaseEvidence.case_id == case_id,
+                    )
+                    .first()
+                )
+
+                if not evidence:
+                    logger.error(f"Evidence {evidence_id} not found")
+                    return False
+
+                # Add new entry to chain of custody
+                entry = {
+                    "timestamp": utcnow().isoformat(),
+                    "action": action,
+                    "user": user,
+                    "notes": notes or "",
+                }
+
+                # A new list, so the JSONB column is seen as changed.
+                evidence.chain_of_custody = [*(evidence.chain_of_custody or []), entry]
+                case_trail.append_or_legacy(
+                    session,
+                    action=case_trail.CUSTODY,
+                    signed_in=user,
+                    case_id=evidence.case_id,
+                    # The action is free text from the request, so it is
+                    # erasable with the notes, not in the hashed payload.
+                    operator_text=": ".join(filter(None, [action, notes])) or None,
+                    ids=lambda: {"evidence_id": evidence_id},
+                )
+
+                logger.info(f"Added chain of custody entry for evidence {evidence_id}")
+                return True
+
+        except Exception as exc:
+            if isinstance(exc, NotFoundError) or case_trail.propagates(exc, joined):
+                raise
+            logger.error("Error adding chain of custody entry: %s", exc)
+            return False
+
+    def get_case_evidence(
+        self,
+        case_id: str,
+        evidence_type: Optional[str] = None,
+        session: Optional[Session] = None,
+    ) -> List[CaseEvidence]:
+        """
+        Get all evidence for a case.
+
+        Args:
+            case_id: Case ID
+            evidence_type: Filter by evidence type
+            session: Database session (optional)
+
+        Returns:
+            List of CaseEvidence objects
+        """
+        with unit_of_work(session) as session:
+            readable_case(session, case_id)
+            query = session.query(CaseEvidence).filter(CaseEvidence.case_id == case_id)
+
+            if evidence_type:
+                query = query.filter(CaseEvidence.evidence_type == evidence_type)
+
+            return query.order_by(CaseEvidence.collected_at.desc()).all()

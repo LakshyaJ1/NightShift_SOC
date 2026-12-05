@@ -1,0 +1,296 @@
+[
+ {
+  "id": "T1059",
+  "name": "Command and Scripting Interpreter",
+  "tactic": "Execution",
+  "description": "Adversaries abuse command and script interpreters to execute commands and payloads."
+ },
+ {
+  "id": "T1059.001",
+  "name": "PowerShell",
+  "tactic": "Execution",
+  "description": "Adversaries abuse PowerShell for command execution and in-memory payloads."
+ },
+ {
+  "id": "T1059.003",
+  "name": "Windows Command Shell",
+  "tactic": "Execution",
+  "description": "Adversaries abuse cmd.exe to execute commands and scripts."
+ },
+ {
+  "id": "T1059.004",
+  "name": "Unix Shell",
+  "tactic": "Execution",
+  "description": "Adversaries abuse Unix shells to run commands and scripts."
+ },
+ {
+  "id": "T1566",
+  "name": "Phishing",
+  "tactic": "Initial Access",
+  "description": "Adversaries send phishing messages to gain access to victim systems."
+ },
+ {
+  "id": "T1566.001",
+  "name": "Spearphishing Attachment",
+  "tactic": "Initial Access",
+  "description": "Phishing emails carry malicious attachments to gain a foothold."
+ },
+ {
+  "id": "T1190",
+  "name": "Exploit Public-Facing Application",
+  "tactic": "Initial Access",
+  "description": "Adversaries exploit weaknesses in internet-facing applications."
+ },
+ {
+  "id": "T1133",
+  "name": "External Remote Services",
+  "tactic": "Initial Access",
+  "description": "Adversaries use VPN, RDP or similar remote services to gain access."
+ },
+ {
+  "id": "T1078",
+  "name": "Valid Accounts",
+  "tactic": "Defense Evasion",
+  "description": "Adversaries use legitimate credentials to access systems and evade detection."
+ },
+ {
+  "id": "T1110",
+  "name": "Brute Force",
+  "tactic": "Credential Access",
+  "description": "Adversaries guess or crack credentials through repeated attempts."
+ },
+ {
+  "id": "T1110.003",
+  "name": "Password Spraying",
+  "tactic": "Credential Access",
+  "description": "Adversaries try a few common passwords across many accounts."
+ },
+ {
+  "id": "T1003",
+  "name": "OS Credential Dumping",
+  "tactic": "Credential Access",
+  "description": "Adversaries dump credentials from the operating system or memory."
+ },
+ {
+  "id": "T1003.001",
+  "name": "LSASS Memory",
+  "tactic": "Credential Access",
+  "description": "Adversaries read LSASS process memory to harvest credentials."
+ },
+ {
+  "id": "T1555",
+  "name": "Credentials from Password Stores",
+  "tactic": "Credential Access",
+  "description": "Adversaries search password stores and browsers for credentials."
+ },
+ {
+  "id": "T1053",
+  "name": "Scheduled Task/Job",
+  "tactic": "Persistence",
+  "description": "Adversaries abuse task scheduling for execution and persistence."
+ },
+ {
+  "id": "T1547",
+  "name": "Boot or Logon Autostart Execution",
+  "tactic": "Persistence",
+  "description": "Adversaries configure autostart locations to persist across reboots."
+ },
+ {
+  "id": "T1543",
+  "name": "Create or Modify System Process",
+  "tactic": "Persistence",
+  "description": "Adversaries create or modify services to maintain persistence."
+ },
+ {
+  "id": "T1098",
+  "name": "Account Manipulation",
+  "tactic": "Persistence",
+  "description": "Adversaries modify accounts to maintain or elevate access."
+ },
+ {
+  "id": "T1136",
+  "name": "Create Account",
+  "tactic": "Persistence",
+  "description": "Adversaries create new accounts to retain access."
+ },
+ {
+  "id": "T1068",
+  "name": "Exploitation for Privilege Escalation",
+  "tactic": "Privilege Escalation",
+  "description": "Adversaries exploit software vulnerabilities to gain higher privileges."
+ },
+ {
+  "id": "T1548",
+  "name": "Abuse Elevation Control Mechanism",
+  "tactic": "Privilege Escalation",
+  "description": "Adversaries bypass mechanisms that control privilege elevation."
+ },
+ {
+  "id": "T1055",
+  "name": "Process Injection",
+  "tactic": "Defense Evasion",
+  "description": "Adversaries inject code into other processes to evade defenses."
+ },
+ {
+  "id": "T1070",
+  "name": "Indicator Removal",
+  "tactic": "Defense Evasion",
+  "description": "Adversaries delete or modify artifacts to hide their activity."
+ },
+ {
+  "id": "T1027",
+  "name": "Obfuscated Files or Information",
+  "tactic": "Defense Evasion",
+  "description": "Adversaries obfuscate content to make detection and analysis harder."
+ },
+ {
+  "id": "T1562",
+  "name": "Impair Defenses",
+  "tactic": "Defense Evasion",
+  "description": "Adversaries disable or modify security tools to avoid detection."
+ },
+ {
+  "id": "T1218",
+  "name": "System Binary Proxy Execution",
+  "tactic": "Defense Evasion",
+  "description": "Adversaries proxy execution through trusted signed binaries."
+ },
+ {
+  "id": "T1021",
+  "name": "Remote Services",
+  "tactic": "Lateral Movement",
+  "description": "Adversaries use valid accounts to log into remote services."
+ },
+ {
+  "id": "T1021.001",
+  "name": "Remote Desktop Protocol",
+  "tactic": "Lateral Movement",
+  "description": "Adversaries use RDP to move laterally with valid accounts."
+ },
+ {
+  "id": "T1021.002",
+  "name": "SMB/Windows Admin Shares",
+  "tactic": "Lateral Movement",
+  "description": "Adversaries use SMB admin shares to move laterally."
+ },
+ {
+  "id": "T1570",
+  "name": "Lateral Tool Transfer",
+  "tactic": "Lateral Movement",
+  "description": "Adversaries transfer tools between systems inside a compromised environment."
+ },
+ {
+  "id": "T1082",
+  "name": "System Information Discovery",
+  "tactic": "Discovery",
+  "description": "Adversaries gather detailed information about the operating system and hardware."
+ },
+ {
+  "id": "T1087",
+  "name": "Account Discovery",
+  "tactic": "Discovery",
+  "description": "Adversaries enumerate accounts on a system or domain."
+ },
+ {
+  "id": "T1046",
+  "name": "Network Service Discovery",
+  "tactic": "Discovery",
+  "description": "Adversaries scan for services running on remote hosts."
+ },
+ {
+  "id": "T1083",
+  "name": "File and Directory Discovery",
+  "tactic": "Discovery",
+  "description": "Adversaries enumerate files and directories for interesting data."
+ },
+ {
+  "id": "T1005",
+  "name": "Data from Local System",
+  "tactic": "Collection",
+  "description": "Adversaries collect data from local file systems."
+ },
+ {
+  "id": "T1114",
+  "name": "Email Collection",
+  "tactic": "Collection",
+  "description": "Adversaries collect email data from mailboxes or servers."
+ },
+ {
+  "id": "T1071",
+  "name": "Application Layer Protocol",
+  "tactic": "Command and Control",
+  "description": "Adversaries communicate over common application protocols to blend in."
+ },
+ {
+  "id": "T1071.001",
+  "name": "Web Protocols",
+  "tactic": "Command and Control",
+  "description": "Adversaries use HTTP/HTTPS for command and control traffic."
+ },
+ {
+  "id": "T1071.004",
+  "name": "DNS",
+  "tactic": "Command and Control",
+  "description": "Adversaries use DNS for command and control communication."
+ },
+ {
+  "id": "T1105",
+  "name": "Ingress Tool Transfer",
+  "tactic": "Command and Control",
+  "description": "Adversaries transfer tools or files into a compromised environment."
+ },
+ {
+  "id": "T1090",
+  "name": "Proxy",
+  "tactic": "Command and Control",
+  "description": "Adversaries use proxies to hide the destination of C2 traffic."
+ },
+ {
+  "id": "T1573",
+  "name": "Encrypted Channel",
+  "tactic": "Command and Control",
+  "description": "Adversaries encrypt C2 traffic to conceal its contents."
+ },
+ {
+  "id": "T1041",
+  "name": "Exfiltration Over C2 Channel",
+  "tactic": "Exfiltration",
+  "description": "Adversaries steal data over their existing command and control channel."
+ },
+ {
+  "id": "T1567",
+  "name": "Exfiltration Over Web Service",
+  "tactic": "Exfiltration",
+  "description": "Adversaries exfiltrate data to external web services."
+ },
+ {
+  "id": "T1486",
+  "name": "Data Encrypted for Impact",
+  "tactic": "Impact",
+  "description": "Adversaries encrypt data to interrupt availability, typically for ransom."
+ },
+ {
+  "id": "T1490",
+  "name": "Inhibit System Recovery",
+  "tactic": "Impact",
+  "description": "Adversaries delete backups and recovery options."
+ },
+ {
+  "id": "T1498",
+  "name": "Network Denial of Service",
+  "tactic": "Impact",
+  "description": "Adversaries flood networks to degrade or block availability."
+ },
+ {
+  "id": "T1496",
+  "name": "Resource Hijacking",
+  "tactic": "Impact",
+  "description": "Adversaries use victim resources for cryptocurrency mining or similar."
+ },
+ {
+  "id": "T1485",
+  "name": "Data Destruction",
+  "tactic": "Impact",
+  "description": "Adversaries destroy data and files on target systems."
+ }
+]

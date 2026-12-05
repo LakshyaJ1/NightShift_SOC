@@ -1,0 +1,1442 @@
+# Default values for the Vigil SOC Helm chart.
+# This is a YAML-formatted file.
+# See https://vigilsoc.org/docs/helm/ for a full reference of all values.
+
+# -----------------------------------------------------------------------------
+# Global
+# -----------------------------------------------------------------------------
+global:
+  # One registry for every image the chart and its subcharts render, for a
+  # mirrored site. Empty: Vigil's images come from ghcr.io and third-party ones
+  # from their own registry. Set: every image moves to <registry>/<path>, with
+  # Docker Hub's implied library/ written out (postgres → <registry>/library/postgres).
+  # An explicit image.repository is used as written.
+  imageRegistry: ""
+  # Image repo namespace. Vigil's images resolve to <registry>/<namespace>-<component>
+  # e.g. ghcr.io/vigil-soc/vigil-backend
+  imageNamespace: vigil-soc/vigil
+  imagePullPolicy: IfNotPresent
+  imagePullSecrets: []
+
+# Override chart name or fullname if the release name collides with something.
+nameOverride: ""
+fullnameOverride: ""
+
+# Common labels applied to every resource.
+commonLabels: {}
+
+# -----------------------------------------------------------------------------
+# Backend API (FastAPI, serves REST API + bundled SPA)
+# -----------------------------------------------------------------------------
+backend:
+  replicaCount: 2
+  image:
+    # Final image ref: <global.imageRegistry or ghcr.io>/<global.imageNamespace>-backend:<tag>
+    repository: ""   # empty → auto-derive from global.imageNamespace + "-backend"
+    tag: ""          # empty → fall back to .Chart.AppVersion
+    pullPolicy: ""   # empty → inherit global.imagePullPolicy
+  service:
+    type: ClusterIP
+    port: 6987
+  # Resource requests/limits tuned for a small prod deploy; scale up for real workloads.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  # CPU-based HPA. For queue-depth-based scaling, see follow-up issues.
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # Extra env merged on top of the shared ConfigMap/Secret. Useful for overrides.
+  extraEnv: []
+  # The declared intent directory, read-only, when skills live in it (README:
+  # "Skills in the declared directory"). The backend only reads its REVISION.
+  extraVolumes: []
+  extraVolumeMounts: []
+  # Backend-specific feature flags written into the ConfigMap.
+  env:
+    BIND_HOST: "0.0.0.0"
+
+# -----------------------------------------------------------------------------
+# SOC Daemon (autonomous orchestrator, singleton)
+# -----------------------------------------------------------------------------
+daemon:
+  enabled: true
+  image:
+    repository: ""   # empty → auto-derive from global.imageNamespace + "-daemon"
+    tag: ""
+    pullPolicy: ""
+  # Ports (explicit; matches env.example defaults)
+  ports:
+    webhook: 8081
+    metrics: 9090   # Prometheus /metrics (OTEL PrometheusReader, only when OTEL enabled)
+    health: 9091    # always-on /health and /status
+  service:
+    type: ClusterIP
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 2000m
+      memory: 4Gi
+  persistence:
+    # Daemon writes investigation artifacts under ORCHESTRATOR_WORKDIR (data/investigations).
+    # Enabled by default so singleton restarts don't lose in-flight state.
+    enabled: true
+    size: 10Gi
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+    mountPath: /app/data/investigations
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+  # Declared intent (README: "Declared intent directory"). Mount a directory
+  # holding INTENT.md and REVISION here, and set VIGIL_INTENT_DIR to its path
+  # in extraEnv. The daemon is the one applier; backend and llmWorker mount it
+  # too only when skills live in it.
+  extraVolumes: []
+  extraVolumeMounts: []
+
+# -----------------------------------------------------------------------------
+# LLM Worker (ARQ worker, processes Claude requests off Redis queue)
+# -----------------------------------------------------------------------------
+llmWorker:
+  enabled: true
+  replicaCount: 2
+  # Shares the backend image — command is overridden to run services.worker.
+  image:
+    repository: ""   # inherits backend.image.repository when empty
+    tag: ""
+    pullPolicy: ""
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+  autoscaling:
+    # CPU-based HPA (classic). Mutually exclusive with keda.enabled.
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+    # KEDA ScaledObject (issue #116) — scales on actual Redis queue depth.
+    # Requires KEDA installed in the cluster (https://keda.sh).
+    keda:
+      enabled: false
+      minReplicas: 2
+      maxReplicas: 20
+      # Seconds of zero queue activity before scaling down. Keep high to avoid
+      # thrash when the queue is bursty.
+      cooldownPeriod: 300
+      # How often KEDA polls Redis for the queue depth.
+      pollingInterval: 15
+      # ARQ default queue name for the Vigil llm-worker (see core/llm/gateway/gateway.py).
+      queueName: "arq:llm"
+      # KEDA scales one replica per listLength items queued.
+      listLength: "5"
+      # Only used when redis.enabled=false AND redis.bitnami.enabled=false.
+      # host:port form without scheme or password.
+      redisAddress: ""
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+  # The declared intent directory, read-only, when skills live in it (README:
+  # "Skills in the declared directory").
+  extraVolumes: []
+  extraVolumeMounts: []
+
+# -----------------------------------------------------------------------------
+# Agent worker — the TypeScript BullMQ consumer. Runs alongside llmWorker, not
+# instead of it; see agent-worker-deployment.yaml for what has to go first.
+# -----------------------------------------------------------------------------
+agentWorker:
+  enabled: true
+  replicaCount: 2
+  # Its own Node image — unlike llmWorker it cannot share the backend's.
+  image:
+    repository: ""   # defaults to <registry>/<namespace>-agent
+    tag: ""
+    pullPolicy: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  autoscaling:
+    # CPU-based HPA (classic). Mutually exclusive with keda.enabled.
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+    # KEDA ScaledObject — scales on actual Redis queue depth.
+    # Requires KEDA installed in the cluster (https://keda.sh).
+    keda:
+      enabled: false
+      # Must be >= 1: nothing promotes BullMQ's delayed jobs into the waiting
+      # list except a running worker. The template clamps it.
+      minReplicas: 2
+      maxReplicas: 20
+      # Seconds of zero queue activity before scaling down. Keep high to avoid
+      # thrash when the queue is bursty.
+      cooldownPeriod: 300
+      # How often KEDA polls Redis for the queue depth.
+      pollingInterval: 15
+      # BullMQ's waiting list for RUN_QUEUE (services/agent/contracts/job.ts).
+      # Not "agent-runs": that is the queue name, not the Redis key.
+      queueName: "bull:agent-runs:wait"
+      # KEDA scales one replica per listLength items queued.
+      listLength: "5"
+      # Only used when redis.enabled=false AND redis.bitnami.enabled=false.
+      # host:port form without scheme or password.
+      redisAddress: ""
+      # Empty means the database the chart's own Redis is addressed on. Set it only
+      # alongside redis.external.url, to whatever database that URL names -- a
+      # scaler counting the wrong one reads an empty queue and never scales up.
+      databaseIndex: ""
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+# -----------------------------------------------------------------------------
+# Agent serve — the same image as agentWorker, running the other entry point:
+# chat over SSE and the run projections a supervisor reads. Separate from the
+# worker because the two scale on unrelated signals (#635).
+# -----------------------------------------------------------------------------
+agentServe:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ""   # defaults to <registry>/<namespace>-agent, same as agentWorker
+    tag: ""
+    pullPolicy: ""
+  service:
+    # The backend reaches this at AGENT_URL, computed from the Service name.
+    port: 6989
+  # An SSE stream can sit on one model call for minutes, and dropping it loses
+  # the conversation rather than retrying it. Long enough for a turn to finish.
+  terminationGracePeriodSeconds: 120
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  # No autoscaling block, and its absence is the decision. This process holds SSE
+  # streams open for minutes, so an idle-looking box may be carrying hundreds of
+  # live conversations -- CPU reads near zero and an HPA would scale it down
+  # mid-answer. Separate replica counts satisfy #635's "scale independently"
+  # honestly; concurrent connections is the signal that would work, and that is a
+  # metrics-pipeline project. Left out rather than shipped as `enabled: false`,
+  # which would render no HPA and quietly scale to one when somebody turned it on.
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+# -----------------------------------------------------------------------------
+# MCP runner (#2303): starts catalog MCP servers, each under its own uid, and
+# serves them over streamable HTTP on 6991. The backend and daemon get
+# MCP_RUNNER_URL and MCP_RUNNER_TOKEN pointing at it.
+#
+# The pod runs as root (to drop each server to its own uid) with only SETUID,
+# SETGID and KILL, so it will not admit in a namespace enforcing the
+# `restricted` Pod Security Standard; `baseline` admits it.
+#
+# One runner serves every server. To give a server its own runner, add a second
+# runner Deployment and set MCP_RUNNER_URL_<SERVER> on backend and daemon; the
+# chart does not render that.
+# -----------------------------------------------------------------------------
+mcpRunner:
+  enabled: true
+  image:
+    repository: ""   # empty → <registry>/<namespace>-mcp-runner
+    tag: ""
+    pullPolicy: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+  # Root, but no fsGroup: nothing it mounts should be re-owned.
+  podSecurityContext:
+    runAsUser: 0
+    runAsNonRoot: false
+    seccompProfile:
+      type: RuntimeDefault
+  # What setpriv and the supervisor need: SETUID/SETGID to drop each child to
+  # its uid, KILL to stop a child under another uid. Matches docker-compose.yml.
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop: [ALL]
+      add: [SETUID, SETGID, KILL]
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # HTTPS_PROXY/NO_PROXY etc. set here are forwarded to every server it starts.
+  # The AWS credential pointers (AWS_ROLE_ARN, AWS_WEB_IDENTITY_TOKEN_FILE,
+  # AWS_CONFIG_FILE, AWS_PROFILE, AWS_REGION, ...) reach the Security Lake server
+  # only, and never raw keys. On EKS, annotate serviceAccount for IRSA or add a
+  # Pod Identity association: the webhook injects the token volume and env even
+  # with automountServiceAccountToken: false, and serviceAccount is shared with
+  # the backend, whose Settings test runs on the same role. The token is
+  # projected root-owned 0600 (no fsGroup); the runner copies each file a
+  # pointer names into that server's own 0700 HOME, as its uid, and refreshes
+  # the copy every 60 s, so no other server's uid can read it.
+  extraEnv: []
+  # Without the webhook (self-managed IRSA), project the token yourself:
+  #   extraVolumes:
+  #     - name: aws-iam-token
+  #       projected:
+  #         sources:
+  #           - serviceAccountToken:
+  #               audience: sts.amazonaws.com
+  #               expirationSeconds: 86400
+  #               path: token
+  #   extraVolumeMounts:
+  #     - name: aws-iam-token
+  #       mountPath: /var/run/secrets/eks.amazonaws.com/serviceaccount
+  #       readOnly: true
+  #   extraEnv:
+  #     - {name: AWS_ROLE_ARN, value: "arn:aws:iam::123456789012:role/vigil-security-lake"}
+  #     - {name: AWS_WEB_IDENTITY_TOKEN_FILE, value: /var/run/secrets/eks.amazonaws.com/serviceaccount/token}
+  # A shared config works the same way: a Secret volume with defaultMode: 0400,
+  # mounted read-only, and AWS_CONFIG_FILE pointing at it.
+  extraVolumes: []
+  extraVolumeMounts: []
+  # The runner's NetworkPolicy (mcp-runner-networkpolicy.yaml) renders whenever
+  # the runner does, whatever networkPolicies.enabled says: every server it
+  # starts shares its network, and must not reach Bifrost, the daemon or other
+  # in-cluster or private addresses. Egress is DNS and the internet outside the
+  # private, link-local and shared ranges (plus the EKS Pod Identity agent).
+  networkPolicy:
+    dns:
+      namespace: kube-system
+      podLabels:
+        k8s-app: kube-dns
+    # Pod, Service or node ranges outside RFC 1918 (e.g. a cluster on public or
+    # 100.64/10-adjacent addresses): blocked in addition to the built-in list.
+    exceptCidrs: []
+    exceptCidrs6: []
+    # NetworkPolicy egress rules appended as-is, for what an enabled server must
+    # reach on a private address: a SIEM, an egress proxy (HTTPS_PROXY), e.g.
+    #   - to: [{ipBlock: {cidr: 10.20.0.15/32}}]
+    #     ports: [{protocol: TCP, port: 8089}]
+    extraEgress: []
+
+# -----------------------------------------------------------------------------
+# Read-only case shell (#4199): the agent image's `node dist/shell.js`, behind
+# the backend's read_case_shell tool (SHELL_URL). Its NetworkPolicy (backend in on
+# 6992, no egress) renders whenever it does, whatever networkPolicies.enabled says.
+# Runs as root with SETUID/SETGID/KILL only: `baseline` Pod Security admits it,
+# `restricted` does not. The image is agentWorker's.
+# -----------------------------------------------------------------------------
+agentShell:
+  enabled: true
+  replicas: 1
+  # The memory limit also bounds /work, a 512Mi in-memory emptyDir. Compose: 1g.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+# Detection rule repositories (Settings → security-detections). A volume spec,
+# mounted read-write on the backend (which clones into it) and read-only on the
+# MCP runner, both at /home/vigil/security-detections. Unset mounts nothing.
+# backend.replicaCount > 1, or a runner on another node, needs ReadWriteMany.
+#   detectionRules:
+#     volume:
+#       persistentVolumeClaim:
+#         claimName: vigil-detection-rules
+detectionRules:
+  volume: {}
+
+# -----------------------------------------------------------------------------
+# In-chart Postgres (set postgresql.enabled=false to use an external DB)
+# -----------------------------------------------------------------------------
+postgresql:
+  enabled: true
+  image:
+    # Docker Hub's library/ written out: the Bitnami subchart reads this key too,
+    # and both then land on <global.imageRegistry>/library/postgres.
+    repository: library/postgres
+    # Pinned by digest, the same reference as both docker-compose files (CI
+    # checks). A tag you set replaces the pin; image.digest, if set, wins.
+    tag: "16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+    pullPolicy: IfNotPresent
+  auth:
+    database: deeptempo_soc
+    username: deeptempo
+    # Password sourced from secrets.postgresPassword unless existingSecret is set.
+    existingSecret: ""        # name of a pre-created Secret containing POSTGRES_PASSWORD
+    existingSecretKey: POSTGRES_PASSWORD
+  service:
+    port: 5432
+  persistence:
+    enabled: true
+    size: 50Gi
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 4Gi
+  # External Postgres (used when postgresql.enabled=false)
+  external:
+    host: ""
+    port: 5432
+    database: deeptempo_soc
+    username: deeptempo
+    # Either set .existingSecret + .existingSecretKey OR provide password via secrets.postgresPassword.
+    existingSecret: ""
+    existingSecretKey: POSTGRES_PASSWORD
+    # Unused: Helm injects discrete POSTGRES_* vars, not a DSN. Require SSL with
+    # POSTGRES_SSL_MODE=require via extraConfig / extraEnv.
+    sslRequired: false
+
+  # Bitnami postgresql subchart (issue #114). When enabled, the MVP in-chart
+  # StatefulSet above is suppressed and all Bitnami values below are passed
+  # through to the subchart (alias: bitnamiPostgresql in Chart.yaml).
+  #
+  # Prerequisites (ONE-TIME):
+  #   helm dependency update infra/helm/vigil
+  #
+  # See https://artifacthub.io/packages/helm/bitnami/postgresql for the full
+  # value schema — anything you add here flows through unchanged.
+  bitnami:
+    enabled: false
+    # If set, overrides the subchart's default service/secret name
+    # (<release>-postgresql). Rarely needed.
+    fullnameOverride: ""
+    auth:
+      database: deeptempo_soc
+      username: deeptempo
+      # Leave empty to let the subchart generate a password into its Secret.
+      # Set to a pre-created Secret name to reuse externally-managed credentials.
+      existingSecret: ""
+      # Key within the user's existingSecret holding the non-superuser password.
+      secretKeys:
+        userPasswordKey: password
+    primary:
+      service:
+        ports:
+          postgresql: 5432
+      persistence:
+        size: 50Gi
+    # Additional Bitnami values can be set here or via --set / -f overrides.
+
+# -----------------------------------------------------------------------------
+# In-chart Redis (set redis.enabled=false to use an external Redis)
+# -----------------------------------------------------------------------------
+redis:
+  enabled: true
+  image:
+    # Docker Hub's library/ written out: the Bitnami subchart reads this key too,
+    # and both then land on <global.imageRegistry>/library/redis.
+    repository: library/redis
+    # Pinned by digest, the same reference as both docker-compose files (CI
+    # checks). A tag you set replaces the pin; image.digest, if set, wins.
+    tag: "7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe"
+    pullPolicy: IfNotPresent
+  service:
+    port: 6379
+  persistence:
+    enabled: true
+    size: 5Gi
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+  # Match docker-compose defaults: AOF on, 512MB cap, noeviction (a full Redis rejects writes loudly; it holds queues and dedup state, so it must never silently evict).
+  args:
+    - --appendonly
+    - "yes"
+    - --maxmemory
+    - 512mb
+    - --maxmemory-policy
+    - noeviction
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 768Mi
+  # Password of the in-chart Redis (redis.enabled=true, redis.bitnami.enabled=false).
+  # Always on: Redis holds the LLM queue, the agent run queue and the sessions.
+  # Left unset, the chart generates one on first install into <release>-redis-auth
+  # and reads it back with lookup on every upgrade, so it stays put. lookup sees
+  # nothing under `helm template` or a GitOps controller, which would draw a new
+  # one each render: set password (or existingSecret) there. Not used by Bitnami
+  # (redis.bitnami.auth) or by an external Redis.
+  auth:
+    password: ""
+    # A pre-created Secret holding the password under existingSecretKey; the
+    # chart then renders none.
+    existingSecret: ""
+    existingSecretKey: REDIS_PASSWORD
+  external:
+    # Full Redis URL (e.g. redis://:password@redis.example.com:6379/0).
+    # If set, this wins over in-chart Redis.
+    url: ""
+    existingSecret: ""
+    existingSecretKey: REDIS_URL
+
+  # Bitnami redis subchart (issue #114). When enabled, suppresses the MVP
+  # in-chart Redis and routes REDIS_URL at the subchart's -master service.
+  #
+  # Prerequisites (ONE-TIME):
+  #   helm dependency update infra/helm/vigil
+  #
+  # See https://artifacthub.io/packages/helm/bitnami/redis
+  bitnami:
+    enabled: false
+    fullnameOverride: ""   # default: <release>-redis, with service <release>-redis-master
+    architecture: standalone   # "replication" for HA
+    auth:
+      enabled: true
+      # Leave empty to let the subchart generate a password.
+      existingSecret: ""
+      existingSecretPasswordKey: redis-password
+    master:
+      persistence:
+        size: 5Gi
+
+# -----------------------------------------------------------------------------
+# Bifrost LLM gateway
+# -----------------------------------------------------------------------------
+# Every model call goes through Bifrost (Anthropic, OpenAI, Gemini, Ollama). One
+# replica and a ClusterIP Service, reached at config.BIFROST_URL. Left empty, that
+# is this Service; the backend, daemon, llm-worker, agent-worker and agent-serve
+# all get it. The backend pushes providers and keys into Bifrost at runtime;
+# files/bifrost/config.json (a copy of infra/docker/bifrost/config.json) is only
+# the bootstrap. A provider key set under secrets.* reaches Bifrost too, and the
+# Ollama server is config.OLLAMA_URL (an Ollama outside the cluster needs only that).
+#
+# enabled=false renders none of this: run your own gateway and set
+# config.BIFROST_URL, plus secrets.bifrostAdminPassword if it has one.
+bifrost:
+  enabled: true
+  image:
+    repository: maximhq/bifrost
+    # Pinned by digest, the same reference as both docker-compose files (CI
+    # checks). A tag you set replaces the pin; image.digest, if set, wins.
+    tag: "v2.2.1@sha256:a8942692af7b4b89196cd8fc33653b7353488dfd58b24078fe793b8574a8084b"
+    pullPolicy: IfNotPresent
+  service:
+    port: 8080
+  # With no route out the gateway exits at boot fetching its pricing and model
+  # parameter sheets from getbifrost.ai. true points it at the empty sheets in
+  # files/bifrost/ instead: cloud models then go unpriced, and a provider stated
+  # self-hosted prices at zero (docs/upgrading.md, "Running with no route out").
+  # Compose: BIFROST_LOCAL_SHEETS.
+  localSheets: false
+  # /app/data holds what Bifrost is told at runtime (provider edits made in its UI)
+  # and logs.db. With persistence off that is an emptyDir: both are lost whenever
+  # the pod restarts. The backend re-pushes providers and keys on its next start,
+  # but the request log history is gone.
+  persistence:
+    enabled: true
+    size: 1Gi
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  # Admin password for Bifrost's /api/*; the backend presents the same one.
+  # Bifrost answers 401 on an empty value, so the chart always supplies one. It is
+  # kept in <release>-bifrost-auth and generated on first install, then read back
+  # with lookup so it stays put across upgrades. lookup sees nothing under
+  # `helm template` or a GitOps controller, which would draw a new one each render:
+  # set secrets.bifrostAdminPassword there. With secrets.existingSecret or
+  # externalSecret this Secret is still rendered; set existingSecret below to
+  # supply your own (key existingSecretKey, default BIFROST_ADMIN_PASSWORD),
+  # in which case the chart renders none.
+  auth:
+    existingSecret: ""
+    existingSecretKey: BIFROST_ADMIN_PASSWORD
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -----------------------------------------------------------------------------
+# Schema upgrade (docs/upgrading.md)
+# -----------------------------------------------------------------------------
+# `python -m core.upgrade` from the backend image, as the database owner, is the
+# only schema writer; app pods only check that the database is at their head.
+#   helm install: a post-install Job takes the empty database to head. App pods
+#     fail their check until it finishes, then become Ready. Do not install with
+#     --wait (or as an Argo CD/Flux release that waits for health first): Helm
+#     waits for Ready before it runs post-install hooks.
+#   helm upgrade: a pre-upgrade Job runs `--check`. If it refuses, Helm stops
+#     before applying anything and the previous release keeps serving. Then a
+#     second Job scales every Deployment and StatefulSet of the release except
+#     Postgres and Redis to 0 (pausing KEDA), waits for the pods to go, ends
+#     leftover vigil_app sessions and upgrades. The release is down from there
+#     until Helm has rolled out the new pods: plan a maintenance window. Source
+#     events are not queued meanwhile. Set --timeout to cover it (default 5m).
+#     If the upgrade fails before a revision ran, the recorded scales come back
+#     and the previous release serves again. If it fails after, workloads stay
+#     at 0: restore your own database backup and run `helm rollback`.
+# The upgrade takes no Vigil restore point yet, scheduled backups (below) or
+# not. The acknowledgement below stands in for it, so both values are required
+# on install and on every upgrade.
+upgrade:
+  # false renders none of this: run `python -m core.upgrade` as the owner
+  # yourself before app pods can start.
+  enabled: true
+  # This release's version (the chart appVersion; the backend image must be the
+  # same version). A value left over from an earlier upgrade refuses, as does an
+  # empty one.
+  acknowledgeVersion: ""
+  # Why you are upgrading without a Vigil restore point, e.g. "nightly RDS
+  # snapshot 2026-10-22". Recorded in history.jsonl. Required.
+  acknowledgeReason: ""
+  # How long the stop waits for the release's pods to go before it gives up and
+  # restores the scales it recorded.
+  stopTimeoutSeconds: 600
+  # history.jsonl, at /var/lib/vigil-upgrade in the upgrade Jobs only. Created
+  # once and kept: `helm uninstall` does not delete it.
+  persistence:
+    size: 1Gi
+    storageClassName: ""   # empty → the cluster default
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+# -----------------------------------------------------------------------------
+# Scheduled backups (core/backup)
+# -----------------------------------------------------------------------------
+# Off unless backups.destination.repo is set (no enabled flag): nothing renders,
+# and the last-backup gauge and the line in /api/storage stay absent, never zero.
+# Named, one pod runs `python -m core.backup run`: an encrypted restic snapshot
+# of the database, the erasure list and the state locations every
+# destination.intervalHours, verified before it counts (a snapshot that fails
+# verification is removed). Bifrost's data and .env are not in that pod: the
+# manifest records them as skipped. Your values file and Secrets are yours to keep.
+#
+# Needs a ReadWriteMany stateDirectory.volume (the erasure list and the status
+# file the API reads live there). The chart refuses to render on the default
+# emptyDir; it cannot tell a ReadWriteOnce claim apart, and that is not
+# supported for scheduled backups.
+#
+# Credentials are environment variables on that pod, not files. Put the
+# repository passphrase and every credential restic needs in one Secret you
+# create (or External Secrets materialises), name it in existingSecret, and name
+# the keys below. Each key must be a valid environment variable name.
+#
+# keep_last (keepLast) prunes local repositories only. On s3:, gs:, azure: and
+# other remote repositories retention is yours, set by bucket rules. A repository
+# on an in-cluster volume shares the cluster's failure.
+backups:
+  # The Secret holding the passphrase and the credentials. Required with repo.
+  existingSecret: ""
+  destination:
+    # Any restic repository: an absolute path in the pod (mount it with volume
+    # below; never under stateDirectory, which a snapshot copies), or s3:...,
+    # rest:..., sftp:... A repo that is not an absolute path counts as a network
+    # destination (see egress).
+    repo: ""
+    # A volume spec mounted at repo when it is a local path, like
+    # stateDirectory.volume, e.g. persistentVolumeClaim: {claimName: vigil-backups}.
+    # Unset, a local repo sits in the pod's own filesystem and is lost on restart.
+    volume: {}
+    name: ""                # default "default"
+    # Key in existingSecret holding the repository passphrase. Required with repo.
+    passphraseSecret: ""
+    # restic variable -> key in existingSecret that holds its value, e.g.
+    #   AWS_ACCESS_KEY_ID: AWS_ACCESS_KEY_ID
+    #   AWS_SECRET_ACCESS_KEY: AWS_SECRET_ACCESS_KEY
+    # RESTIC_PASSWORD* is refused here: use passphraseSecret.
+    env: {}
+    # Unset leaves Vigil's defaults (24 hours, keep 14).
+    intervalHours: null
+    keepLast: null
+  # With networkPolicies.enabled and a network destination, one rule is
+  # required here or the chart refuses to render. The scheduler's own egress is
+  # open (the -deny-all policy allows it); these are what the pre-upgrade restore
+  # point's restricted-egress policy takes. A local path needs none.
+  egress:
+    cidrs: []               # addresses outside the cluster (ipBlock)
+    ports: []               # TCP ports at those addresses, e.g. [443]
+    # An in-cluster destination: pods or namespaces by label, not ipBlock.
+    podSelector: {}
+    namespaceSelector: {}
+  # How long the restore point taken before an upgrade may run before it
+  # refuses and the recorded scales come back. For the upgrade Job to use; the
+  # scheduled snapshot ignores it.
+  restorePointTimeoutSeconds: 1800
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  nodeSelector: {}
+  tolerations: []
+
+# -----------------------------------------------------------------------------
+# Ingress
+# -----------------------------------------------------------------------------
+ingress:
+  enabled: false
+  className: nginx
+  annotations: {}
+    # nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: vigil.local
+      paths:
+        # Subdirectory deploys (e.g. /vigil) must set config.VIGIL_CONTEXT_PATH
+        # to the same string; the chart does not derive one from the other.
+        - path: /
+          pathType: Prefix
+  tls: []
+    # - secretName: vigil-tls
+    #   hosts:
+    #     - vigil.example.com
+
+# -----------------------------------------------------------------------------
+# Service account
+# -----------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+# -----------------------------------------------------------------------------
+# State Directory
+# -----------------------------------------------------------------------------
+# Where Vigil keeps what the database does not: the secrets store, MCP enable
+# flags, detection sources. Exported as VIGIL_DIR to the backend, daemon and
+# llm-worker.
+#
+# The emptyDir default is per-pod and cleared on restart, deliberately: a
+# ReadWriteOnce disk cannot be shared by backend.replicaCount > 1, and
+# ReadWriteMany is not available on every cluster. So supply credentials through
+# `secrets.existingSecret` or ExternalSecrets: with an emptyDir here, Settings
+# refuses to save a credential rather than keep it on one pod until it restarts.
+#
+# For durability on a cluster with ReadWriteMany storage:
+#   stateDirectory.volume:
+#     persistentVolumeClaim:
+#       claimName: vigil-state
+# (set `stateDirectory.volume.emptyDir=null` too, or Helm keeps the default
+# emptyDir beside the claim.)
+#
+# Off an emptyDir, the erasure list (erased-principals.txt) is kept here too:
+# VIGIL_ERASURE_DIR is exported to the same workloads, and to the `apply`
+# upgrade Job, which mounts the volume. With an emptyDir the list stays in the
+# upgrade directory. With ReadWriteOnce storage whose pods land on different
+# nodes, the `apply` Job's pod cannot attach the claim while the old pods hold
+# it; `apply` is the Job that stops them, so `helm upgrade` waits until its
+# timeout. Use ReadWriteMany, or keep every pod on one node.
+stateDirectory:
+  mountPath: /var/lib/vigil
+  volume:
+    emptyDir: {}
+
+# -----------------------------------------------------------------------------
+# Custom CA bundle (TLS-inspecting proxies)
+# -----------------------------------------------------------------------------
+# Mount an operator-supplied PEM into backend, daemon, llm-worker, agent-worker,
+# and agent-serve, and set SSL_CERT_FILE, REQUESTS_CA_BUNDLE, and
+# NODE_EXTRA_CA_CERTS to that path. Python and Node then trust the inspecting
+# CA with verification still enabled. MCP children inherit the same vars.
+# SSL_CERT_FILE replaces the default store — the PEM should include public CAs
+# as well as the inspecting one. NODE_EXTRA_CA_CERTS appends.
+#
+# This trusts the CA for every host Vigil calls. For a private CA that signs one
+# self-hosted server (a Wazuh indexer, an internal Splunk, MISP, PAN-OS or
+# VStrike), set that integration's "CA Certificate Path" in Settings, or
+# <INTEGRATION>_CA_CERT_PATH (e.g. ELASTIC_SIEM_CA_CERT_PATH) via extraEnv,
+# instead: that PEM is trusted for that integration's clients only. The file
+# must be readable in the backend and daemon pods; this block does not mount it.
+#
+# Point at an existing Secret or ConfigMap — this chart does not create one.
+# Leave both names empty (the default) to skip the mount. Prefer the Secret
+# when both are set.
+#
+#   kubectl create secret generic vigil-proxy-ca \
+#     --from-file=ca.crt=/path/to/corporate-ca.pem
+#
+#   caBundle:
+#     existingSecret: vigil-proxy-ca
+#     key: ca.crt
+caBundle:
+  existingSecret: ""
+  existingConfigMap: ""
+  key: ca.crt
+  mountPath: /etc/vigil/ca-bundle.pem
+
+# -----------------------------------------------------------------------------
+# Pod security
+# -----------------------------------------------------------------------------
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop:
+      - ALL
+
+# -----------------------------------------------------------------------------
+# Secrets (plain values — skipped if existingSecret is set)
+# -----------------------------------------------------------------------------
+# Reference a pre-created secret instead of templating values here.
+# The secret must define keys matching env vars (ANTHROPIC_API_KEY, POSTGRES_PASSWORD, …).
+secrets:
+  existingSecret: ""
+
+  # ExternalSecrets Operator (issue #113) — declares an ExternalSecret that
+  # materializes the K8s Secret from an external store (AWS SM, Vault, etc).
+  # When enabled, the plain secret.yaml template is skipped.
+  externalSecret:
+    enabled: false
+    refreshInterval: 1h
+    # SecretStore or ClusterSecretStore reference
+    secretStoreRef:
+      name: ""
+      kind: ClusterSecretStore
+    # Either .data (explicit per-key mapping) or .dataFrom (pull the whole
+    # remote secret and use every key as-is).
+    # .data example:
+    #   data:
+    #     ANTHROPIC_API_KEY:
+    #       remoteRef:
+    #         key: vigil/prod/anthropic-api-key
+    #     POSTGRES_PASSWORD:
+    #       remoteRef:
+    #         key: vigil/prod/postgres
+    #         property: password
+    data: {}
+    # .dataFrom example:
+    #   dataFrom:
+    #     - extract:
+    #         key: vigil/prod/all-secrets
+    dataFrom: []
+
+  # Required (at least one of these must be set for the backend to do useful work).
+  anthropicApiKey: ""
+
+  # Owner password (postgresql.auth.username). Materialized as POSTGRES_PASSWORD
+  # for the database server and the upgrade Jobs only. App pods do not receive it.
+  # Required unless existingSecret or externalSecret is set. Generate with:
+  #   openssl rand -hex 24
+  postgresPassword: ""
+
+  # vigil_app password. Materialized as POSTGRES_APP_PASSWORD and given to app
+  # pods as the POSTGRES_PASSWORD they log in with. Must differ from
+  # postgresPassword. With existingSecret or externalSecret, that Secret must
+  # contain the key POSTGRES_APP_PASSWORD. Generate with:
+  #   openssl rand -hex 24
+  vigilAppPassword: ""
+
+  # vigil_agent password, for agent-serve and agent-worker only. That role holds
+  # the agent tables and nothing else. Materialized as POSTGRES_AGENT_PASSWORD;
+  # must differ from vigilAppPassword and postgresPassword. With existingSecret
+  # or externalSecret, that Secret must contain the key POSTGRES_AGENT_PASSWORD.
+  # Unset, the chart generates one and keeps it across upgrades with lookup;
+  # set it under helm template or a GitOps controller, where lookup sees nothing.
+  # Generate with:
+  #   openssl rand -hex 24
+  vigilAgentPassword: ""
+
+  # Required when DEV_MODE=false (see env.example). Generate with:
+  #   python -c "import secrets; print(secrets.token_urlsafe(64))"
+  jwtSecretKey: ""
+
+  # Shared secret the agent worker presents on the /internal endpoints. Required
+  # to run a workflow: without it every /internal call answers 503. The worker
+  # must be given the same value. Generate with:
+  #   python -c "import secrets; print(secrets.token_urlsafe(48))"
+  agentInternalToken: ""
+
+  # Bearer for the MCP runner, kept in its own Secret (<fullname>-mcp-runner),
+  # not this one. Empty generates one, kept across upgrades. With existingSecret
+  # or externalSecret, that Secret must carry MCP_RUNNER_TOKEN instead.
+  mcpRunnerToken: ""
+
+  # Bearer the backend presents to the agent shell, in its own Secret
+  # (<fullname>-agent-shell). Empty generates one, kept across upgrades. With
+  # existingSecret or externalSecret, that Secret must carry SHELL_TOKEN instead.
+  agentShellToken: ""
+
+  # Optional data-source integrations.
+  splunkPassword: ""
+  # Bearer for Splunk's official MCP server at config.SPLUNK_MCP_URL.
+  splunkMcpToken: ""
+  crowdstrikeClientId: ""
+  crowdstrikeClientSecret: ""
+  elasticApiKey: ""
+  elasticPassword: ""
+  # Cribl Stream: the password for CRIBL_AUTH_TYPE=local, the client secret for cloud.
+  criblPassword: ""
+  criblClientSecret: ""
+  darktraceWebhookSecret: ""
+  vstrikeApiKey: ""
+  vstrikeInboundApiKey: ""
+
+  # Optional threat-intel.
+  virustotalApiKey: ""
+  shodanApiKey: ""
+  alienvaultOtxApiKey: ""
+  joeSandboxApiKey: ""
+  capeSandboxApiKey: ""
+
+  # Notifications.
+  slackBotToken: ""
+  pagerdutyRoutingKey: ""
+  teamsWebhookUrl: ""
+
+  # Cloud.
+  awsAccessKeyId: ""
+  awsSecretAccessKey: ""
+  githubToken: ""
+
+  # Email.
+  smtpPassword: ""
+
+  # Kafka SASL (optional).
+  kafkaSaslPassword: ""
+
+  # Multi-provider LLM (issue #88 / post-merge additions)
+  openaiApiKey: ""
+  geminiApiKey: ""
+
+  # Admin password of the Bifrost gateway (see bifrost.auth). Empty lets the chart
+  # generate and keep one. Also rendered into this Secret so a gateway you run
+  # yourself (bifrost.enabled=false) can be given its password.
+  bifrostAdminPassword: ""
+
+# -----------------------------------------------------------------------------
+# Non-secret config (rendered into a ConfigMap)
+# -----------------------------------------------------------------------------
+config:
+  # Development Mode — MUST be false in production.
+  DEV_MODE: "false"
+  # The backend refuses to start with DEV_MODE=true when this is "production".
+  # Also labels telemetry and Sentry (deployment.environment).
+  ENVIRONMENT: "production"
+
+  # Secrets / auth policy
+  ENABLE_KEYRING: "false"
+  # Key rotation period in whole days. Empty is 12 months (365), the longest
+  # Vigil allows. 1 to 365 is used. Anything longer, or not a whole number of
+  # days, is ignored: 12 months still applies and the API logs that once at start.
+  KEY_ROTATION_DAYS: ""
+  # Ingress / load-balancer addresses allowed to set X-Forwarded-For.
+  # Empty trusts the TCP peer. Set the ingress controller's pod CIDR when
+  # ingress terminates TLS. "*" is ignored by the API.
+  VIGIL_TRUSTED_PROXIES: ""
+  # Skill scanning, and so the hold on unscanned or flagged operator skills. The
+  # chart's configmap reaches the backend, llm-worker and daemon alike, so they
+  # agree on it: a process that thought scanning was off would hand held skills
+  # to its runs. The backend image carries the scanner at this path and the
+  # backend runs the scans. Set to "" to turn scanning off everywhere.
+  VIGIL_SKILL_SCANNER: "/opt/skillspector/bin/skillspector"
+  # Empty keeps scans static. A Bifrost model id (e.g. vertex/gemini-2.5-pro) adds
+  # model-backed scanning: each skill's full content goes to that model (about
+  # $0.16 and 70 s per skill with gemini-2.5-pro), and a CRITICAL finding holds
+  # a skill. Shared with the daemon and llm-worker because the mode picks the rule.
+  VIGIL_SKILL_SCANNER_MODEL: ""
+  # Hold new repo rule versions from coverage until the import check passes them
+  # or a person approves them; "false" lets them count unchecked.
+  VIGIL_RULE_IMPORT_CHECK: "true"
+  # Include the context path under a subdirectory (e.g. https://example.com/vigil).
+  VIGIL_FRONTEND_URL: ""
+
+  # Email backend
+  VIGIL_EMAIL_BACKEND: "console"
+  SMTP_HOST: ""
+  SMTP_PORT: "587"
+  SMTP_USER: ""
+  SMTP_TLS: "true"
+  SMTP_FROM: "noreply@vigil.local"
+
+  # HTTP security headers + CORS
+  VIGIL_CORS_ORIGINS: ""
+  # Sub-directory the app is served under (e.g. "/vigil"). Empty = root.
+  # Must match ingress path; the chart does not derive one from the other.
+  # The reverse proxy must forward the prefix unchanged.
+  VIGIL_CONTEXT_PATH: ""
+  VIGIL_HSTS_ENABLED: "true"
+  VIGIL_HSTS_MAX_AGE: "31536000"
+  VIGIL_FRAME_OPTIONS_ENABLED: "true"
+  VIGIL_CONTENT_TYPE_OPTIONS_ENABLED: "true"
+  VIGIL_REFERRER_POLICY_ENABLED: "true"
+  VIGIL_CSP_ENABLED: "true"
+  VIGIL_CSP_POLICY: ""
+
+  # CSRF. ENVIRONMENT=production refuses to start with VIGIL_CSRF_ENABLED=false,
+  # VIGIL_CSRF_REPORT_ONLY=true, or an exempt path outside the always-exempt set.
+  VIGIL_CSRF_ENABLED: "true"
+  # Added to the always-exempt set (webhooks, the /mcp surface, the agent
+  # layer's /internal endpoints) rather than replacing it. Ingestion is not
+  # exempt: the console sends the session cookie, and a bearer call with no
+  # session cookie skips the check on its own.
+  # App-root relative; the API prefixes each entry with VIGIL_CONTEXT_PATH.
+  VIGIL_CSRF_EXEMPT_PATHS: "/api/webhooks/"
+
+  # Auth cookies. "false" is allowed in production only for loopback or an SSH
+  # tunnel: the API logs a warning and the console bell shows a notice to
+  # people who hold platform.write.
+  VIGIL_COOKIE_SECURE: "true"
+  VIGIL_COOKIE_SAMESITE: "strict"
+  # The hostname the console is reached at, no scheme or port: the security keys
+  # (WebAuthn) relying-party id. Keys need it set with VIGIL_COOKIE_SECURE "true",
+  # or "localhost". Empty leaves keys off.
+  VIGIL_CONSOLE_HOSTNAME: ""
+
+  # Integrations — non-secret URLs/usernames
+  SPLUNK_URL: ""
+  SPLUNK_USERNAME: ""
+  SPLUNK_VERIFY_SSL: "true"
+  # Splunk's official MCP server (https); its bearer is secrets.splunkMcpToken.
+  SPLUNK_MCP_URL: ""
+  CROWDSTRIKE_BASE_URL: "https://api.crowdstrike.com"
+  ELASTIC_SIEM_ELASTICSEARCH_URL: ""
+  ELASTIC_SIEM_KIBANA_URL: ""
+  ELASTIC_SIEM_USERNAME: ""
+  ELASTIC_SIEM_VERIFY_SSL: "true"
+  ELASTIC_SIEM_INDEX_PATTERN: ".alerts-security.alerts-default"
+  DARKTRACE_ENABLED: "false"
+  DARKTRACE_URL: ""
+  DARKTRACE_MAX_BODY_KB: "1024"
+  VSTRIKE_BASE_URL: ""
+  VSTRIKE_VERIFY_SSL: "true"
+
+  # Sandbox
+  JOE_SANDBOX_ENABLED: "false"
+  JOE_SANDBOX_URL: "https://jbxcloud.joesecurity.org/api"
+  CAPE_SANDBOX_ENABLED: "false"
+  CAPE_SANDBOX_URL: ""
+  HYBRID_ANALYSIS_ENABLED: "false"
+  ANYRUN_ENABLED: "false"
+  SANDBOX_AUTO_SUBMIT: "false"
+  SANDBOX_MAX_FILE_SIZE_MB: "100"
+  SANDBOX_ALLOWED_FILE_TYPES: "exe,dll,doc,docx,xls,xlsx,pdf,js,vbs,ps1,bat,msi"
+  SANDBOX_ANALYSIS_TIMEOUT: "300"
+  SANDBOX_POLL_INTERVAL: "60"
+
+  # Notifications non-secret
+  SLACK_DEFAULT_CHANNEL: "#soc-alerts"
+
+  # AWS region (non-secret)
+  AWS_REGION: "us-east-1"
+
+  # Daemon behaviour
+  DAEMON_WEBHOOK_ENABLED: "true"
+  DAEMON_WEBHOOK_PORT: "8081"
+  DAEMON_AUTO_TRIAGE: "true"
+  DAEMON_AUTO_ENRICH: "true"
+  DAEMON_AUTO_RESPONSE: "true"
+  DAEMON_REVIEW_THRESHOLD: "0.85"
+  DAEMON_MONITOR_THRESHOLD: "0.70"
+  DAEMON_FORCE_APPROVAL: "false"
+  DAEMON_DRY_RUN: "false"
+  DAEMON_INVESTIGATE_SEVERITIES: "critical,high,medium,low,unknown"
+  DAEMON_SLACK_ENABLED: "true"
+  DAEMON_PAGERDUTY_ENABLED: "false"
+  DAEMON_THREAT_HUNT_INTERVAL: "86400"
+  # The supervisory model's scheduled check, in seconds (five minutes at least).
+  # Off by default; "true" switches the model on. The backend and the daemon read
+  # the same value.
+  DAEMON_SUPERVISORY_ENABLED: "false"
+  DAEMON_SUPERVISORY_INTERVAL: "3600"
+  # Ages out only the episodic read log; findings and processed events are
+  # kept until an admin deletes them.
+  DAEMON_CLEANUP_RETENTION_DAYS: "90"
+  DAEMON_METRICS_ENABLED: "true"
+  DAEMON_METRICS_PORT: "9090"
+  DAEMON_HEALTH_PORT: "9091"
+  DAEMON_LOG_LEVEL: "INFO"
+
+  # Autonomous orchestrator
+  ORCHESTRATOR_ENABLED: "false"
+  ORCHESTRATOR_LOOP_INTERVAL: "60"
+  ORCHESTRATOR_MAX_AGENTS: "3"
+  ORCHESTRATOR_MAX_ITERATIONS: "50"
+  ORCHESTRATOR_MAX_COST: "5.0"
+  ORCHESTRATOR_MAX_RUNTIME: "3600"
+  # Investigate and compose runs whose start names no wall, in seconds.
+  # 60–86400; outside that the API keeps 1800 and logs it. Autonomous runs
+  # keep ORCHESTRATOR_MAX_RUNTIME. Not an intent knob.
+  WORKFLOW_DEFAULT_WALL_SECONDS: "1800"
+  # Hunts whose start names no limits: iterations 1–40, cost USD up to 100,
+  # wall 60–86400 s. Outside that the API keeps 8 / 15.0 / 5400 and logs it.
+  HUNT_DEFAULT_ITERATIONS: "8"
+  HUNT_DEFAULT_COST_USD: "15.0"
+  HUNT_DEFAULT_WALL_SECONDS: "5400"
+  ORCHESTRATOR_MAX_HOURLY_COST: "20.0"
+  ORCHESTRATOR_STALE_THRESHOLD: "300"
+  ORCHESTRATOR_WORKDIR: "/app/data/investigations"
+  ORCHESTRATOR_DRY_RUN: "false"
+
+  # Operator skills (the Skills screen's saves and uploads). Empty turns them
+  # off. Unset, they would land in the State Directory, whose emptyDir default
+  # is cleared on restart and is not shared between backend replicas. With
+  # stateDirectory on ReadWriteMany storage, set this to null to use its
+  # skills/ folder (created on the first save), or to an existing directory.
+  # A path under the declared intent directory (VIGIL_INTENT_DIR) makes the
+  # skills managed by it: Vigil refuses every write there (README).
+  VIGIL_SKILLS_PATH: ""
+
+  # OTEL — empty exports nothing; set it to a reachable collector to turn on
+  # traces and the OTLP metric push. otelCollector.enabled sets it for you.
+  # /metrics serves Vigil's instruments either way. Spans: docs/telemetry.md.
+  OTEL_EXPORTER_OTLP_ENDPOINT: ""
+  OTEL_TRACES_SAMPLER: "parentbased_always_on"
+  # Agent-layer spans carry prompts, responses and tool I/O only when this is on.
+  # They hold customer logs and IOCs, so leave it off outside development.
+  VIGIL_OTEL_CAPTURE_CONTENT: "false"
+
+  # Kafka — disabled by default
+  KAFKA_ENABLED: "false"
+  KAFKA_BOOTSTRAP_SERVERS: ""
+  KAFKA_CONSUMER_GROUP: "vigil-soc"
+  KAFKA_TOPICS: ""
+  KAFKA_AUTO_OFFSET_RESET: "latest"
+  KAFKA_SECURITY_PROTOCOL: "PLAINTEXT"
+  KAFKA_SASL_MECHANISM: ""
+  KAFKA_SASL_USERNAME: ""
+  KAFKA_SSL_CA_LOCATION: ""
+  KAFKA_MAX_POLL_RECORDS: "500"
+  KAFKA_SESSION_TIMEOUT_MS: "30000"
+
+  # Python
+  PYTHONUNBUFFERED: "1"
+
+  # Multi-provider LLM (non-secret defaults; per-provider config is stored
+  # per-row in llm_provider_configs after first boot).
+  # Empty: the in-chart Bifrost Service (bifrost.enabled), else http://bifrost:8080.
+  # Set it to use a gateway of your own.
+  BIFROST_URL: ""
+  # The Ollama server Bifrost forwards to. The in-chart Bifrost reads this value, so
+  # for an Ollama outside the cluster set it here and nowhere else.
+  OLLAMA_URL: "http://ollama:11434"
+
+# Additional ad-hoc env entries merged into every pod. Useful for site-specific
+# settings that don't warrant a top-level config key.
+extraConfig: {}
+
+# -----------------------------------------------------------------------------
+# Observability (issue #112, #115)
+# -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# OTEL Collector subchart (issue #115)
+# -----------------------------------------------------------------------------
+# Optional, provides an in-cluster OTLP endpoint so backend + daemon don't
+# need external observability infra. Values here are passed through to the
+# upstream open-telemetry/opentelemetry-collector chart (aliased as otelCollector).
+#
+# Prerequisites (ONE-TIME):
+#   helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+#   helm dependency update infra/helm/vigil
+#
+# When enabled, the chart auto-rewrites OTEL_EXPORTER_OTLP_ENDPOINT in the
+# app ConfigMap to the in-cluster Collector service, which turns export on.
+otelCollector:
+  enabled: false
+  mode: deployment
+  replicaCount: 1
+  # Upstream chart requires image.repository to be set explicitly.
+  image:
+    repository: otel/opentelemetry-collector-contrib
+  # Default pipeline dumps everything to stdout for debugging — swap in
+  # Jaeger / Prometheus / Datadog exporters once the collector is producing data.
+  config:
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+    processors:
+      batch: {}
+    exporters:
+      debug:
+        verbosity: basic
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [debug]
+        metrics:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [debug]
+        logs:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [debug]
+
+observability:
+  # Prometheus Operator ServiceMonitor — requires the monitoring.coreos.com
+  # CRD to be installed on the cluster (Prometheus Operator / kube-prometheus-stack).
+  # Daemon must also have DAEMON_METRICS_ENABLED on to serve :9090; otherwise
+  # scrapes will fail with connection refused.
+  serviceMonitor:
+    enabled: false
+    # Namespace to deploy the ServiceMonitor into. Empty = Release namespace.
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    # With networkPolicies.enabled, the daemon's metrics port admits pods in the
+    # release namespace only: a Prometheus running elsewhere cannot scrape it.
+    # Extra labels applied to the ServiceMonitor — set these to match your
+    # Prometheus instance's serviceMonitorSelector. Common pattern for
+    # kube-prometheus-stack: release: kube-prometheus-stack
+    labels: {}
+    relabelings: []
+    metricRelabelings: []
+
+# -----------------------------------------------------------------------------
+# NetworkPolicies (issue #111)
+# -----------------------------------------------------------------------------
+# Off by default — flipping to true on an existing cluster may break traffic
+# that was previously implicitly allowed. Plan the rollout.
+networkPolicies:
+  enabled: false
+  # Namespace selector used to allow ingress traffic from the ingress
+  # controller's namespace. Defaults match a common nginx-ingress install;
+  # adjust if your controller runs elsewhere or lives in the same namespace.
+  ingressControllerNamespaceSelector:
+    kubernetes.io/metadata.name: ingress-nginx
+  # Node CIDRs admitted to the httpGet probe ports only: backend service port,
+  # daemon health, agent-worker 6990 and agent-serve. Leave empty on Calico or
+  # Cilium, which let node-sourced probes through; set it on a CNI that does not,
+  # or probes fail and the pods restart.
+  probeAllowFrom: []
+  daemon:
+    # CIDRs allowed to POST to the daemon's webhook port. Empty list means pods
+    # in the release namespace only. Add your SIEM/EDR outbound IPs here to let
+    # them push findings.
+    webhookAllowFrom: []
+
+# -----------------------------------------------------------------------------
+# Medic — the install's own ops-health watcher (System Watcher). Off by default.
+# -----------------------------------------------------------------------------
+# It reads pods, logs and the agent worker's /readyz, and reaches the backend only
+# through its read-only gateway (a separate pod). Its one action is clearing a hung
+# soc-daemon: with daemon.enabled it can delete the soc-daemon pod (and no other),
+# through a separate ServiceAccount, and only on a click; a raise to "on its own"
+# needs medic.persistence.enabled. Everything it
+# renders carries its own labels, not the chart's selector pair, so the chart's
+# NetworkPolicies never select it, and its own policies render whatever
+# networkPolicies.enabled says.
+#
+# It needs a cluster that ENFORCES NetworkPolicy (Calico, Cilium, a managed
+# cluster with policy enforcement on, kind's kindnet since it gained policy
+# support). At start it connects to the gateway (allowed) and then tries a
+# connection its policy blocks (see below). Unless the first connects and the
+# second is dropped (or refused three times, for plugins set to REJECT), it
+# exits with code 3 and says why, and the pod crash-loops: on flannel or any
+# plugin without policy support it will not run.
+# Known limits:
+#   - Cilium matches ipBlock against node/host addresses only with
+#     policy-cidr-match-mode=nodes; without it, an API server on node IPs is
+#     unreachable from Medic.
+#   - NodeLocal DNSCache (169.254.20.10) isn't covered by `dns` below; Medic
+#     can't resolve names there and refuses to start.
+#   - kubeApi.cidrs looked up at install are pinned: if the API server's
+#     addresses change (EKS rotates its ENIs), run `helm upgrade` again.
+#   - IPv6-only clusters aren't supported yet (the gateway binds IPv4).
+medic:
+  enabled: false
+  image:
+    repository: ""   # empty → <registry>/<namespace>-medic
+    tag: ""          # empty → .Chart.AppVersion
+    pullPolicy: ""
+  # 1 vCPU / 1 GiB is the hard ceiling; Medic's pass bar is half that.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  # The decision store (medic.db). One writer, so one replica and Recreate.
+  # `helm uninstall` keeps the claim; delete it by hand to drop the history.
+  persistence:
+    enabled: true          # false → emptyDir: history is lost on every restart
+    size: 2Gi
+    storageClassName: ""   # empty → the cluster default
+    accessModes:
+      - ReadWriteOnce      # ReadWriteOncePod where the storage driver has it
+  # The NetworkPolicy probe is not configurable: Medic connects to the gateway's
+  # outbound listener (<fullname>-medic-gateway:8471, allowed) and then tries
+  # its inbound one on the same Service (<fullname>-medic-gateway:8470, which
+  # Medic's policy blocks; only the backend may reach the inbound listener).
+  # One Service, one EndpointSlice: both have endpoints or neither does.
+  # X-Medic-Key (X2): the shared secret the backend presents, through the
+  # gateway's inbound listener, to Medic's API (one poll a minute; Down after
+  # 270 s without an answer). Minted at install into <fullname>-medic-api-key
+  # (32 random bytes, base64url) and kept across upgrades; never put a key here.
+  # Medic and the backend mount it as a file. Where `lookup` can't run (helm
+  # template, Argo CD, Flux) every render mints a new one, so create the Secret
+  # yourself and name it, e.g.
+  #   kubectl create secret generic medic-api-key --from-file=api_key=<(
+  #     python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+  apiKey:
+    existingSecret: ""
+    key: api_key
+  # Helm lists agent-worker pods and reads /readyz on each pod IP, port 6990.
+  # Compose and host-native use VIGIL_MEDIC_AGENT_WORKER_ADDR instead.
+  # The Kubernetes API server's address(es), as CIDRs, for Medic's egress policy
+  # and, with networkPolicies.enabled, the upgrade Jobs' (TCP `ports` only). Filled at install by looking up the `kubernetes`
+  # endpoints; set by hand where lookup can't run (`helm template`, Argo CD,
+  # Flux), e.g. from `kubectl get endpointslice kubernetes -n default`.
+  kubeApi:
+    cidrs: []
+    ports: [443, 6443]
+  # Where Medic and the gateway resolve names.
+  dns:
+    namespace: kube-system
+    podLabels:
+      k8s-app: kube-dns
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+  # The read-only gateway: Medic's only path to the backend (an exact list of
+  # GETs), and the backend's path to Medic's API.
+  gateway:
+    image:
+      repository: ""   # empty → <registry>/<namespace>-medic-gateway
+      tag: ""
+      pullPolicy: ""
+    # C7-final: the Compose numbers (nightly sampler run 42209860355 and a live
+    # run; no Helm sampler output exists yet, same code and sensors). Sustained
+    # CPU is ~0.015 vCPU at 8 req/min (budget 20). The two exec probes (every
+    # 10 s and 30 s) each start a Python of ~0.4 CPU-s inside this container,
+    # so ~0.06 vCPU on average and 0.3-0.5 for a second: 200m throttled each to
+    # 2 s or more, with 10 s probe timeouts. Memory peaks at 34 MiB under flood.
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 128Mi
+    # The gateway's API token, from a Secret mounted as a file (never env).
+    # The chart never renders or fills it, so an upgrade can't overwrite it:
+    # the command NOTES prints mints the token and creates the Secret. Until
+    # then the gateway reports no_credential. name "" → <release>-medic-gateway-token.
+    tokenSecret:
+      name: ""
+      key: token
+    # The Viewer service account the token belongs to. Required when
+    # medic.enabled. passwordSecret is optional: only a site set up before
+    # tokens has one, and its password works until the token is first used.
+    viewer:
+      username: ""
+      passwordSecret:
+        name: ""
+        key: password
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+# -----------------------------------------------------------------------------
+# Development utilities (issue #117) — off by default, not for production
+# -----------------------------------------------------------------------------
+splunk:
+  enabled: false
+  image:
+    repository: splunk/splunk
+    tag: "10.6.2"
+    pullPolicy: IfNotPresent
+  auth:
+    # Pre-created Secret with key SPLUNK_PASSWORD — overrides .password
+    existingSecret: ""
+    password: "changeme123"
+  # Optional HEC token (empty = Splunk generates one)
+  hecToken: ""
+  persistence:
+    size: 50Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 2000m
+      memory: 4Gi
+
+pgadmin:
+  enabled: false
+  image:
+    repository: dpage/pgadmin4
+    tag: "9.19.0"
+    pullPolicy: IfNotPresent
+  auth:
+    email: "admin@vigil.local"
+    existingSecret: ""
+    password: "admin"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi

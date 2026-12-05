@@ -1,0 +1,646 @@
+/* Shared kit: level badge, meter bar, ⓘ, Not measured yet, page head, state pill, severity mark, tab strip. Tokens only. */
+.level-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.level-pill.good { color: var(--good); background: var(--good-bg); border-color: var(--good-ln); }
+.level-pill.fair { color: var(--fair); background: var(--fair-bg); border-color: var(--fair-ln); }
+.level-pill.poor { color: var(--poor); background: var(--poor-bg); border-color: var(--poor-ln); }
+
+.info-tip {
+  position: relative;
+  display: inline-flex;
+  vertical-align: middle;
+}
+
+.info-tip > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tx3);
+}
+
+.info-tip > button:hover,
+.info-tip > button:focus-visible {
+  color: var(--ac);
+  background: var(--bg3);
+}
+
+.info-tip-pop {
+  position: absolute;
+  top: 28px;
+  z-index: 60;
+  width: 280px;
+  /* inside a 320px-wide or short window; scrolls within */
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 120px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--bg2);
+  border: 1px solid var(--ln2);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px var(--shadow);
+  color: var(--tx1);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal; /* a th above may be nowrap */
+}
+
+/* keeps hover across the gap; on the wrapper, since the pop's own scroll would clip it */
+.info-tip:has(> .info-tip-pop)::after { content: ''; position: absolute; top: 20px; height: 8px; width: min(280px, calc(100vw - 24px)); }
+.info-tip:has(> .info-tip-pop.end)::after { right: 0; }
+.info-tip:has(> .info-tip-pop.start)::after { left: 0; }
+.info-tip-pop.end { right: 0; }
+.info-tip-pop.start { left: 0; }
+.info-tip-line b { color: var(--tx0); font-weight: 650; }
+
+.not-measured {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--tx3);
+}
+
+.page-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.page-head :is(h1, h2) {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  line-height: 1.25;
+  color: var(--tx0);
+}
+
+.page-head p {
+  margin: 0;
+  max-width: var(--text-max);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--tx1);
+}
+
+/* Duration picker: a pill that opens hours and minutes fields and presets (DesignSystem board). */
+.dp { position: relative; display: inline-flex; }
+
+.dp-pill {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  height: 32px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--bg1);
+  border: 1px solid var(--ln1);
+  color: var(--tx2);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dp-pill b { font-size: 13px; font-weight: 700; color: var(--tx0); }
+.dp-pill svg { align-self: center; margin-left: 4px; color: var(--tx3); }
+.dp-pill:hover,
+.dp-pill[aria-expanded='true'] { border-color: var(--ac-ln); }
+
+.dp-pop {
+  position: absolute;
+  top: 38px;
+  left: 0;
+  z-index: 60;
+  max-height: calc(100dvh - 120px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--bg2);
+  border: 1px solid var(--ln2);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px var(--shadow);
+}
+
+.dp-fields { display: flex; gap: 8px; }
+.dp-fields.shake { animation: dp-shake 0.3s; }
+.dp-field { display: inline-flex; align-items: baseline; gap: 4px; font-size: 11.5px; color: var(--tx2); }
+
+.dp-input {
+  width: 52px;
+  height: 30px;
+  box-sizing: border-box;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--bg1);
+  border: 1px solid var(--ln1);
+  color: var(--tx0);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: right;
+  outline: none;
+}
+.dp-input:focus { background: var(--ac-bg); border-color: var(--ac-ln); color: var(--ac); }
+
+.dp-presets { display: flex; gap: 5px; }
+.dp-preset {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--bg3);
+  border: 1px solid var(--ln1);
+  color: var(--tx1);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dp-preset:hover { border-color: var(--ac-ln); color: var(--ac); }
+
+@keyframes dp-shake {
+  0%, 100% { transform: translateX(0); }
+  18% { transform: translateX(-5px); }
+  36% { transform: translateX(4px); }
+  54% { transform: translateX(-3px); }
+  72% { transform: translateX(2px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dp-fields.shake { animation: none; }
+}
+
+/* Scrub field: drag sideways or click to type; the fill shows where the value sits in its range (DesignSystem board). */
+.sf {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  box-sizing: border-box;
+  min-width: 190px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--bg1);
+  border: 1px solid var(--ln1);
+  color: var(--tx1);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.sf:hover { border-color: var(--ln2); }
+.sf:focus-visible { outline: 2px solid var(--ac); outline-offset: 2px; }
+.sf.typing { cursor: text; border-color: var(--ac); }
+.sf-pen { flex: none; color: var(--tx3); }
+.sf.sf-static { cursor: default; }
+.sf.sf-static:hover { border-color: var(--ln1); }
+.dp-pill.dp-static { cursor: default; }
+.dp-pill.dp-static:hover { border-color: var(--ln1); }
+.sf-label { flex: 1 1 auto; text-align: left; }
+.sf-num { min-width: 34px; text-align: right; font-size: 13px; font-weight: 700; color: var(--tx0); }
+.sf-unit { color: var(--tx2); }
+.sf-input {
+  width: 56px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--tx0);
+  font: inherit;
+  font-weight: 700;
+  text-align: right;
+}
+.sf.shake { animation: dp-shake 0.3s; }
+@media (prefers-reduced-motion: reduce) {
+  .sf.shake { animation: none; }
+}
+
+/* with an actions slot: text left, controls right, bottom-aligned */
+.page-head.with-actions {
+  flex-direction: row;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.page-head-text {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.page-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.meter-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg4);
+  overflow: hidden;
+}
+
+.meter-fill { height: 100%; }
+.meter-fill.good { background: var(--good); }
+.meter-fill.fair { background: var(--fair); }
+.meter-fill.poor { background: var(--poor); }
+
+@keyframes kit-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+
+.state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  color: var(--tx2);
+  background: var(--bg3);
+}
+
+.state-pill .state-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.state-pill.live { color: var(--ac); background: var(--ac-bg); }
+.state-pill.needs { color: var(--poor); background: var(--poor-bg); }
+.state-pill.needs .state-dot { animation: kit-blink 1.6s infinite; }
+.state-pill.good { color: var(--good); background: var(--good-bg); }
+.state-pill.fair { color: var(--fair); background: var(--fair-bg); }
+
+/* A detection rule's check result: fail is a risk (severity critical), the rest neutral. */
+.check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  color: var(--tx2);
+  background: var(--bg3);
+}
+.check-pill .state-dot { width: 7px; height: 7px; border-radius: 999px; background: currentColor; }
+.check-pill.pass { color: var(--good); background: var(--good-bg); }
+.check-pill.fail { color: var(--sev-crit); background: color-mix(in srgb, var(--sev-crit) 12%, transparent); }
+.check-pill.unchecked { color: var(--tx3); background: transparent; box-shadow: inset 0 0 0 1px var(--ln0); }
+
+.sev-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--tx0);
+}
+
+.sev-mark .sev-box {
+  width: 9px;
+  height: 9px;
+  border-radius: 2.5px;
+  background: var(--sev-none);
+}
+
+.sev-mark.critical .sev-box { background: var(--sev-crit); }
+.sev-mark.high .sev-box { background: var(--sev-high); }
+.sev-mark.medium .sev-box { background: var(--sev-med); }
+.sev-mark.low .sev-box { background: var(--sev-low); }
+
+.tab-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0 22px;
+}
+
+.tab-strip > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 2px;
+  margin-bottom: -1px;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--tx2);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tab-strip > button:hover,
+.tab-strip > button.active { color: var(--tx0); }
+.tab-strip > button.active { border-bottom-color: var(--ac); }
+
+.tab-strip .tab-count {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--bg3);
+  color: var(--tx2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.tab-strip > button.active .tab-count { background: var(--ac-bg); color: var(--ac); }
+
+.filter-chip {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ln1);
+  background: transparent;
+  color: var(--tx0);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.filter-chip:hover { background: var(--bg3); }
+.filter-chip.active { border-color: var(--ac); background: var(--ac-bg); }
+
+/* list size: the Cases list's chips carry a state dot and a count */
+.filter-chip.list {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  color: var(--tx1);
+}
+.filter-chip.list.active { border-color: var(--ac-ln); color: var(--tx0); }
+.filter-chip .chip-dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; }
+.filter-chip .chip-count { color: var(--tx2); }
+
+@media (prefers-reduced-motion: reduce) {
+  .state-pill.needs .state-dot { animation: none; }
+}
+
+/* Duration picker: a pill that opens hours and minutes fields and presets (DesignSystem board). */
+.dp { position: relative; display: inline-flex; }
+
+.dp-pill {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  height: 32px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--bg1);
+  border: 1px solid var(--ln1);
+  color: var(--tx2);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dp-pill b { font-size: 13px; font-weight: 700; color: var(--tx0); }
+.dp-pill svg { align-self: center; margin-left: 4px; color: var(--tx3); }
+.dp-pill:hover,
+.dp-pill[aria-expanded='true'] { border-color: var(--ac-ln); }
+
+.dp-pop {
+  position: absolute;
+  top: 38px;
+  left: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--bg2);
+  border: 1px solid var(--ln2);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px var(--shadow);
+}
+
+.dp-fields { display: flex; gap: 8px; }
+.dp-fields.shake { animation: dp-shake 0.3s; }
+.dp-field { display: inline-flex; align-items: baseline; gap: 4px; font-size: 11.5px; color: var(--tx2); }
+
+.dp-input {
+  width: 52px;
+  height: 30px;
+  box-sizing: border-box;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--bg1);
+  border: 1px solid var(--ln1);
+  color: var(--tx0);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: right;
+  outline: none;
+}
+.dp-input:focus { background: var(--ac-bg); border-color: var(--ac-ln); color: var(--ac); }
+
+.dp-presets { display: flex; gap: 5px; }
+.dp-preset {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--bg3);
+  border: 1px solid var(--ln1);
+  color: var(--tx1);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dp-preset:hover { border-color: var(--ac-ln); color: var(--ac); }
+
+@keyframes dp-shake {
+  0%, 100% { transform: translateX(0); }
+  18% { transform: translateX(-5px); }
+  36% { transform: translateX(4px); }
+  54% { transform: translateX(-3px); }
+  72% { transform: translateX(2px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dp-fields.shake { animation: none; }
+}
+
+/* Today / All segmented control: Overview board's range tablist */
+.range-seg {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  padding: 3px;
+  background: var(--bg2);
+  border: 1px solid var(--ln1);
+  border-radius: 10px;
+}
+.range-seg > button {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tx2);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.range-seg > button[aria-selected='true'] {
+  background: var(--bg1);
+  color: var(--tx0);
+  box-shadow: 0 1px 2px var(--shadow);
+}
+
+/* reflow tier (.main under 700px): the head stacks and its actions wrap under the text */
+@container main (max-width: 699px) {
+  .page-head.with-actions { flex-direction: column; align-items: stretch; gap: 12px; }
+  .page-head-actions { flex-wrap: wrap; flex-shrink: 1; min-width: 0; }
+}
+
+/* Status cards (StatCard.tsx): four across, two by two at the reflow tier; never three and one */
+.stat-cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+@container main (max-width: 699px) {
+  .stat-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* The filter row under the status cards (Triage, Cases): toolbar Selects, then the summary at the table's
+   right edge; on one line from the narrow tier up, the summary takes its own line at reflow */
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.filter-row-picks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.filter-row-summary {
+  margin-left: auto;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ac);
+  white-space: nowrap;
+}
+.filter-row-summary button {
+  padding: 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.filter-row-summary button:hover { text-decoration: underline; }
+@container main (max-width: 699px) {
+  .filter-row-summary { flex-basis: 100%; margin-left: 0; }
+}
+
+.stat-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px 16px;
+  background: var(--bg1);
+  border: 1px solid var(--ln0);
+  border-radius: 14px;
+}
+.stat-card.clickable { cursor: pointer; }
+.stat-card.clickable:hover { border-color: var(--ln1); }
+.stat-card.clickable:has(.stat-card-hit:focus-visible) { outline: 2px solid var(--ac); outline-offset: 2px; }
+
+/* the clickable card's button sits under the content; clicks fall through to it */
+.stat-card-hit {
+  position: absolute;
+  inset: 0;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.stat-card-hit:focus-visible { outline: none; }
+.stat-card.clickable > :not(.stat-card-hit) { pointer-events: none; }
+.stat-card.clickable .info-tip { pointer-events: auto; z-index: 1; }
+
+/* at least 16px tall, so labels line up whether or not a card has an ⓘ */
+.stat-card-head {
+  display: flex;
+  align-items: flex-start; /* a wrapped label keeps its ⓘ and dot on the first line */
+  gap: 6px;
+  min-height: 16px;
+  min-width: 0;
+}
+.stat-card-head > .info-tip { margin: -3px -6px -3px auto; }
+.stat-card-dot { width: 7px; height: 7px; margin-top: 4.5px; border-radius: 999px; flex-shrink: 0; }
+.stat-card-label {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--tx2);
+}
+.stat-card-val {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+  line-height: 1.2;
+  color: var(--tx0);
+}
+.stat-card-val .unmeasured,
+.stat-card-val .not-measured {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--tx3);
+}
+.stat-card-sub { font-size: 12px; color: var(--tx2); }

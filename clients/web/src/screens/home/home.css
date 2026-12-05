@@ -1,0 +1,1109 @@
+.home-screen {
+  padding: 44px 44px 32px;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+
+.home-screen .home-page {
+  width: 100%;
+  max-width: var(--page-max); /* a reading page (DESIGN.md §7) */
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.home-screen .home-top {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.home-screen .home-command-host {
+  width: 100%;
+}
+
+.home-screen .home-command-host:empty {
+  display: none;
+}
+
+.home-screen .home-headline {
+  margin: 0;
+  color: var(--tx0);
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.home-screen .home-share {
+  margin: 0;
+  color: var(--tx2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* live-command chips, then the pickup line: one centered row that wraps */
+.home-screen .home-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.home-screen .home-chip {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--ln1);
+  border-radius: 999px;
+  background: var(--bg2);
+  color: var(--tx1);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.home-screen .home-chip:hover {
+  border-color: var(--ac-ln);
+  color: var(--tx0);
+}
+
+.home-screen .home-dot {
+  margin-right: 8px;
+  color: var(--tx3);
+}
+
+.home-screen .home-page > p[role='alert'],
+.home-screen section > p[role='alert'] {
+  margin: 0;
+}
+
+.home-screen section > p[role='alert'] {
+  margin-top: 10px;
+}
+
+.home-screen a {
+  text-decoration: none;
+}
+
+/* section heading row: title, sub-line and ⓘ on the left, link on the right */
+.home-screen .home-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 10px;
+}
+
+.home-screen .home-head-title {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 6px;
+}
+
+.home-screen .home-head h2 {
+  margin: 0;
+  color: var(--tx0);
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.home-screen .home-sub {
+  color: var(--tx2);
+  font-size: 12px;
+}
+
+.home-screen .home-head-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+}
+
+.home-screen .home-head > a,
+.home-screen .home-head-actions > a {
+  flex-shrink: 0;
+  color: var(--ac);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.home-screen .home-share .info-tip {
+  margin-left: 4px;
+}
+
+/* Get more from Vigil: one row of numbered cells joined by 1px lines */
+.home-screen .home-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(var(--steps), minmax(0, 1fr));
+  gap: 1px;
+  background: var(--ln0);
+  border: 1px solid var(--ln0);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.home-screen .home-step {
+  min-width: 0;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg1);
+}
+
+.home-screen .home-step:hover {
+  background: var(--bg2);
+}
+
+.home-screen .home-step-no {
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--ln2);
+  border-radius: 999px;
+  color: var(--tx2);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.home-screen .home-step-no.first {
+  border-color: var(--ac);
+  color: var(--ac);
+}
+
+.home-screen .home-step-no.done {
+  background: var(--good);
+  border-color: var(--good);
+  color: var(--bg1);
+}
+
+/* wrap rather than clip: a step's link goes to where it is done, not to this text, so a cut-off line could not be read */
+.home-screen .home-step h3,
+.home-screen .home-step p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.home-screen .home-step h3 {
+  color: var(--tx0);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.home-screen .home-step p {
+  color: var(--tx2);
+  font-size: 12px;
+}
+
+.home-screen .home-step-foot {
+  margin-top: auto;
+  padding-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.home-screen .home-step-skip {
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--tx2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.home-screen .home-step-skip:hover {
+  color: var(--tx0);
+}
+
+.home-screen .home-step-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ac);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.home-screen .home-steps-none {
+  margin: 0;
+  padding: 18px;
+  background: var(--bg1);
+  border: 1px solid var(--ln0);
+  border-radius: 14px;
+  color: var(--good);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* Needs your attention: decision cards and the "+N more" tile in one grid */
+.home-screen .home-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+/* first run: decisions that do exist sit under the checklist, not against it */
+.home-screen .home-first-grid + .home-cards {
+  margin-top: 14px;
+}
+
+.home-screen .home-card,
+.home-screen .home-more {
+  min-width: 0;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: 14px;
+}
+
+.home-screen .home-card {
+  background: var(--bg1);
+  border: 1px solid var(--ln0);
+}
+
+.home-screen .home-card-top {
+  display: flex;
+  flex-wrap: wrap; /* a long kind chip drops under the wait rather than being cut */
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.home-screen .home-waited {
+  white-space: nowrap;
+  color: var(--tx2);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.home-screen .home-kind {
+  min-width: 0;
+  height: 22px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg3);
+  border-radius: 999px;
+  color: var(--tx1);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.home-screen .home-card h3 {
+  margin: 0;
+  color: var(--tx0);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.home-screen .home-card-meta {
+  margin: 0;
+  color: var(--tx1);
+  font-size: 12px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* a card without a case opens nowhere: tabbing to its buttons shows the rest (DESIGN.md §7) */
+.home-screen .home-card:focus-within .home-card-meta {
+  -webkit-line-clamp: unset;
+}
+
+.home-screen .home-actions {
+  margin-top: auto;
+  padding-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.home-screen .home-btn,
+.home-screen .home-actions .home-hold {
+  height: 32px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.home-screen .home-btn {
+  border: 1px solid transparent;
+}
+
+.home-screen .home-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.home-screen .home-btn.primary {
+  background: var(--ac);
+  color: var(--ac-tx);
+}
+
+.home-screen .home-btn.secondary {
+  background: var(--bg3);
+  border-color: var(--ln1);
+  color: var(--tx0);
+}
+
+.home-screen .home-btn.ghost {
+  background: transparent;
+  color: var(--tx1);
+}
+
+.home-screen .home-btn.ghost:hover {
+  background: var(--bg3);
+}
+
+.home-screen .home-reject {
+  order: 1;
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.home-screen .home-reject .home-btn {
+  align-self: flex-start;
+}
+
+.home-screen .home-more {
+  background: var(--bg2);
+  border: 1px dashed var(--ln2);
+}
+
+.home-screen .home-more h3 {
+  margin: 0;
+  color: var(--tx0);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.home-screen .home-more ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.home-screen .home-more li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--tx1);
+  font-size: 12px;
+}
+
+.home-screen .home-more b {
+  color: var(--tx0);
+  font-weight: 700;
+}
+
+.home-screen .home-more .home-btn {
+  margin-top: auto;
+  width: 100%;
+}
+
+.home-screen .home-meta {
+  margin: 6px 0 0;
+  color: var(--tx2);
+  font-size: 12px;
+}
+
+.home-screen .home-clear {
+  padding: 26px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+  background: var(--bg1);
+  border: 1px solid var(--ln0);
+  border-radius: 14px;
+}
+
+.home-screen .home-clear p {
+  margin: 0;
+  color: var(--tx2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* first run: checklist left, empty state and demo stacked right */
+.home-screen .home-first-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+.home-screen .home-ready {
+  padding: 18px 18px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--bg1);
+  border: 1px solid var(--ac-ln);
+  border-radius: 14px;
+}
+
+.home-screen .home-ready-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.home-screen .home-ready-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.home-screen .home-ready-head p {
+  margin: 3px 0 0;
+  color: var(--tx2);
+  font-size: 12px;
+}
+
+.home-screen .home-ready-count {
+  color: var(--tx2);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.home-screen .home-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg4);
+  overflow: hidden;
+}
+
+.home-screen .home-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ac);
+}
+
+.home-screen .home-bar span.done {
+  background: var(--good);
+}
+
+.home-screen .home-checks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.home-screen .home-check {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+}
+
+.home-screen .home-check > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.home-screen .home-check h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.home-screen .home-check.done h3 {
+  color: var(--tx3);
+  text-decoration: line-through;
+}
+
+.home-screen .home-check p {
+  margin: 2px 0 0;
+  color: var(--tx3);
+  font-size: 12px;
+}
+
+.home-screen .home-check .btn {
+  flex-shrink: 0;
+}
+
+.home-screen .home-tick {
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  border: 1.5px solid var(--ln2);
+}
+
+.home-screen .home-check.next .home-tick {
+  border-color: var(--ac);
+}
+
+.home-screen .home-check.done .home-tick {
+  background: var(--good);
+  border-color: var(--good);
+  color: var(--bg1);
+}
+
+.home-screen .home-first-side {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-self: start;
+}
+
+.home-screen .home-empty {
+  padding: 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  border: 1.5px dashed var(--ln2);
+  border-radius: 14px;
+  background: color-mix(in oklab, var(--bg1) 70%, transparent);
+}
+
+.home-screen .home-empty-icon {
+  width: 40px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background: var(--ac-bg);
+  color: var(--ac);
+}
+
+.home-screen .home-empty h3,
+.home-screen .home-notready h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.home-screen .home-empty p,
+.home-screen .home-notready p {
+  margin: 0;
+  color: var(--tx2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.home-screen .home-empty p {
+  max-width: 360px;
+}
+
+.home-screen .home-notready {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg1);
+  border: 1px solid var(--ln0);
+  border-radius: 14px;
+}
+
+.home-screen .home-notready-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.home-screen .home-readiness {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  background: var(--bg1);
+  border: 1px solid var(--ln0);
+  border-radius: 14px;
+}
+
+.home-screen .home-readiness-line {
+  margin: 0;
+  color: var(--tx0);
+  font-size: 13px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.home-screen .home-readiness ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.home-screen .home-readiness li {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.home-screen .home-readiness li p {
+  margin: 0;
+  color: var(--tx1);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* A linked item clamps; focus inside it (the fix link) shows the rest. No link, so it wraps in full. */
+.home-screen .home-readiness li.has-link > p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.home-screen .home-readiness li.has-link:focus-within > p {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.home-screen .home-readiness a,
+.home-screen .home-readiness-fix {
+  color: var(--ac);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.home-screen .home-readiness-notes li {
+  color: var(--tx2);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.home-screen .home-report-line {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  color: var(--tx1);
+  font-size: 13px;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.home-screen .home-report-line .btn { white-space: normal; }
+
+.home-screen .home-production-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.home-screen .home-production-form .field-input {
+  flex: 1 1 16rem;
+  width: 16rem;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.home-screen .home-length {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  color: var(--tx1);
+  font-size: 13px;
+}
+
+.home-screen .home-production-form .home-length .field-input {
+  flex: 0 1 6rem;
+  width: 6rem;
+}
+
+.home-screen .home-production-form .home-length .home-upload-field {
+  flex: 0 1 14rem;
+  width: 14rem;
+}
+
+.home-screen .home-readiness p[role='alert'] {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--tx1);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* reflow tier (.main under 700px): section heads wrap their actions under the title; the setup steps stack */
+@container main (max-width: 699px) {
+  .home-screen { padding: 24px 16px; }
+  .home-screen .home-head { flex-direction: column; gap: 6px; }
+  .home-screen .home-head-actions { flex-wrap: wrap; flex-shrink: 1; }
+  .home-screen .home-steps { grid-template-columns: minmax(0, 1fr); }
+  .home-screen .home-first-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* The Deployment Survey step: its command wraps in full, so no part of it is cut off */
+.home-screen .home-survey {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.home-screen .home-survey code {
+  display: block;
+  max-width: 100%;
+  padding: 4px 6px;
+  background: var(--bg2);
+  border-radius: 6px;
+  color: var(--tx1);
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.home-screen .home-survey p {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* ===== Nightshift focus: lead with the brief and the decisions that wait on a person ===== */
+.home-screen {
+  /* a faint moonlit wash behind the top of the page; no gradient text, no glow on cards */
+  background-image: radial-gradient(1100px 360px at 50% -120px, color-mix(in srgb, var(--ac) 9%, transparent), transparent 70%);
+  background-repeat: no-repeat;
+}
+
+.home-screen .home-lead {
+  gap: 6px;
+}
+
+.home-screen .home-lead .home-headline {
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+}
+
+.home-screen .home-lede {
+  margin: 0;
+  max-width: var(--text-max);
+  color: var(--tx1);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+/* live stats: one joined strip of cells, numbers first */
+.home-screen .home-stats {
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 1px;
+  overflow: hidden;
+  background: var(--ln1);
+  border: 1px solid var(--ln1);
+  border-radius: 12px;
+}
+
+.home-screen .home-stat {
+  min-width: 0;
+  padding: 11px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  background: var(--bg1);
+}
+
+.home-screen .home-stat dt {
+  color: var(--tx2);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.home-screen .home-stat dd {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--tx0);
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.home-screen .home-stat.is-gold dd { color: var(--fair); }
+.home-screen .home-stat.is-moon dd { color: var(--ac); }
+
+.home-screen .home-stat-note {
+  color: var(--tx2);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+/* The needs-you cards: gold is reserved for "a human must act". */
+.home-screen .home-cards {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
+  gap: 14px;
+}
+
+.home-screen .home-card {
+  position: relative;
+  padding: 18px 22px 18px 24px;
+  gap: 10px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--fair) 6%, var(--bg1)), var(--bg1) 45%);
+  border: 1px solid var(--ln1);
+  border-left: 4px solid var(--fair);
+  border-radius: 14px;
+  box-shadow: 0 10px 28px -20px var(--shadow);
+}
+
+.home-screen .home-card-top {
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  gap: 10px;
+}
+
+.home-screen .home-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fair);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.home-screen .home-flag-pip {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--fair);
+  animation: vg-breathe 2.6s ease-in-out infinite;
+}
+
+.home-screen .home-card .home-kind {
+  height: 22px;
+  background: transparent;
+  border: 1px solid var(--ln2);
+  color: var(--tx1);
+  font-weight: 600;
+}
+
+.home-screen .home-card .home-waited {
+  margin-left: auto;
+  color: var(--tx1);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.home-screen .home-card h3 {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.28;
+  letter-spacing: -0.015em;
+}
+
+.home-screen .home-card-reason {
+  margin: 0;
+  max-width: 74ch;
+  color: var(--tx1);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.home-screen .home-reason-by {
+  margin-right: 8px;
+  padding: 2px 7px;
+  display: inline-block;
+  background: var(--ac-bg);
+  border: 1px solid var(--ac-ln);
+  border-radius: 6px;
+  color: var(--ac);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  line-height: 1.3;
+  text-transform: uppercase;
+  vertical-align: 1px;
+}
+
+.home-screen .home-card .home-card-meta {
+  color: var(--tx2);
+  font-size: 12px;
+}
+
+.home-screen .home-card .home-actions {
+  padding-top: 10px;
+  gap: 8px;
+}
+
+.home-screen .home-card .home-btn,
+.home-screen .home-card .home-actions .home-hold {
+  height: 36px;
+  padding: 0 16px;
+  font-size: 13px;
+}
+
+/* Approve is the one gold button: the human decision */
+.home-screen .home-card button.home-btn.primary {
+  background: var(--fair);
+  color: #1A1204;
+}
+
+.home-screen .home-card button.home-btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fair) 88%, #fff);
+}
+
+.home-screen .home-card .home-btn:focus-visible,
+.home-screen .home-card .home-actions .home-hold:focus-visible {
+  outline: 2px solid var(--tx0);
+  outline-offset: 2px;
+}
+
+/* Ask Nightshift sits under the decisions, not above them */
+.home-screen .home-ask {
+  margin-top: 4px;
+}
+
+/* Setup & readiness: one quiet disclosure at the foot of the page */
+.home-screen .home-quiet {
+  margin-top: 8px;
+  border-top: 1px solid var(--ln0);
+}
+
+.home-screen .home-quiet > summary {
+  padding: 14px 2px;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  color: var(--tx1);
+  font-size: 13px;
+  font-weight: 650;
+  list-style: none;
+  cursor: pointer;
+}
+
+.home-screen .home-quiet > summary::-webkit-details-marker { display: none; }
+
+.home-screen .home-quiet > summary::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  flex: none;
+  align-self: center;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.15s ease;
+}
+
+.home-screen .home-quiet[open] > summary::before { transform: rotate(45deg); }
+
+.home-screen .home-quiet > summary:hover { color: var(--tx0); }
+
+.home-screen .home-quiet > summary:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.home-screen .home-quiet-hint {
+  color: var(--tx2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.home-screen .home-quiet-body {
+  padding-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-screen .home-flag-pip { animation: none; }
+  .home-screen .home-quiet > summary::before { transition: none; }
+}
+
+@media (max-width: 720px) {
+  .home-screen { padding: 24px 16px 24px; }
+  .home-screen .home-lead .home-headline { font-size: 23px; }
+  .home-screen .home-card { padding: 16px 16px 16px 18px; }
+  .home-screen .home-quiet-hint { display: none; }
+}
+
+/* light theme: white text on the deeper gold keeps AA */
+.vg-light .home-screen .home-card button.home-btn.primary {
+  color: #fff;
+}
+
+/* AI analyst story on a gold card: moonlight label, set apart from the Watcher's line */
+.home-screen .home-card-ai { margin-top: 6px; }
+.home-screen .home-reason-by.is-ai {
+  color: var(--ac, #9cc4ea);
+  border-color: color-mix(in srgb, var(--ac, #9cc4ea) 45%, transparent);
+  background: color-mix(in srgb, var(--ac, #9cc4ea) 10%, transparent);
+}
+.home-screen .home-sim-note { font-style: normal; }

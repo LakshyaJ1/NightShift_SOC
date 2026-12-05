@@ -1,0 +1,129 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+.venv
+.venv-medic-gateway
+.venv-medic-dockerproxy
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+*.cover
+.tox/
+.hypothesis/
+tests/
+*.test
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Git
+.git/
+.gitignore
+.gitattributes
+
+# CI/CD
+.github/
+.gitlab-ci.yml
+.travis.yml
+
+# Documentation
+*.md
+# The API and the daemon both read this file for the Settings intent card.
+!INTENT.md
+docs/**
+# SocConsole imports this file from outside clients/web. Re-include the
+# parents or the exception does not apply.
+!docs/design/
+!docs/design/console/
+!docs/design/console/tokens/
+!docs/design/console/tokens/tokens.css
+archive/
+*.txt
+LICENSE
+# requirements.txt is needed by Dockerfile.backend + Dockerfile.daemon;
+# the wildcard above would otherwise exclude it.
+!requirements.txt
+# The backend image's baked uvx connector list.
+!infra/docker/mcp-packages/uv-tools.txt
+
+# Logs
+logs/
+*.log
+*.pid
+
+# Frontend (not needed in backend image)
+clients/web/node_modules/
+clients/web/build/
+clients/web/dist/
+
+# Agent layer. The Python images COPY services/ wholesale, so without these an
+# installed node_modules would land in vigil-backend and vigil-daemon. The
+# agent image installs its own deps and compiles inside the build, so a host
+# tree here would only make that build unreproducible.
+services/agent/node_modules/
+services/agent/dist/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Evidence files
+evidence/
+
+# Large data files
+*.csv
+*.json.gz
+*.parquet
+
+# Backup files
+*.bak
+*.backup
+*~
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+
+# Medic. The Python images COPY services/ wholesale, so these would otherwise
+# land in vigil-backend and vigil-daemon as well as the Medic image. None is
+# needed at runtime, and the contract fixtures include TEST-ONLY trust material.
+services/medic/.venv/
+services/medic/**/__pycache__/
+services/medic/**/.ruff_cache/
+services/medic/contracts/tools/
+services/medic/contracts/fixtures/
+services/medic_gateway/**/__pycache__/
+services/medic_gateway/**/.ruff_cache/
+services/medic_dockerproxy/**/__pycache__/
+services/medic_dockerproxy/**/.ruff_cache/

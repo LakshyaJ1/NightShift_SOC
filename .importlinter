@@ -1,0 +1,169 @@
+; Layering contracts for the clients/ + services/ + core/ + infra/ structure
+; (epic #481). CONTEXT.md states these rules in prose; this file is what makes
+; them true. They were agreed at R5 and had accumulated 20 counterexamples by
+; R9, which is the argument for a gate rather than a convention.
+;
+; Run locally with:  lint-imports
+
+[importlinter]
+root_packages =
+    core
+    services
+    tools
+
+[importlinter:contract:deployables]
+name = core is a library: it must not import the deployables
+type = forbidden
+source_modules =
+    core
+forbidden_modules =
+    services
+
+[importlinter:contract:tiers]
+name = the shared-infrastructure tier must not import a capability domain
+type = forbidden
+source_modules =
+    core.storage
+    core.platform
+forbidden_modules =
+    core.agents
+    core.api
+    core.auth
+    core.cases
+    core.chat
+    core.detections
+    core.federation
+    core.findings
+    core.ingestion
+    core.integrations
+    core.llm
+    core.memory
+    core.reporting
+    core.response
+    core.skills
+    core.threat_intel
+    core.workflows
+ignore_imports =
+    ; Telling the trail's administrators of a hold needs whoever holds
+    ; audit.forward. The import sits inside that alert, which runs only after
+    ; the trail has refused an entry; the storage layer never calls it.
+    core.audit.trail -> core.auth.permissions
+
+[importlinter:contract:versioned-api]
+name = the versioned API surface composes the domains; nothing under core imports it back
+type = forbidden
+source_modules =
+    core.agents
+    core.auth
+    core.cases
+    core.chat
+    core.detections
+    core.federation
+    core.findings
+    core.ingestion
+    core.integrations
+    core.llm
+    core.memory
+    core.reporting
+    core.response
+    core.skills
+    core.threat_intel
+    core.workflows
+forbidden_modules =
+    core.api
+
+[importlinter:contract:ingestion]
+name = Federation drives Ingestion, never the reverse
+type = forbidden
+source_modules =
+    core.ingestion
+forbidden_modules =
+    core.federation
+ignore_imports =
+    ; The key ring's host command stops runs on an emergency rotation. The
+    ; imports sit inside that command, which the ingestion path never runs.
+    core.auth.key_ring -> core.auth.sign_in_runs
+    core.auth.key_ring -> core.workflows.run_cancel
+    core.auth.key_ring -> core.workflows.workflow_run_service
+    ; The case reader asks execution_held() whether a run with no person is
+    ; stopped (#4540). It reads only the stored ceiling; the ceiling reaches
+    ; federation through approval_service imports inside other functions.
+    core.auth.permissions -> core.response.ceiling
+    ; Hunt grading reads the applied site's telemetry names (#5291) through
+    ; applied_site(), a config row; the import sits inside that lookup, and
+    ; core.site reaches federation only through its report view.
+    core.memory.source_tier -> core.site
+    ; The hunt Distil matches sighted agents against the applied site's agents
+    ; (#5661) through applied_site() and selector_matches, inside that step;
+    ; the same: core.site reaches federation only through its report view.
+    core.memory.distil -> core.site
+    ; INTENT.md's confidence.* keys come from step_confidence.FACTORS (#5387), a
+    ; constant; step_confidence reaches federation only through by-layer reads.
+    core.intent -> core.response.step_confidence
+
+[importlinter:contract:tools]
+name = core reaches tools/ at exactly one place, and that place is named here
+type = forbidden
+source_modules =
+    core
+forbidden_modules =
+    tools
+ignore_imports =
+    ; Vigil's own MCP server is defined in tools/ and called in this process
+    ; rather than spoken to down a pipe. The bridge is the one crossing, and
+    ; naming it here is what stops it becoming the precedent for the next one.
+    core.integrations.mcp.in_process -> tools.mcp.vigil
+
+[importlinter:contract:medic]
+name = Medic imports nothing from core, tools or any other service (A3-1)
+type = forbidden
+source_modules =
+    services.medic
+; Every other deployable under services/, listed by name: a forbidden contract
+; can't say "services.* except Medic". A new Python service is added here.
+; Not covered: services/medic/contracts/, which has no __init__.py, so grimp
+; skips it.
+forbidden_modules =
+    core
+    tools
+    services.api
+    services.daemon
+    services.mcp_runner
+    services.medic_dockerproxy
+    services.medic_gateway
+    services.worker
+
+[importlinter:contract:medic-gateway]
+name = The Medic gateway imports nothing from core, tools, Medic or any other service (A3-1)
+type = forbidden
+source_modules =
+    services.medic_gateway
+; The one path between Medic and the backend: it must not share code with
+; either side. Listed by name, as above; a new Python service is added here.
+forbidden_modules =
+    core
+    tools
+    services.api
+    services.daemon
+    services.mcp_runner
+    services.medic
+    services.medic_dockerproxy
+    services.worker
+
+[importlinter:contract:medic-dockerproxy]
+name = The Medic Docker proxy imports nothing from core, tools, Medic or any other service (A3-1)
+type = forbidden
+source_modules =
+    services.medic_dockerproxy
+; The only holder of the Docker socket on Compose (C3 §4.3): it shares no code
+; with Medic, the gateway or Vigil. Listed by name, as above; a new Python
+; service is added here.
+forbidden_modules =
+    core
+    tools
+    services.api
+    services.daemon
+    services.mcp_runner
+    services.medic
+    services.medic_gateway
+    services.worker

@@ -1,0 +1,13 @@
+# uvx connectors from mcp-config.json, installed into the MCP runner image and,
+# by start.sh, on host-native installs: one `uv tool install` per line, at the
+# exact specs it pins.
+# Keep the two in step.
+falcon-mcp==0.19.0
+git+https://github.com/Sentinel-One/purple-mcp.git@v0.7.0
+git+https://github.com/fctr-id/okta-mcp-server.git@02.0-beta
+pagerduty-mcp==1.1.0
+netbox-mcp-server==1.3.1
+google-secops-mcp==0.7.1 --with mcp==1.29.1
+gti-mcp==0.1.3 --with mcp==1.29.1
+scc-mcp==0.1.1 --with mcp==1.29.1
+awslabs.well-architected-security-mcp-server==0.2.0

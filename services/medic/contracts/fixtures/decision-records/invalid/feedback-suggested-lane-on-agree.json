@@ -1,0 +1,20 @@
+{
+  "$comment": "Refused: suggested_lane on an 'agree'.",
+  "v": 1,
+  "at": "2026-12-07T09:40:00Z",
+  "type": "feedback",
+  "body": {
+    "incident_id": "inc_50eeae0570ffe3e235dd00c0",
+    "value": "agree",
+    "source": "live",
+    "admin": "user:7f3c",
+    "comment": {
+      "text": "Fixed, the key had expired.",
+      "redaction_version": "k2-1.0"
+    },
+    "suggested_lane": 1
+  },
+  "seq": 1,
+  "prev": "298e1cee580206b571dc3521d8b77cc234722c8e02be4b69573d8c0ee6491d47",
+  "hash": "57372b57daa95bbb77e21809924a7adf43198f49431c4e10a78928c99cc0108f"
+}

@@ -1,0 +1,12 @@
+dependencies:
+- name: postgresql
+  repository: https://charts.bitnami.com/bitnami
+  version: 16.2.2
+- name: redis
+  repository: https://charts.bitnami.com/bitnami
+  version: 20.3.0
+- name: opentelemetry-collector
+  repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+  version: 0.184.1
+digest: sha256:3ea1b90343f731fc0e0e373f860ca79a28461d2f5a2c305fdee4c0151e9b6909
+generated: "2026-12-01T20:07:30.930396755Z"

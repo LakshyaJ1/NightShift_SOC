@@ -1,0 +1,195 @@
+{
+  "absolute-path": {
+    "codes": [
+      "P-SCHEMA"
+    ],
+    "why": "Absolute path"
+  },
+  "catalog-frontend-logger": {
+    "codes": [
+      "P-CATALOG"
+    ],
+    "why": "The browser-writable frontend logger is never trusted (B3-X1)"
+  },
+  "catalog-is-a-list": {
+    "codes": [
+      "P-CATALOG"
+    ],
+    "why": "catalog.yaml must be a mapping"
+  },
+  "catalog-is-a-scalar": {
+    "codes": [
+      "P-CATALOG"
+    ],
+    "why": "catalog.yaml must be a mapping"
+  },
+  "catalog-unreachable-rule": {
+    "codes": [
+      "P-CATALOG"
+    ],
+    "why": "A trusted-only rule whose templates aren't in the catalog can never fire"
+  },
+  "counts-wrong": {
+    "codes": [
+      "P-COUNTS"
+    ],
+    "why": "Manifest counts must match the contents"
+  },
+  "duplicate-json-key": {
+    "codes": [
+      "P-JSON"
+    ],
+    "why": "Duplicate keys: a reviewer and the loader could read different values"
+  },
+  "engine-api-overstated": {
+    "codes": [
+      "P-ENGINE"
+    ],
+    "why": "Manifest must state exactly what the rules need"
+  },
+  "expired": {
+    "codes": [
+      "P-EXPIRED"
+    ],
+    "why": "Expired before import (K1 T-22)"
+  },
+  "kind-mismatch": {
+    "codes": [
+      "P-FILES"
+    ],
+    "why": "A rule file declared as a catalog"
+  },
+  "lifetime-too-long": {
+    "codes": [
+      "P-DATES"
+    ],
+    "why": "Expiry more than 366 days after creation"
+  },
+  "missing-file": {
+    "codes": [
+      "P-FILES"
+    ],
+    "why": "A listed file is missing"
+  },
+  "nan-constant": {
+    "codes": [
+      "P-JSON"
+    ],
+    "why": "Non-standard JSON"
+  },
+  "path-traversal": {
+    "codes": [
+      "P-SCHEMA"
+    ],
+    "why": "zip-slip style name (K1 T-25)"
+  },
+  "rule-deep-nesting": {
+    "codes": [
+      "P-RULE"
+    ],
+    "why": "A 12 KB rule nested past the parser's stack is refused with its rule code"
+  },
+  "rule-misfiled": {
+    "codes": [
+      "P-PATH",
+      "P-RULE-DUP"
+    ],
+    "why": "Same rule id twice, one in a file not named after it"
+  },
+  "rule-with-code": {
+    "codes": [
+      "P-RULE"
+    ],
+    "why": "One refused rule refuses the whole pack (E2 \u00a76)"
+  },
+  "runbook-deep-nesting": {
+    "codes": [
+      "P-RUNBOOK"
+    ],
+    "why": "Nesting deep enough to exhaust the parser's stack is refused, not raised"
+  },
+  "runbook-label-not-grouped": {
+    "codes": [
+      "P-RUNBOOK"
+    ],
+    "why": "port_label must be a group_by label of every rule the descriptor applies to"
+  },
+  "runbook-literal-port": {
+    "codes": [
+      "P-RUNBOOK"
+    ],
+    "why": "A port is a group-label name, never a literal"
+  },
+  "runbook-malformed-yaml": {
+    "codes": [
+      "P-RUNBOOK"
+    ],
+    "why": "A correctly hashed runbook that isn't YAML is refused, not raised"
+  },
+  "runbook-on-lane3-rule": {
+    "codes": [
+      "P-RUNBOOK"
+    ],
+    "why": "Runbooks only fix lane-1 rules"
+  },
+  "runbook-two-descriptors": {
+    "codes": [
+      "P-RUNBOOK"
+    ],
+    "why": "Two descriptors apply to the same rule"
+  },
+  "runbook-unknown-action": {
+    "codes": [
+      "P-RUNBOOK"
+    ],
+    "why": "kill_orphan_process is not a Phase 0 action"
+  },
+  "runbook-unlisted-service": {
+    "codes": [
+      "P-RUNBOOK"
+    ],
+    "why": "postgres is a fingerprint service but not a runbook service"
+  },
+  "suppression-cycle": {
+    "codes": [
+      "P-SUPPRESSION"
+    ],
+    "why": "llm suppresses P-4 and P-4 suppresses llm: two faults hide each other"
+  },
+  "suppression-malformed-yaml": {
+    "codes": [
+      "P-SUPPRESSION"
+    ],
+    "why": "A correctly hashed suppression.yaml that isn't YAML is refused, not raised"
+  },
+  "suppression-unknown-rule": {
+    "codes": [
+      "P-SUPPRESSION"
+    ],
+    "why": "A rule selector must name a rule in the pack"
+  },
+  "tampered-byte": {
+    "codes": [
+      "P-HASH"
+    ],
+    "why": "A byte changed after the manifest was written (lane 2 -> 1)"
+  },
+  "unknown-manifest-field": {
+    "codes": [
+      "P-SCHEMA"
+    ],
+    "why": "Strict schema: unknown fields refused"
+  },
+  "unlisted-file": {
+    "codes": [
+      "P-FILES"
+    ],
+    "why": "A file the manifest doesn't list"
+  },
+  "vigil-out-of-range": {
+    "codes": [
+      "P-VIGIL"
+    ],
+    "why": "Written for a different Vigil"
+  }
+}

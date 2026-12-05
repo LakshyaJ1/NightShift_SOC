@@ -1,0 +1,14 @@
+{
+  "name": "nightshift-watcher",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Autonomous Node.js triage service that calls the Python ops service through Graftcode",
+  "scripts": {
+    "start": "node watch.mjs",
+    "once": "node watch.mjs --once"
+  },
+  "dependencies": {
+    "@graft/pypi-nightshift-ops": "^1.0.5"
+  }
+}

@@ -1,0 +1,481 @@
+"""
+Case Collaboration Service - Comments, watchers, and collaboration.
+
+Handles case comments, @mentions, watchers, and activity feeds.
+"""
+
+import logging
+from typing import Dict, List, Optional
+
+from sqlalchemy import and_
+from sqlalchemy.orm import Session
+
+from core.audit import trail
+from core.auth.permissions import CaseReader, may_read_case
+from core.cases import case_trail
+from core.cases.case_notification_service import (
+    CaseNotificationService,
+    may_receive,
+    principal_of,
+)
+from core.cases.case_records_service import readable_case
+from core.exceptions import NotFoundError, SOCError
+from core.storage.models import Case, CaseAuditLog, CaseComment, CaseWatcher
+from core.storage.unit_of_work import unit_of_work
+
+logger = logging.getLogger(__name__)
+
+
+def _comment_audit(
+    session: Session,
+    case_id: str,
+    comment_id: int,
+    action: str,
+    actor: str,
+    previous: str,
+    current: str,
+) -> None:
+    """Name who changed a comment, and keep the wording they replaced.
+
+    The case record reads ``entity_type == case`` rows, and its text is the
+    summary, so the previous wording has to be in that sentence. On the trail
+    the previous wording is ``operator_text``, beside the hash.
+    """
+    verb = "edited" if action == "update" else "deleted"
+    case_trail.append_or_legacy(
+        session,
+        action=(
+            case_trail.COMMENT_UPDATE
+            if action == "update"
+            else case_trail.COMMENT_DELETE
+        ),
+        signed_in=actor,
+        case_id=case_id,
+        operator_text=previous,
+        legacy=CaseAuditLog(
+            entity_type="case",
+            entity_id=case_id,
+            action=action,
+            field_name="content",
+            old_value=previous,
+            new_value=current,
+            change_summary=(
+                f"{actor} {verb} comment {comment_id}. Previous text: {previous}"
+            ),
+            changed_by=actor,
+        ),
+        ids=lambda: {"comment_id": comment_id},
+    )
+
+
+def _watcher_audit(
+    session: Session,
+    action: str,
+    case_id: str,
+    user_id: str,
+    signed_in: Optional[str],
+) -> None:
+    """The watcher's principal id is hashed; a ``user_id`` that names no live
+    account (a free string the route accepts) goes beside it instead."""
+    principal = _principal_of(session, user_id)
+    case_trail.append_or_legacy(
+        session,
+        action=action,
+        signed_in=signed_in,
+        case_id=case_id,
+        operator_text=None if principal else user_id,
+        ids=lambda: {"watcher": principal},
+    )
+
+
+_principal_of = principal_of
+
+
+def remove_watchers_who_cannot_read(session: Session, case: Case) -> List[str]:
+    """Remove every watcher who can't read ``case``, one ``case.watcher.remove``
+    entry each, by whoever is bound. For a restrict, a narrowing, or a merge."""
+    from core.auth.permissions import case_restricted
+
+    if not case_restricted(case):
+        return []
+    removed: List[str] = []
+    watchers = (
+        session.query(CaseWatcher).filter(CaseWatcher.case_id == case.case_id).all()
+    )
+    for watcher in watchers:
+        if may_receive(session, case, watcher.user_id):
+            continue
+        session.delete(watcher)
+        _watcher_audit(
+            session, case_trail.WATCHER_REMOVE, case.case_id, watcher.user_id, None
+        )
+        removed.append(watcher.user_id)
+    return removed
+
+
+class WatcherRefused(SOCError):
+    """The named watcher may not read the case."""
+
+    status_code = 409
+
+    def __init__(self, message: str):
+        super().__init__(message, "WATCHER_REFUSED")
+
+
+class CaseCollaborationService:
+    """Service for managing case collaboration."""
+
+    def __init__(self):
+        """Initialize the collaboration service."""
+        self.notification_service = CaseNotificationService()
+
+    def add_comment(
+        self,
+        case_id: str,
+        author: str,
+        content: str,
+        parent_comment_id: Optional[int] = None,
+        session: Optional[Session] = None,
+    ) -> Optional[CaseComment]:
+        """
+        Add a comment to a case.
+
+        Args:
+            case_id: Case ID
+            author: Comment author
+            content: Comment content
+            parent_comment_id: Parent comment ID for threading
+            session: Database session (optional)
+
+        Returns:
+            Created CaseComment or None
+
+        An owned session rolls back and this returns None, as
+        ``default_on_error`` did. A joined session does not roll back — the
+        caller commits — so a trail failure propagates and that commit does
+        not happen.
+        """
+        joined = session is not None
+        try:
+            with unit_of_work(session) as session:
+                readable_case(session, case_id)
+                # Extract mentions from content
+                mentions = self.notification_service.extract_mentions(content)
+
+                comment = CaseComment(
+                    case_id=case_id,
+                    parent_comment_id=parent_comment_id,
+                    author=author,
+                    content=content,
+                    mentions=mentions,
+                    is_edited=False,
+                    is_deleted=False,
+                )
+
+                session.add(comment)
+
+                # Send notifications for mentions
+                for mentioned_user in mentions:
+                    if mentioned_user != author:  # Don't notify self
+                        self.notification_service.notify_comment_mention(
+                            case_id=case_id,
+                            mentioned_user=mentioned_user,
+                            comment_author=author,
+                            comment_content=content,
+                            session=session,
+                        )
+
+                # Notify watchers
+                self.notification_service.notify_watchers(
+                    case_id=case_id,
+                    notification_type="new_comment",
+                    title="New Comment",
+                    message=f"{author} added a comment",
+                    session=session,
+                )
+
+                # No CaseAuditLog today. The trail row, when there is one,
+                # commits with the comment or not at all.
+                case_trail.append_or_legacy(
+                    session,
+                    action=case_trail.COMMENT,
+                    signed_in=author,
+                    case_id=case_id,
+                    ids=lambda: {"comment_id": comment.comment_id},
+                )
+
+                logger.info(f"Added comment to case {case_id} by {author}")
+                return comment
+        except Exception as exc:
+            if isinstance(exc, (trail.Paused, NotFoundError)) or (
+                joined and isinstance(exc, case_trail.TrailWriteError)
+            ):
+                raise
+            logger.exception("CaseCollaborationService.add_comment failed")
+            return None
+
+    def update_comment(
+        self,
+        case_id: str,
+        comment_id: int,
+        new_content: str,
+        edited_by: str,
+        session: Optional[Session] = None,
+    ) -> bool:
+        """
+        Update a comment on this case.
+
+        Args:
+            case_id: Case the comment must belong to
+            comment_id: Comment ID
+            new_content: New comment content
+            edited_by: Signed-in user making the edit
+            session: Database session (optional)
+
+        Returns:
+            True if the comment was on this case and was updated
+        """
+        with unit_of_work(session) as session:
+            comment = self._comment_on_case(session, case_id, comment_id)
+            if comment is None:
+                return False
+
+            previous = comment.content
+            comment.content = new_content
+            comment.is_edited = True
+            comment.mentions = self.notification_service.extract_mentions(new_content)
+            _comment_audit(
+                session,
+                case_id,
+                comment_id,
+                "update",
+                edited_by,
+                previous,
+                new_content,
+            )
+            return True
+
+    def delete_comment(
+        self,
+        case_id: str,
+        comment_id: int,
+        deleted_by: str,
+        soft_delete: bool = True,
+        session: Optional[Session] = None,
+    ) -> bool:
+        """
+        Delete a comment on this case.
+
+        Args:
+            case_id: Case the comment must belong to
+            comment_id: Comment ID
+            deleted_by: Signed-in user deleting it
+            soft_delete: If True, mark as deleted; if False, hard delete
+            session: Database session (optional)
+
+        Returns:
+            True if the comment was on this case and was deleted
+        """
+        with unit_of_work(session) as session:
+            comment = self._comment_on_case(session, case_id, comment_id)
+            if comment is None:
+                return False
+
+            previous = comment.content
+            if soft_delete:
+                comment.is_deleted = True
+                comment.content = "[deleted]"
+                current = comment.content
+            else:
+                session.delete(comment)
+                current = "[deleted]"
+            _comment_audit(
+                session,
+                case_id,
+                comment_id,
+                "delete",
+                deleted_by,
+                previous,
+                current,
+            )
+            return True
+
+    def _comment_on_case(
+        self, session: Session, case_id: str, comment_id: int
+    ) -> Optional[CaseComment]:
+        readable_case(session, case_id)
+        return (
+            session.query(CaseComment)
+            .filter(
+                CaseComment.comment_id == comment_id,
+                CaseComment.case_id == case_id,
+            )
+            .first()
+        )
+
+    def get_case_comments(
+        self,
+        case_id: str,
+        include_deleted: bool = False,
+        session: Optional[Session] = None,
+    ) -> List[CaseComment]:
+        """
+        Get all comments for a case.
+
+        Args:
+            case_id: Case ID
+            include_deleted: Include deleted comments
+            session: Database session (optional)
+
+        Returns:
+            List of CaseComment objects
+        """
+        with unit_of_work(session) as session:
+            readable_case(session, case_id)
+            query = session.query(CaseComment).filter(CaseComment.case_id == case_id)
+
+            if not include_deleted:
+                query = query.filter(CaseComment.is_deleted.is_(False))
+
+            return query.order_by(CaseComment.created_at.asc()).all()
+
+    def add_watcher(
+        self,
+        case_id: str,
+        user_id: str,
+        notification_preferences: Optional[Dict] = None,
+        session: Optional[Session] = None,
+        added_by: Optional[str] = None,
+    ) -> Optional[CaseWatcher]:
+        """
+        Add a watcher to a case.
+
+        Args:
+            case_id: Case ID
+            user_id: User ID to add as watcher
+            notification_preferences: Notification preferences
+            session: Database session (optional)
+            added_by: Signed-in username; unset is the bound caller
+
+        Returns:
+            Created CaseWatcher or None
+
+        A new watcher is one ``case.watcher.add`` entry; a failed append fails
+        the write, as ``add_comment``.
+        """
+        joined = session is not None
+        try:
+            with unit_of_work(session) as session:
+                case = readable_case(session, case_id)
+                # Someone who may not read the case can't watch it.
+                principal = _principal_of(session, user_id)
+                if not may_read_case(case, CaseReader(principal)):
+                    raise WatcherRefused(
+                        f"{user_id} can't read this case, so can't watch it"
+                    )
+                # Check if already watching
+                existing = (
+                    session.query(CaseWatcher)
+                    .filter(
+                        and_(
+                            CaseWatcher.case_id == case_id,
+                            CaseWatcher.user_id == user_id,
+                        )
+                    )
+                    .first()
+                )
+
+                if existing:
+                    logger.info(f"User {user_id} already watching case {case_id}")
+                    return existing
+
+                watcher = CaseWatcher(
+                    case_id=case_id,
+                    user_id=user_id,
+                    notification_preferences=notification_preferences or {},
+                )
+
+                session.add(watcher)
+                _watcher_audit(
+                    session, case_trail.WATCHER_ADD, case_id, user_id, added_by
+                )
+
+                logger.info(f"Added watcher {user_id} to case {case_id}")
+                return watcher
+        except Exception as exc:
+            if isinstance(exc, SOCError) or case_trail.propagates(exc, joined):
+                raise
+            logger.exception("CaseCollaborationService.add_watcher failed")
+            return None
+
+    def remove_watcher(
+        self,
+        case_id: str,
+        user_id: str,
+        session: Optional[Session] = None,
+        removed_by: Optional[str] = None,
+    ) -> bool:
+        """
+        Remove a watcher from a case.
+
+        Args:
+            case_id: Case ID
+            user_id: User ID to remove
+            session: Database session (optional)
+            removed_by: Signed-in username; unset is the bound caller
+
+        Returns:
+            True if successful
+
+        One ``case.watcher.remove`` entry; a failed append fails it, as
+        ``add_watcher``.
+        """
+        joined = session is not None
+        try:
+            with unit_of_work(session) as session:
+                readable_case(session, case_id)
+                watcher = (
+                    session.query(CaseWatcher)
+                    .filter(
+                        and_(
+                            CaseWatcher.case_id == case_id,
+                            CaseWatcher.user_id == user_id,
+                        )
+                    )
+                    .first()
+                )
+
+                if not watcher:
+                    return False
+
+                session.delete(watcher)
+                _watcher_audit(
+                    session, case_trail.WATCHER_REMOVE, case_id, user_id, removed_by
+                )
+
+                logger.info(f"Removed watcher {user_id} from case {case_id}")
+                return True
+        except Exception as exc:
+            if isinstance(exc, NotFoundError) or case_trail.propagates(exc, joined):
+                raise
+            logger.exception("CaseCollaborationService.remove_watcher failed")
+            return False
+
+    def get_case_watchers(
+        self, case_id: str, session: Optional[Session] = None
+    ) -> List[CaseWatcher]:
+        """
+        Get all watchers for a case.
+
+        Args:
+            case_id: Case ID
+            session: Database session (optional)
+
+        Returns:
+            List of CaseWatcher objects
+        """
+        with unit_of_work(session) as session:
+            readable_case(session, case_id)
+            return (
+                session.query(CaseWatcher).filter(CaseWatcher.case_id == case_id).all()
+            )

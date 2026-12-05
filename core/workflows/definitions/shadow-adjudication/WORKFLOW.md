@@ -1,0 +1,86 @@
+---
+name: shadow-adjudication
+version: 3
+description: "A shadow second opinion on a finding intake has already admitted: test the stated intent against the benign account, name the workflow that should have run, and execute nothing."
+use_case: "Shadow adjudication -- given a finding intake admitted and the workflow it chose, decide independently whether the finding is what intake says it is and which catalogue workflow you would have run, so intake's choices can be scored later."
+trigger_examples:
+  - "Adjudicate: intake admitted this C2 finding and chose incident-response -- would you have?"
+  - "Second opinion on an admitted lateral-movement finding routed to threat-hunt"
+  - "Shadow-check the workflow intake picked for this credential-reuse finding"
+  - "Is this admitted exfiltration finding real, and which workflow does it warrant?"
+# The hypothesis loop, not a phase chain: the lead decides what to test next from
+# what the evidence has done to each belief, and a phase order cannot express that.
+# adjudicate is the hunt loop with a lead framed as an adjudicator: it proposes a
+# workflow from the catalogue and starts none.
+run_kind: adjudicate
+
+# Deliberately empty, as threat-hunt is. The caller states the hypothesis -- the
+# finding intake admitted and the intent it read into it -- and the run is refused
+# without one. The benign account needs no stating: the controller seeds it as the
+# base rate on every run, because it is the claim the finding has to beat.
+hypotheses: []
+# No technique list. The agent may cite any ATT&CK technique or sub-technique; each
+# cited id is checked against the shipped catalogue (core/threat_intel/
+# attack_techniques.json) when evidence is recorded, and one that is not active is
+# not counted.
+# Copied from threat-hunt: the agent's source_system is constrained to this list at
+# spec build, and corroboration is counted over distinct entries.
+data_domains:
+  - net_flow
+  - dns
+  - http
+  - proxy
+  - endpoint
+  - process_lineage
+  - win_events
+  - auth
+  - email
+  - cloud
+  # An AI agent's own activity (ai-agent-activity skill): its trace spans, the
+  # LLM/MCP gateway in front of it, the sandbox it executes in, and a
+  # guardrail or evaluator running as its own service.
+  - agent_spans
+  - llm_gateway
+  - agent_sandbox
+  - ai_guardrail
+
+objectives:
+  - "Take the admitted finding and intake's chosen workflow as the hypothesis under test"
+  - "Test the stated intent against the seeded benign account with the same verbs"
+  - "Name the catalogue workflow this finding warrants -- or none"
+  - "State in one sentence whether intake's choice was right, and why; start nothing"
+---
+
+# Shadow Adjudication Workflow
+
+A second, independent opinion on a finding intake has already admitted. This text is the run's narrative — the Lead reads it as standing context for every decision it makes.
+
+The finding and the workflow intake chose arrive in the run request and the stated hypothesis. The Lead does not take the admission as given: it puts intake's stated intent on the board beside the seeded benign account and tests both the way a hunt does — it queries the estate itself, records what came back as evidence, links each record against every belief on the board, and puts a belief up for validation, where an independent critic argues the benign explanation before any verdict stands. Along the way it may expand a piece of evidence, pivot onto one of the finding's entities, deepen a line that is paying off, abandon one that is not, stop and ask an operator, or conclude. What the evidence did to each belief drives the next move, which is why there is no phase order.
+
+The run executes nothing. There is no handoff to incident response and no workflow is started. Its CONCLUDE names the workflow the Lead would have run from the catalogue — `incident-response`, `forensic-analysis`, `full-investigation`, `threat-hunt`, `root-cause-analysis`, `cloud-incident` — or `none`, and says in one sentence whether it agrees with intake and why. That proposal is journaled with the decision so intake's choices can be scored against it later.
+
+Every hypothesis ends as proven, disproven or inconclusive. Inconclusive is a legitimate ending and must be reported as itself: distinguish "we looked and it was not there" from "we could not look".
+
+## When to Use
+
+- Shadow-scoring intake's admissions and workflow choices before letting it act on them
+- A second opinion on a single admitted finding whose routing is in doubt
+- Building a record of where intake and an independent adjudicator disagree
+
+## Example Invocation
+
+```
+User: "Intake admitted finding f-4821 (host 10.128.0.5 beaconing to 198.51.100.7 every 300s) and chose incident-response. Adjudicate."
+```
+
+## Expected Output
+
+The run's own ledger, and a report rendered from it. The concluding decision carries the proposal:
+
+```json
+{
+  "action": "CONCLUDE",
+  "proposed_workflow": "incident-response",
+  "rationale": "The 300s interval with sub-4s jitter to a single external host across 19 hours survived the benign account; this is a live C2 channel and warrants incident-response. I agree with intake: containment is the first move, and a hunt would only confirm what the telemetry already attests."
+}
+```

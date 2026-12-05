@@ -1,0 +1,602 @@
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Mapping, Optional
+
+from sqlalchemy import exists, func, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from core.storage.config_service import write_config_audit
+from core.storage.connection import get_db_manager
+from core.storage.models import Case, WorkflowRun, WorkflowRunPhase
+from core.storage.schemas import WorkflowRunPhaseSchema, WorkflowRunSchema
+from core.telemetry import get_meter
+from core.time import utcnow
+from core.workflows.redecision_hold import MARK
+from core.workflows.run_rating import RATED_STATUS
+
+logger = logging.getLogger(__name__)
+
+# Same ceiling as GET /workflows/{workflow_id}/runs.
+LIST_RUNS_MAX = 200
+
+IN_FLIGHT_STATUSES = ("running", "paused")
+
+# duration_ms columns are int4; a longer duration (~24.8 days) is stored as NULL.
+DURATION_MS_MAX = 2_147_483_647
+
+_runs_finished: Any = None
+
+
+def _runs_finished_counter() -> Any:
+    """Created on first use: ``get_meter`` before ``init_telemetry`` is a
+    permanent no-op, and this module is imported at API boot."""
+    global _runs_finished
+    if _runs_finished is None:
+        _runs_finished = get_meter("vigil.workflows.runs").create_counter(
+            "vigil.runs.finished",
+            description="Workflow runs reaching a terminal status, by run_kind",
+            unit="1",
+        )
+    return _runs_finished
+
+
+def generate_run_id() -> str:
+    """Return a new run_id shaped ``wfr-YYYYMMDD-<uuid8>``."""
+    return f"wfr-{utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:8]}"
+
+
+def _as_naive_utc(value: datetime) -> datetime:
+    """Match workflow_runs columns, which store naive UTC."""
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _clamp_reason(text: str, limit: int = 5_000) -> str:
+    """``text`` within ``limit``, cut on a sentence or line end (else a space)
+    and marked with what was dropped; the whole report is in result_summary."""
+    if len(text) <= limit:
+        return text
+    marker = "\n\n... [truncated {} chars; full report in result_summary]"
+    # The omitted count never has more digits than the full length.
+    head = text[: limit - len(marker.format(len(text)))]
+    cut = max(head.rfind(p) + 1 for p in (". ", "! ", "? ", "\n"))
+    if cut < len(head) // 2:  # no sentence end late enough; take a word end
+        cut = max(cut, head.rfind(" "), head.rfind("\t"))
+    if cut <= 0:
+        cut = len(head)
+    head = head[:cut].rstrip()
+    return head + marker.format(len(text) - len(head))
+
+
+def _unreadable():
+    """A run on a restricted case the caller can't read (#4359). A run's case is
+    ``trigger_context.case_id``; the read rule is the case's own."""
+    from core.auth.permissions import case_read_clause
+
+    return exists().where(
+        Case.case_id == WorkflowRun.trigger_context["case_id"].astext,
+        ~case_read_clause(),
+    )
+
+
+def run_hidden(session, run_id: str) -> bool:
+    """Whether ``run_id`` is a run on a case the caller can't read."""
+    return bool(
+        session.execute(
+            select(exists().where(WorkflowRun.run_id == run_id, _unreadable()))
+        ).scalar()
+    )
+
+
+def run_unreadable(run_id: str) -> bool:
+    """``run_hidden`` in its own session, for a caller holding none. A run id
+    read by a tool or forwarded to agent-serve, which keys reads by run id
+    alone, is checked here first."""
+    with get_db_manager().session_scope() as session:
+        return run_hidden(session, run_id)
+
+
+class WorkflowRunService:
+    """Persist and query workflow execution history."""
+
+    def begin_run(
+        self,
+        *,
+        workflow_id: str,
+        workflow_name: str,
+        workflow_source: str = "file",
+        workflow_version: Optional[int] = None,
+        trigger_context: Optional[Dict[str, Any]] = None,
+        triggered_by: Optional[str] = None,
+        triggered_by_principal_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        sign_in_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Create a ``workflow_runs`` row with ``status='running'``.
+
+        Returns the new ``run_id`` on success, ``None`` if the DB
+        write fails (the workflow still executes — run history is
+        best-effort so a DB outage can't block operations).
+
+        A caller may supply ``run_id`` when the run is already
+        identified elsewhere, so one run carries one id everywhere.
+        """
+        run_id = run_id or generate_run_id()
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                row = WorkflowRun(
+                    run_id=run_id,
+                    workflow_id=workflow_id,
+                    workflow_version=workflow_version,
+                    workflow_source=workflow_source,
+                    workflow_name=workflow_name,
+                    status="running",
+                    triggered_by=triggered_by,
+                    triggered_by_principal_id=triggered_by_principal_id,
+                    trigger_context=trigger_context or {},
+                    sign_in_id=sign_in_id,
+                    started_at=utcnow(),
+                )
+                session.add(row)
+                session.flush()
+            logger.info("Workflow run started: %s (workflow=%s)", run_id, workflow_id)
+            return run_id
+        except SQLAlchemyError as e:
+            logger.error("Could not persist workflow run start: %s", e)
+            return None
+
+    def set_step_score(self, run_id: str, step_score: Mapping[str, Any]) -> bool:
+        """Store a dismissal's step score (#5275) once: a re-sent terminal keeps the first."""
+        db = get_db_manager()
+        with db.session_scope() as session:
+            # Locked, so two terminals arriving together store one score.
+            row = session.get(WorkflowRun, run_id, with_for_update=True)
+            if row is None or row.step_score is not None:
+                return False
+            row.step_score = dict(step_score)
+        return True
+
+    def set_status(
+        self,
+        run_id: str,
+        status: str,
+        *,
+        reason: Optional[str] = None,
+        cost_usd: Optional[float] = None,
+    ) -> bool:
+        """Update ``workflow_runs.status`` without finalizing the run. Used by
+        the phase loop to flip running→paused when a phase blocks on approval
+        (#128), and by the agent layer for a hunt that parks or resumes.
+
+        ``reason`` and ``cost_usd`` are written only when given; an empty
+        ``reason`` clears it. A run already finished stays finished: a late
+        write from a worker that was mid-iteration must not reopen it.
+        """
+        if status not in IN_FLIGHT_STATUSES:
+            logger.error("set_status: invalid non-terminal status %r", status)
+            return False
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                row = session.get(WorkflowRun, run_id)
+                if row is None or row.status not in IN_FLIGHT_STATUSES:
+                    return False
+                row.status = status
+                if reason is not None:
+                    row.reason = reason[:5_000] or None
+                if cost_usd is not None:
+                    row.total_cost_usd = cost_usd
+            return True
+        except SQLAlchemyError as e:
+            logger.error("Could not set run status %s: %s", run_id, e)
+            return False
+
+    def set_case(self, run_id: str, case_id: str) -> bool:
+        """File a run under the case it opened, so the case lists it.
+
+        Only a run with no case of its own is filed: a run started on a case
+        stays on that case. The rest of its trigger is kept as recorded.
+        """
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                row = session.get(WorkflowRun, run_id)
+                if row is None or (row.trigger_context or {}).get("case_id"):
+                    return False
+                # A new dict, so the JSONB column is written rather than mutated in place.
+                row.trigger_context = {
+                    **(row.trigger_context or {}),
+                    "case_id": case_id,
+                }
+            return True
+        except SQLAlchemyError as e:
+            logger.error("Could not file run %s under case %s: %s", run_id, case_id, e)
+            return False
+
+    def set_progress(self, run_id: str, *, iteration: int, max_cost_usd: float) -> bool:
+        """Record how far a hunt has got, for the case list.
+
+        Overwrites: the agent layer reports after every iteration, so the last
+        write stands. A run already finished is left alone, as in ``set_status``.
+        """
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                row = session.get(WorkflowRun, run_id)
+                if row is None or row.status not in IN_FLIGHT_STATUSES:
+                    return False
+                row.iteration_count = iteration
+                row.max_cost_usd = max_cost_usd
+            return True
+        except SQLAlchemyError as e:
+            logger.error("Could not set run progress %s: %s", run_id, e)
+            return False
+
+    def finalize_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        result_summary: Optional[str] = None,
+        error: Optional[str] = None,
+        cost_usd: Optional[float] = None,
+        outcome: Optional[str] = None,
+        reason: Optional[str] = None,
+        stop_cause: Optional[str] = None,
+        finished_at: Optional[datetime] = None,
+        facts: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        """Mark a run terminal. ``status`` must be one of the check-
+        constrained values: completed | failed | cancelled.
+
+        ``outcome`` and ``reason`` are the agent layer's own terminal, written
+        by the bridge. Callers that finalize a run themselves (a cancel, a
+        queue that refused the job) omit them and they stay null.
+
+        ``stop_cause`` always follows the latest terminal: a compose run told
+        failed mid-retry can finish clean, and must not keep the old cause.
+
+        ``finished_at`` is the instant the agent sealed the report. Absent, the
+        row is stamped when this write lands.
+
+        ``facts`` is what the report stands on (``capped``, ``citation_count``,
+        ``grounded``), from the bridge's terminal. When given, all three follow it,
+        None included; a caller that finalizes the run itself leaves them as they are.
+        """
+        if status not in ("completed", "failed", "cancelled"):
+            logger.error("finalize_run: invalid status %r", status)
+            return False
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                row = session.get(WorkflowRun, run_id)
+                if row is None:
+                    logger.warning("finalize_run: unknown run %s", run_id)
+                    return False
+                # Only runs begun via the agent-runs or workflows start routes
+                # carry it; anything else is labelled rather than dropped.
+                run_kind = (row.trigger_context or {}).get("run_kind") or "unknown"
+                # The agent seals this with the report's Ended line. Arrival time
+                # is the fallback, and it is a request later than that line.
+                now = (
+                    _as_naive_utc(finished_at) if finished_at is not None else utcnow()
+                )
+                row.status = status
+                row.finished_at = now
+                # Truncate result_summary to avoid committing megabyte
+                # prompt transcripts to the DB.
+                if result_summary is not None:
+                    row.result_summary = result_summary[:50_000]
+                if error is not None:
+                    row.error = str(error)[:5_000]
+                if outcome is not None:
+                    row.outcome = str(outcome)[:80]
+                if reason is not None:
+                    row.reason = _clamp_reason(str(reason))
+                row.stop_cause = str(stop_cause)[:80] if stop_cause else None
+                if facts is not None:
+                    row.capped = facts.get("capped")
+                    row.citation_count = facts.get("citation_count")
+                    row.grounded = facts.get("grounded")
+                if cost_usd is not None:
+                    row.total_cost_usd = cost_usd
+                if row.started_at is not None:
+                    ms = int((now - row.started_at).total_seconds() * 1000)
+                    row.duration_ms = ms if ms <= DURATION_MS_MAX else None
+        except SQLAlchemyError as e:
+            logger.error("Could not finalise workflow run %s: %s", run_id, e)
+            return False
+        # After the commit, so a write that fails is not counted as an outcome.
+        _runs_finished_counter().add(1, {"run_kind": str(run_kind), "status": status})
+        logger.info("Workflow run finalised: %s -> %s", run_id, status)
+        return True
+
+    def list_runs(
+        self,
+        *,
+        workflow_id: Optional[str] = None,
+        workflow_source: Optional[str] = None,
+        status: Optional[str] = None,
+        run_kind: Optional[str] = None,
+        case_id: Optional[str] = None,
+        started_at: Optional[datetime] = None,
+        finished_at: Optional[datetime] = None,
+        finished_after: Optional[datetime] = None,
+        limit: int = 50,
+        offset: int = 0,
+        readable: bool = False,
+        hidden: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """List runs, newest first. Does not include the (potentially
+        large) ``result_summary`` field — use ``get_run`` for detail.
+
+        ``readable`` leaves out runs on a case the caller can't read; pass a
+        list as ``hidden`` and how many matched but were left out is appended.
+
+        ``workflow_source`` filters by how the run was started (e.g. "agent"
+        for runs enqueued through the agent-runs API). ``run_kind`` matches
+        the ``run_kind`` key of ``trigger_context``, ``case_id`` its ``case_id``
+        key. ``started_at`` is an
+        inclusive lower bound on when the run started. ``finished_after`` /
+        ``finished_at`` bound when it finished (inclusive).
+        """
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                # Deleted rows are hidden here rather than dropped from the table:
+                # the ledger behind a run is the only account of what an agent did.
+                stmt = select(WorkflowRun).where(WorkflowRun.deleted_at.is_(None))
+                # Re-decision runs stay out of every listing. A fetch by run id
+                # still returns the ledger.
+                stmt = stmt.where(
+                    WorkflowRun.trigger_context[MARK].astext.is_distinct_from("true")
+                )
+                if workflow_id:
+                    stmt = stmt.where(WorkflowRun.workflow_id == workflow_id)
+                if workflow_source:
+                    stmt = stmt.where(WorkflowRun.workflow_source == workflow_source)
+                if status:
+                    stmt = stmt.where(WorkflowRun.status == status)
+                if run_kind:
+                    stmt = stmt.where(
+                        WorkflowRun.trigger_context["run_kind"].astext == run_kind
+                    )
+                if case_id:
+                    stmt = stmt.where(
+                        WorkflowRun.trigger_context["case_id"].astext == case_id
+                    )
+                if started_at is not None:
+                    stmt = stmt.where(
+                        WorkflowRun.started_at >= _as_naive_utc(started_at)
+                    )
+                if finished_after is not None:
+                    stmt = stmt.where(
+                        WorkflowRun.finished_at >= _as_naive_utc(finished_after)
+                    )
+                if finished_at is not None:
+                    stmt = stmt.where(
+                        WorkflowRun.finished_at <= _as_naive_utc(finished_at)
+                    )
+                if readable:
+                    if hidden is not None:
+                        left_out = stmt.where(_unreadable())
+                        hidden.append(
+                            session.execute(
+                                select(func.count()).select_from(left_out.subquery())
+                            ).scalar_one()
+                        )
+                    stmt = stmt.where(~_unreadable())
+                stmt = (
+                    stmt.order_by(WorkflowRun.started_at.desc())
+                    .limit(limit)
+                    .offset(offset)
+                )
+                rows = session.execute(stmt).scalars().all()
+                return [WorkflowRunSchema.dump_summary(r) for r in rows]
+        except SQLAlchemyError as e:
+            logger.warning("Error listing workflow runs: %s", e)
+            return []
+
+    # Raises rather than swallowing, unlike the listings around it. Those serve
+    # views, where an empty answer is a fair degraded one. A caller asking whether
+    # a trigger has already produced a run needs "could not tell" to be a different
+    # answer from "no" -- returning None on a failed query is the one that has it
+    # act as though nothing had run.
+    def find_run_by_trigger(self, triggered_by: str) -> Optional[Dict[str, Any]]:
+        """The newest live run a ``triggered_by`` key produced, or None for none.
+
+        Exact, rather than scanning the most recent runs of a workflow: the window
+        such a scan would have to span is however long whatever fires the run takes
+        to come back, which is not a number this side can pick.
+        """
+        db = get_db_manager()
+        with db.session_scope() as session:
+            stmt = (
+                select(WorkflowRun)
+                .where(
+                    WorkflowRun.triggered_by == triggered_by,
+                    WorkflowRun.deleted_at.is_(None),
+                )
+                .order_by(WorkflowRun.started_at.desc())
+                .limit(1)
+            )
+            row = session.execute(stmt).scalars().first()
+            return WorkflowRunSchema.dump_summary(row) if row else None
+
+    def get_run(self, run_id: str, readable: bool = False) -> Optional[Dict[str, Any]]:
+        """Get one run with the full ``result_summary`` attached. With
+        ``readable``, a run on a case the caller can't read is None."""
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                stmt = select(WorkflowRun).where(WorkflowRun.run_id == run_id)
+                if readable:
+                    stmt = stmt.where(~_unreadable())
+                row = session.execute(stmt).scalars().first()
+                return WorkflowRunSchema.dump(row) if row else None
+        except SQLAlchemyError as e:
+            logger.warning("Error fetching workflow run %s: %s", run_id, e)
+            return None
+
+    def rated_statuses(self, run_ids: List[str]) -> Dict[str, str]:
+        """``{run_id: status}`` as rates read it, so a console and a rate cannot disagree."""
+        if not run_ids:
+            return {}
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                rows = session.execute(
+                    select(WorkflowRun.run_id, RATED_STATUS).where(
+                        WorkflowRun.run_id.in_(run_ids)
+                    )
+                ).all()
+                return {run_id: status for run_id, status in rows}
+        except SQLAlchemyError as e:
+            logger.warning("Error rating workflow runs: %s", e)
+            return {}
+
+    def delete_run(self, run_id: str, changed_by: Optional[str] = None) -> bool:
+        """Hide ``run_id`` from the listings. False when there is no such live run.
+
+        With ``changed_by``, the trail records who hid it, in the same transaction.
+        A database or trail error raises, so a refused entry is never a "not found".
+        """
+        db = get_db_manager()
+        with db.session_scope() as session:
+            row = session.get(WorkflowRun, run_id)
+            if row is None or row.deleted_at is not None:
+                return False
+            row.deleted_at = utcnow()
+            if changed_by:
+                write_config_audit(
+                    session,
+                    config_type="workflow_run",
+                    config_key=run_id,
+                    action="delete",
+                    old_value={
+                        "workflow_id": row.workflow_id,
+                        "workflow_version": row.workflow_version,
+                        "status": row.status,
+                        "case_id": (row.trigger_context or {}).get("case_id"),
+                    },
+                    new_value={"deleted_at": row.deleted_at.isoformat()},
+                    changed_by=changed_by,
+                )
+            return True
+
+    def set_result_summary(self, run_id: str, summary: str) -> bool:
+        """Re-render the stored account of a run that has already finished.
+
+        Apart from ``finalize_run`` because the run is not ending again: its
+        status, its cost and when it stopped all stand, and only the write-up
+        is being replaced. Truncated on the same ceiling.
+        """
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                row = session.get(WorkflowRun, run_id)
+                if row is None:
+                    return False
+                row.result_summary = summary[:50_000]
+                return True
+        except SQLAlchemyError as e:
+            logger.warning("Could not restate the summary of %s: %s", run_id, e)
+            return False
+
+    # ------------------------------------------------------------------
+    # Phase-level helpers (#128)
+    # ------------------------------------------------------------------
+
+    def upsert_phase(
+        self,
+        run_id: str,
+        phase_id: str,
+        *,
+        phase_order: int,
+        agent_id: str,
+        status: str,
+        input_context: Optional[Dict[str, Any]] = None,
+        output: Optional[Dict[str, Any]] = None,
+        approval_state: Optional[str] = None,
+        error: Optional[str] = None,
+        started_at: Optional[datetime] = None,
+        finished_at: Optional[datetime] = None,
+    ) -> bool:
+        """Insert or update a ``workflow_run_phases`` row.
+
+        The phase loop in ``WorkflowsService.execute_workflow`` calls
+        this at each state transition (pending → running → completed
+        / failed / pending_approval). ``upsert`` semantics keep the
+        call sites simple — they don't need to know whether a prior
+        row exists on retry/resume.
+        """
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                row = session.get(WorkflowRunPhase, (run_id, phase_id))
+                if row is None:
+                    row = WorkflowRunPhase(
+                        run_id=run_id,
+                        phase_id=phase_id,
+                        phase_order=phase_order,
+                        agent_id=agent_id,
+                        status=status,
+                        input_context=dict(input_context or {}),
+                        output=dict(output or {}),
+                        approval_state=approval_state,
+                        error=error,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                    )
+                    session.add(row)
+                else:
+                    row.phase_order = phase_order
+                    row.agent_id = agent_id
+                    row.status = status
+                    if input_context is not None:
+                        row.input_context = dict(input_context)
+                    if output is not None:
+                        row.output = dict(output)
+                    if approval_state is not None:
+                        row.approval_state = approval_state
+                    if error is not None:
+                        row.error = error
+                    if started_at is not None:
+                        row.started_at = started_at
+                    if finished_at is not None:
+                        row.finished_at = finished_at
+                        if row.started_at:
+                            ms = int(
+                                (finished_at - row.started_at).total_seconds() * 1000
+                            )
+                            row.duration_ms = ms if ms <= DURATION_MS_MAX else None
+            return True
+        except SQLAlchemyError as e:
+            logger.warning(
+                "Could not upsert phase %s/%s: %s",
+                run_id,
+                phase_id,
+                e,
+            )
+            return False
+
+    def list_phases(self, run_id: str) -> List[Dict[str, Any]]:
+        """Return all phase rows for a run, ordered by ``phase_order``."""
+        try:
+            db = get_db_manager()
+            with db.session_scope() as session:
+                stmt = (
+                    select(WorkflowRunPhase)
+                    .where(WorkflowRunPhase.run_id == run_id)
+                    .order_by(WorkflowRunPhase.phase_order)
+                )
+                rows = session.execute(stmt).scalars().all()
+                return WorkflowRunPhaseSchema.dump_many(rows)
+        except SQLAlchemyError as e:
+            logger.warning("Error listing phases for run %s: %s", run_id, e)
+            return []

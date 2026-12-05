@@ -1,0 +1,1641 @@
+# The projection of a run, written by the agent layer. Phase rows are what the UI
+# reads; approval decisions travel back the other way for that layer to journal.
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel, Field
+
+from core.agents.attribution import note_child, note_terminal
+from core.agents.internal_auth import authorise_run
+from core.auth import tool_principal
+from core.auth.permissions import builtin_reader_request
+from core.auth.tool_principal import Claims
+from core.cases.agent_closure import TITLE_EDITED, activity_actor
+from core.cases.closure import ClosureCategory, FalsePositiveCause
+from core.deps import provide_approvals, provide_mcp_registry, provide_workflow_runs
+from core.integrations.mcp.registry import MCPRegistry
+from core.integrations.pagerduty.page import page_proposed_containment
+from core.response.approval_service import ApprovalService, proposal_case_ids
+from core.response.checkpoints import (
+    proposer_principal_id,
+    raise_for_checkpoint,
+    withdraw_for_run,
+)
+from core.response.step_confidence import BLOCKED_ATTEMPT, DISMISSAL
+from core.routing import Auth, RouterMeta
+from core.storage.connection import get_db_session
+from core.storage.schemas.base import _iso_utc
+from core.time import utcnow
+from core.workflows.handoff_cases import handoff_case_id
+from core.workflows.workflow_run_service import WorkflowRunService
+
+# The agent layer writes a run's outputs onto its case, restricted or not: the
+# built-in reader class until #4345 scopes each call to its run's principal.
+router = APIRouter(dependencies=[Depends(builtin_reader_request)])
+
+ROUTER_META = RouterMeta(
+    prefix="/internal/runs",
+    tags=["internal-runs"],
+    auth=Auth.ROUTER_MANAGED,
+    reason=(
+        "A shared secret: the caller is the agent layer, not a session. Reachability\n"
+        "is the NetworkPolicy's job since ADR 0014, not a loopback check."
+    ),
+)
+logger = logging.getLogger(__name__)
+
+WAITING = "pending_approval"
+
+# What a run's status becomes when a phase reports one. A step that is waiting is
+# the only one that says anything about the run as a whole.
+RUN_STATUS = {WAITING: "paused", "running": "running", "completed": "running"}
+
+# A run nobody stopped and nothing broke. Aborted and abandoned both read as
+# crashes under "failed", and only one of the three is worth paging over.
+# budget_exhausted is the same mistake one step along: a hunt that stopped at the
+# ceiling its operator set did what it was told. data_starved (#3248) answered but
+# could not look: completed, with outcome saying so, and the outcome == "completed"
+# gates below keep it from proposing, raising priority or closing the case.
+TERMINAL_STATUS = {
+    "completed": "completed",
+    "budget_exhausted": "completed",
+    "data_starved": "completed",
+    "aborted": "cancelled",
+    "abandoned": "cancelled",
+}
+
+
+class PhaseUpdate(BaseModel):
+    phase_id: str
+    agent: str
+    name: str
+    order: int
+    status: str
+    approval_state: Optional[str] = None
+    output: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    checkpoint_id: Optional[str] = None
+    question: Optional[str] = None
+    # Set when the pause is one call, not the whole phase. The approval then
+    # names the tool and the arguments the person is releasing.
+    tool: Optional[str] = None
+    args: Optional[str] = None
+
+
+class TerminalHandoff(BaseModel):
+    case_id: str
+    title: str
+    markdown: str = ""
+
+
+class TerminalUpdate(BaseModel):
+    outcome: str
+    reason: str = ""
+    # Why the model path stopped the run. A free string: a word the console has no
+    # entry for reads as unknown there, not grounds to refuse the terminal.
+    stop_cause: Optional[str] = None
+    summary: str = ""
+    cost_usd: Optional[float] = None
+    handoffs: List[TerminalHandoff] = Field(default_factory=list)
+    # Loose on purpose: each item is checked on its own, so one malformed proposal
+    # is dropped rather than refusing the terminal that carries the rest.
+    proposed_actions: List[Any] = Field(default_factory=list)
+    # The run's verdict as its guard left it. A free string: only the words in
+    # CLOSES act, and anything else leaves the case as it is.
+    disposition: Optional[str] = None
+    # A short title for the case, naming what the run found. Loose like the rest:
+    # blank or absent leaves the title as it is.
+    title: Optional[str] = None
+    # When the agent sealed the report. The row's finished_at, so Ended and the
+    # history agree. Absent, or unreadable, and the row is stamped on arrival.
+    finished_at: Optional[str] = None
+    # What the report stands on, for the case's choice of run (#4962). Loose: a
+    # wrong type is stored as unsaid, never grounds to refuse the terminal.
+    capped: Optional[Any] = None
+    citation_count: Optional[Any] = None
+    grounded: Optional[Any] = None
+    # Calls the estate failed to a required tool that no later call served, and
+    # those tools, for the step score (#5275). Loose like the three above.
+    blind_spots: Optional[Any] = None
+    unserved_tools: Optional[Any] = None
+    # The rule guide's questions the conclusion accounted for and how many a held
+    # result answers (#5780). Loose like the rest; read by the step score, not stored.
+    guide_questions: Optional[Any] = None
+    guide_answered: Optional[Any] = None
+
+    def standing(self) -> Dict[str, Any]:
+        """The three facts, the blind-spot count, the unserved tools and the guide counts; None where unsaid."""
+
+        def tally(value: Any) -> Optional[int]:
+            ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            return value if ok else None
+
+        count, tools = self.blind_spots, self.unserved_tools
+        readable = tally(count) is not None
+        return {
+            **self.facts(),
+            "guide_questions": tally(self.guide_questions),
+            "guide_answered": tally(self.guide_answered),
+            "blind_spots": count if readable else None,
+            "unserved_tools": (
+                [t for t in tools if isinstance(t, str)][:20]
+                if readable and isinstance(tools, list)
+                else []
+            ),
+        }
+
+    def facts(self) -> Dict[str, Any]:
+        """The three facts as the row stores them; None where unsaid or unreadable."""
+
+        def flag(value: Any) -> Optional[bool]:
+            return value if isinstance(value, bool) else None
+
+        count = self.citation_count
+        # Within the INTEGER column, or the whole terminal's write would fail.
+        readable = (
+            isinstance(count, int)
+            and not isinstance(count, bool)
+            and 0 <= count < 2**31
+        )
+        return {
+            "capped": flag(self.capped),
+            "citation_count": count if readable else None,
+            "grounded": flag(self.grounded),
+        }
+
+
+class CitedFindings(BaseModel):
+    finding_ids: List[str] = Field(default_factory=list)
+
+
+class ChildStart(BaseModel):
+    child_run_id: str
+    role: str = ""
+    # Hashed into the fingerprint. Not stored.
+    spec: Dict[str, Any] = Field(default_factory=dict)
+
+
+class StatusUpdate(BaseModel):
+    status: Literal["running", "paused"]
+    reason: Optional[str] = None
+    cost_usd: Optional[float] = None
+
+
+class ProgressUpdate(BaseModel):
+    iteration: int = Field(..., ge=0)
+    max_cost_usd: float = Field(..., ge=0)
+
+
+class CheckpointRaised(BaseModel):
+    checkpoint_id: str
+    checkpoint_class: str
+    question: str
+    raised_at: str = ""
+    run_kind: str = ""
+    context: Optional[Dict[str, Any]] = None
+
+
+class Decision(BaseModel):
+    checkpoint_id: str
+    actor: str
+    answer: str = Field(..., description="approve or reject")
+    text: str = ""
+    resolved_at: str
+
+
+class Decisions(BaseModel):
+    decisions: List[Decision] = []
+
+
+@router.post("/{run_id}/phases", status_code=204)
+def record_phase(
+    run_id: str,
+    update: PhaseUpdate,
+    authorization: Optional[str] = Header(default=None),
+    x_vigil_run_principal: Optional[str] = Header(
+        default=None, alias="X-Vigil-Run-Principal"
+    ),
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+    approvals: ApprovalService = Depends(provide_approvals),
+) -> None:
+    authorise_run(
+        "run progress", run_id, x_vigil_run_principal, authorization=authorization
+    )
+
+    now = utcnow()
+    run_service.upsert_phase(
+        run_id,
+        update.phase_id,
+        phase_order=update.order,
+        agent_id=update.agent,
+        status=update.status,
+        output=update.output,
+        error=update.error,
+        # The agent layer says how a gate was answered; a waiting step is the only
+        # state this side can name on its own.
+        approval_state=update.approval_state
+        or ("pending" if update.status == WAITING else None),
+        started_at=now if update.status == "running" else None,
+        finished_at=now if update.status in ("completed", "failed") else None,
+    )
+    run_service.set_status(run_id, RUN_STATUS.get(update.status, "running"))
+
+    if update.status == WAITING and update.checkpoint_id:
+        _raise_approval(run_id, update, approvals)
+
+
+# A run that is waiting without a phase to say so: a hunt parked on its turn limit
+# or a refused budget. Not /terminal, which finalizes the run, and not /phases,
+# which needs a phase row. Also carries the spend, so a live run's cost is right.
+@router.post("/{run_id}/status", status_code=204)
+def record_status(
+    run_id: str,
+    update: StatusUpdate,
+    authorization: Optional[str] = Header(default=None),
+    x_vigil_run_principal: Optional[str] = Header(
+        default=None, alias="X-Vigil-Run-Principal"
+    ),
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+) -> None:
+    authorise_run(
+        "run status", run_id, x_vigil_run_principal, authorization=authorization
+    )
+    run_service.set_status(
+        run_id, update.status, reason=update.reason, cost_usd=update.cost_usd
+    )
+
+
+# How far a hunt has got, after each iteration whatever it left the run as. Its own
+# route because /status carries a state and a paused or ending iteration has no new one.
+@router.post("/{run_id}/progress", status_code=204)
+def record_progress(
+    run_id: str,
+    update: ProgressUpdate,
+    authorization: Optional[str] = Header(default=None),
+    x_vigil_run_principal: Optional[str] = Header(
+        default=None, alias="X-Vigil-Run-Principal"
+    ),
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+) -> None:
+    authorise_run(
+        "run progress", run_id, x_vigil_run_principal, authorization=authorization
+    )
+    run_service.set_progress(
+        run_id, iteration=update.iteration, max_cost_usd=update.max_cost_usd
+    )
+
+
+def _parse_finished_at(value: Optional[str]) -> Optional[datetime]:
+    """The instant the agent sealed, as a naive UTC datetime. None when absent or unreadable."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        logger.warning("ignoring an unreadable finished_at %r", value)
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+@router.post("/{run_id}/terminal", status_code=204)
+def record_terminal(
+    run_id: str,
+    update: TerminalUpdate,
+    authorization: Optional[str] = Header(default=None),
+    x_vigil_run_principal: Optional[str] = Header(
+        default=None, alias="X-Vigil-Run-Principal"
+    ),
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+    approvals: ApprovalService = Depends(provide_approvals),
+    registry: Optional[MCPRegistry] = Depends(provide_mcp_registry),
+) -> None:
+    authorise_run(
+        "run outcome", run_id, x_vigil_run_principal, authorization=authorization
+    )
+
+    withdraw_for_run(
+        run_id,
+        f"the run ended before this was answered: {update.reason or update.outcome}",
+        approvals,
+    )
+
+    status = TERMINAL_STATUS.get(update.outcome, "failed")
+    run_service.finalize_run(
+        run_id,
+        status=status,
+        result_summary=update.summary or None,
+        # Only a failure writes the error column, which the console renders under a
+        # red heading. Every outcome still stores its reason beside the status: a
+        # run stopped at its ceiling has a reason, not an error.
+        error=update.reason if status == "failed" else None,
+        cost_usd=update.cost_usd,
+        outcome=update.outcome,
+        reason=update.reason or None,
+        stop_cause=update.stop_cause,
+        finished_at=_parse_finished_at(update.finished_at),
+        facts=update.facts(),
+    )
+
+    # The case the run was started from, so its report reaches the case rather than
+    # living only in the run row.
+    origin = _origin_case(run_id, run_service)
+    if origin:
+        _record_report(origin, run_id, update)
+        # After the withdrawal above, and never linked to the run, so nothing that
+        # cleans up after the run takes them back: they are what it leaves to decide.
+        if update.outcome == "completed" and update.proposed_actions:
+            _propose_actions(
+                origin,
+                run_id,
+                update.proposed_actions,
+                approvals,
+                registry,
+                _run_claims(run_id, x_vigil_run_principal),
+                update.standing(),
+            )
+        # Only a run that reached its conclusion can dismiss its case.
+        if update.outcome == "completed":
+            _retitle_case(origin, run_id, update.title)
+            _close_dismissed(origin, run_id, update)
+
+    # A threat hunt that proved a compromise tees up the backward root-cause run.
+    # Computed once: an RCA's own handoff
+    # (run_kind root_cause) returns False, so a root cause never spawns another.
+    # The forward hunt files each handoff the moment it lands (see the /handoff
+    # route), so by the time its terminal arrives the case and RCA are usually
+    # already teed up; the case is keyed on the handoff and the RCA on the trigger,
+    # so re-sending them here is a safety net rather than a second of either.
+    note_terminal(run_id, update.outcome, update.summary or "")
+
+    start_rca = _source_is_hunt(run_id)
+    for handoff in update.handoffs:
+        # Read again per handoff: the one before may have filed the hunt under its case.
+        _process_handoff(
+            run_id,
+            handoff,
+            _origin_case(run_id, run_service),
+            start_rca,
+            run_service,
+            registry,
+        )
+
+
+@router.post("/{run_id}/children", status_code=204)
+def record_child(
+    run_id: str,
+    body: ChildStart,
+    authorization: Optional[str] = Header(default=None),
+    x_vigil_run_principal: Optional[str] = Header(
+        default=None, alias="X-Vigil-Run-Principal"
+    ),
+) -> None:
+    """A child run's start. The actor is the parent's agent; the origin is this run."""
+    authorise_run(
+        "child run", run_id, x_vigil_run_principal, authorization=authorization
+    )
+    session = get_db_session()
+    try:
+        # unlinked is not success: the agent retries, and a second post is a no-op
+        # once the parent start is there. A trail that is not in use is today's path.
+        linked = note_child(
+            session,
+            parent_run_id=run_id,
+            child_run_id=body.child_run_id,
+            spec=body.spec,
+            role=body.role,
+        )
+        session.commit()
+    except Exception as exc:  # noqa: BLE001 - the child is already opening
+        session.rollback()
+        logger.exception("child run %s was not recorded", body.child_run_id)
+        raise HTTPException(
+            status_code=503, detail="the action could not be recorded"
+        ) from exc
+    finally:
+        session.close()
+    if linked == "unlinked":
+        raise HTTPException(status_code=503, detail="the action could not be recorded")
+
+
+# A handoff pushed the moment the hunt journals it, ahead of the terminal that will
+# carry it again. A forward hunt escalates and keeps hunting -- its terminal can be
+# an hour of parking away, or never arrive -- so the case IR receives, and the
+# root-cause run it tees up, are filed here rather than left waiting on that end.
+@router.post("/{run_id}/handoff", status_code=204)
+def record_handoff(
+    run_id: str,
+    handoff: TerminalHandoff,
+    authorization: Optional[str] = Header(default=None),
+    x_vigil_run_principal: Optional[str] = Header(
+        default=None, alias="X-Vigil-Run-Principal"
+    ),
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+    registry: Optional[MCPRegistry] = Depends(provide_mcp_registry),
+) -> None:
+    authorise_run(
+        "run handoff", run_id, x_vigil_run_principal, authorization=authorization
+    )
+    origin = _origin_case(run_id, run_service)
+    _process_handoff(
+        run_id, handoff, origin, _source_is_hunt(run_id), run_service, registry
+    )
+
+
+# Alerts the hunt's evidence cites, pushed as each iteration lands. They are linked
+# onto the case the hunt was started on, which is what fills its alert count,
+# entities and IOCs. A hunt with no case of its own has nothing to link to yet.
+@router.post("/{run_id}/findings", status_code=204)
+def record_findings(
+    run_id: str,
+    cited: CitedFindings,
+    authorization: Optional[str] = Header(default=None),
+    x_vigil_run_principal: Optional[str] = Header(
+        default=None, alias="X-Vigil-Run-Principal"
+    ),
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+) -> None:
+    authorise_run(
+        "run findings", run_id, x_vigil_run_principal, authorization=authorization
+    )
+    case_id = _origin_case(run_id, run_service)
+    if case_id:
+        _link_findings(case_id, run_id, cited.finding_ids)
+
+
+# Once per finding: link_finding answers False for one already on the case, so a
+# push the agent layer repeats (a resume starts with nothing marked sent) adds no
+# second audit row. An id the hunt invented names no finding and is not linked.
+def _link_findings(case_id: str, run_id: str, finding_ids: List[str]) -> None:
+    from core.cases import case_journal_service
+    from core.storage.database_data_service import DatabaseDataService
+
+    data = DatabaseDataService()
+    for finding_id in dict.fromkeys(finding_ids):
+        try:
+            if not data.get_finding(finding_id):
+                continue
+            if case_journal_service.link_finding(data, case_id, finding_id):
+                _add_activity(
+                    case_id,
+                    "finding_added",
+                    f"Hunt {run_id} added alert {finding_id}",
+                    {"run_id": run_id, "finding_id": finding_id},
+                )
+        except Exception:  # noqa: BLE001 — the hunt carries on either way
+            logger.exception(
+                "could not link finding %s of %s to case %s",
+                finding_id,
+                run_id,
+                case_id,
+            )
+
+
+# Files the handoff on a case and, for a hunt, tees up the backward run. Both the
+# /handoff push and the terminal that re-carries it land here, so each half guards
+# itself: the case on the handoff it files (_open_case, _record_handoff), the
+# root-cause run on the handoff it traces back from (_rca_exists). One gate for both
+# would tie the case to a decision that is not about it, and would open a second case
+# for every handoff that tees up no root-cause run at all. A root-cause run the
+# deployment cannot serve is not started: the case says why instead.
+def _process_handoff(
+    run_id: str,
+    handoff: TerminalHandoff,
+    origin: str,
+    start_rca: bool,
+    run_service: WorkflowRunService,
+    registry: Optional[MCPRegistry] = None,
+) -> None:
+    # A hunt that already has a case hands off onto it: one case for the presenter
+    # to follow, and the root-cause run files back onto it.
+    if origin:
+        _record_handoff(origin, run_id, handoff)
+        case_id: Optional[str] = origin
+    else:
+        opened = _open_case(run_id, handoff)
+        # The hunt is filed under the case it opened, or the case would hold its
+        # root-cause run but not the hunt that proved what it traces.
+        if opened:
+            run_service.set_case(run_id, opened)
+        case_id = opened or handoff.case_id
+    if not start_rca or _rca_exists(run_id, handoff, run_service):
+        return
+    unbound = _root_cause_unserved(registry)
+    if unbound:
+        _record_root_cause_not_started(case_id, run_id, handoff, unbound)
+        return
+    _start_root_cause(run_id, handoff, case_id)
+
+
+# What a root-cause run needs that this deployment does not bind, read the way a
+# hunt's preflight reads its own and against the same catalogue resolve_root_cause
+# grants from. An integration that cannot be reached binds nothing there either, so
+# the run it would have started could not have searched.
+def _root_cause_unserved(registry: Optional[MCPRegistry]) -> List[str]:
+    from core.workflows.hunt_preflight import capabilities
+    from core.workflows.playbook_resolver import ROOT_CAUSE_CAPABILITIES
+
+    return list(capabilities(registry, ROOT_CAUSE_CAPABILITIES)["unbound"])
+
+
+def _origin_case(run_id: str, run_service: WorkflowRunService) -> str:
+    run = run_service.get_run(run_id) or {}
+    case_id = (run.get("trigger_context") or {}).get("case_id")
+    return str(case_id) if case_id else ""
+
+
+# Appended rather than written over: a case accumulates what was done to it, and the
+# description is the analyst's own. activities is the list the case UI reads.
+def _add_activity(
+    case_id: str, activity_type: str, description: str, details: Dict[str, Any]
+) -> None:
+    from core.storage.database_data_service import DatabaseDataService
+
+    data = DatabaseDataService()
+    case = data.get_case(case_id)
+    if not case:
+        logger.warning("case %s is gone; %s not recorded on it", case_id, activity_type)
+        return
+
+    activities = list(case.get("activities") or [])
+    activities.append(
+        {
+            "timestamp": utcnow().isoformat() + "Z",
+            "activity_type": activity_type,
+            "description": description,
+            "details": details,
+            **activity_actor(),
+        }
+    )
+    data.update_case(case_id, activities=activities)
+
+
+def _record_report(case_id: str, run_id: str, update: TerminalUpdate) -> None:
+    try:
+        _add_activity(
+            case_id,
+            "agent_run_report",
+            update.summary or update.reason or update.outcome,
+            {"run_id": run_id, "outcome": update.outcome, "cost_usd": update.cost_usd},
+        )
+    except Exception:  # noqa: BLE001 — the run ended either way
+        logger.exception(
+            "could not record the report of %s on case %s", run_id, case_id
+        )
+
+
+# The actions a conclusion may propose, and how each reads as an approval title.
+# The investigate plugin's schema offers the same set; an approval type outside it (a workflow
+# phase, a WAF rule) is not the lead's to ask for.
+PROPOSAL_TITLES = {
+    "isolate_host": "Isolate host",
+    "block_ip": "Block IP",
+    "block_domain": "Block domain",
+    "quarantine_file": "Quarantine file",
+    "disable_user": "Disable user",
+    "revoke_session": "Revoke sessions of",
+    "custom": "Act on",
+}
+
+
+# A proposal or why it was refused, as (code, target_kind). The target must fit
+# its action (core/response/proposal_targets.py). The proposer states no
+# confidence: the step score (#5265) is what the person deciding sees.
+def _proposal(raw: Any) -> Union[Dict[str, Any], Tuple[str, str]]:
+    from core.response.proposal_targets import check_target, target_kind
+
+    if not isinstance(raw, dict):
+        return "action_type_unknown", "missing"
+    action_type, reason = raw.get("action_type"), raw.get("reason")
+    kind = target_kind(raw.get("target"))
+    target, code = check_target(action_type, raw.get("target"))
+    if code is None and (not isinstance(reason, str) or not reason.strip()):
+        code = "reason_missing"
+    if code:
+        return code, kind
+    return {
+        "action_type": action_type,
+        "target": target,
+        "reason": reason.strip(),
+    }
+
+
+# Each proposal becomes a pending approval on the case. Not linked to the run by
+# workflow_run_id: the run is over, so approving one has no run to resume, and a
+# re-sent terminal would withdraw it as a question the run left unanswered. The
+# case ids in parameters are what put it on each case's decisions. Keyed per run,
+# action and target, so a terminal that arrives twice files each one once; and
+# asked once across cases and people, so a run joins a pending ask, or is told it
+# was already decided, instead of asking again. Nor is it asked when a connected
+# vendor already reports the target in the act's state. One page per call that
+# files something new.
+def _propose_actions(
+    case_id: str,
+    run_id: str,
+    proposals: List[Any],
+    approvals: Optional[ApprovalService],
+    registry: Optional[MCPRegistry] = None,
+    run_claims: Optional[Claims] = None,
+    standing: Optional[Dict[str, Any]] = None,
+) -> None:
+    from core.response.approval_service import ActionType
+    from core.response.step_confidence import CONTAINMENT, safe_score
+
+    service = approvals or ApprovalService()
+    proposer = proposer_principal_id(run_id) if proposals else None
+    # Once per terminal, on newly filed rows only (#5275).
+    step_score = safe_score(CONTAINMENT, case_id, standing) if proposals else None
+    filed: List[str] = []
+    created: List[Tuple[str, str]] = []  # (title, target) newly filed in this call
+    for index, raw in enumerate(proposals):
+        proposal = _proposal(raw)
+        if isinstance(proposal, tuple):
+            logger.warning(
+                "dropped proposed action %d of %s: %s: %r",
+                index,
+                run_id,
+                proposal[0],
+                raw,
+            )
+            _record_rejection(case_id, run_id, index, raw, *proposal)
+            continue
+        action_type, target = proposal["action_type"], proposal["target"]
+        title = f"{PROPOSAL_TITLES[action_type]} {target}"
+        key = f"run-proposal:{run_id}:{action_type}:{target}"
+        try:
+            match = service.run_proposal_match(key, action_type, target)
+            if match and match.idempotency_key == key and match.status != "failed":
+                filed.append(match.action_id)  # a re-sent terminal
+                continue
+            # This run's own ask failed before: a re-sent terminal files it again
+            # for a person, not for the ceiling.
+            resent = match is not None and match.idempotency_key == key
+            # A pending ask, whoever made it, lists this case too: one ask, one answer.
+            if (
+                match is not None
+                and match.status == "pending"
+                and _already_asked(service, match, case_id, run_id, title)
+            ):
+                continue
+            # What the vendor says now, which also sees what was done outside Vigil.
+            vendor = None if resent else _in_force(action_type, target, registry)
+            if vendor is not None and vendor["holds"]:
+                _note_in_force(case_id, run_id, title, action_type, target, vendor)
+                continue
+            # An executed ask the vendor reports in the act's undone state was lifted
+            # outside Vigil (a host released in the EDR's console): asked again. A
+            # vendor still carrying it out ("requested") has not lifted it.
+            lifted = (
+                match is not None
+                and match.status == "executed"
+                and vendor is not None
+                and vendor["state"] == _undone_word(action_type)
+            )
+            if (
+                match is not None
+                and not lifted
+                and _already_asked(service, match, case_id, run_id, title)
+            ):
+                continue
+            action, inserted = service._put_action(
+                action_type=ActionType(action_type),
+                title=title,
+                description=proposal["reason"],
+                target=target,
+                reason=proposal["reason"],
+                evidence=[run_id],
+                created_by="agent",
+                created_by_principal_id=proposer,
+                parameters={
+                    "case_ids": [case_id],
+                    "run_id": run_id,
+                    "step_score": step_score,
+                },
+                idempotency_key=key,
+                # A run's proposal never releases itself: a person decides each one.
+                human_only=True,
+            )
+        except Exception:  # noqa: BLE001 — the run ended either way
+            logger.exception(
+                "could not file proposed %s on %s from %s", action_type, target, run_id
+            )
+            continue
+        filed.append(action.action_id)
+        if inserted and not resent and run_claims is not None:
+            action = _release_under_ceiling(action, run_claims, registry)
+        # One the ceiling carried out is no one's to decide: nobody is paged.
+        if action.status == "pending":
+            created.append((title, target))
+
+    if filed:
+        _record_proposals(case_id, run_id, filed)
+    # Only what this call created: a re-sent terminal, an ask already made, or an
+    # act the vendor says already holds pages nobody.
+    if created:
+        page_proposed_containment(case_id, run_id, created)
+
+
+# The run's own claims when no person started it (#5235), else None: read from
+# the token authorise_run already verified, and checked against the run's start
+# entry so a run a person started, at any remove, always waits.
+def _run_claims(run_id: str, principal: Optional[str]) -> Optional[Claims]:
+    from core.agents.attribution import originating_person
+    from core.response.containment import unattended
+    from core.storage.connection import get_db_manager
+
+    try:
+        claims = unattended(tool_principal.read(principal or ""))
+        if claims is None or claims.run_id != run_id:
+            return None
+        with get_db_manager().session_scope() as session:
+            return None if originating_person(session, run_id) else claims
+    except Exception:  # noqa: BLE001 — unreadable is a person's to decide
+        logger.exception("could not read who started %s", run_id)
+        return None
+
+
+# Run on the app's loop, where the vendor servers' connections live: this route
+# runs in a worker thread. Any failure leaves the row pending.
+def _release_under_ceiling(
+    action: Any, claims: Claims, registry: Optional[MCPRegistry]
+) -> Any:
+    from anyio import from_thread
+
+    from core.auth.tool_principal import bound_claims
+    from core.response.containment import release_under_ceiling
+
+    async def release() -> Any:
+        with bound_claims(claims):
+            return await release_under_ceiling(action, claims, registry)
+
+    try:
+        return from_thread.run(release)
+    except Exception:  # noqa: BLE001 — filed either way
+        logger.exception("%s not released under the ceiling", action.action_id)
+        return action
+
+
+# What the connected vendors report about the target for this act (see
+# containment.in_force), asked on the app's loop, where the vendor servers'
+# connections live: this route runs in a worker thread. Any failure leaves the
+# ask to a person.
+def _in_force(
+    action_type: str, target: str, registry: Optional[MCPRegistry]
+) -> Optional[Dict[str, Any]]:
+    from anyio import from_thread
+
+    from core.response.approval_service import CONTAINMENT_TYPES
+    from core.response.containment import in_force, live_registry
+
+    if action_type not in CONTAINMENT_TYPES:
+        return None
+
+    async def read() -> Optional[Dict[str, Any]]:
+        return await in_force(action_type, target, await live_registry(registry))
+
+    try:
+        return from_thread.run(read)
+    except Exception:  # noqa: BLE001 — unread, the ask goes to a person
+        logger.exception("could not read whether %s on %s holds", action_type, target)
+        return None
+
+
+# A vendor lookup's word for a target the act no longer holds on: a released
+# host, an enabled account.
+def _undone_word(action_type: str) -> Optional[str]:
+    from core.response.proposal_targets import UNDONE_LOOKUP, UNDONE_STATE
+
+    return UNDONE_LOOKUP.get(action_type) or UNDONE_STATE.get(action_type)
+
+
+# Once per run, act and target, so a re-sent terminal says nothing new. The same
+# kind of system note as an ask already made, with no action id: nothing was filed.
+def _note_in_force(
+    case_id: str,
+    run_id: str,
+    title: str,
+    action_type: str,
+    target: str,
+    held: Dict[str, Any],
+) -> None:
+    from core.storage.database_data_service import DatabaseDataService
+
+    details = {
+        "run_id": run_id,
+        "action_type": action_type,
+        "target": target,
+        "vendor": held["vendor"],
+        "state": held["state"],
+    }
+    try:
+        case = DatabaseDataService().get_case(case_id) or {}
+        if any(
+            a.get("activity_type") == "action_already_requested"
+            and (a.get("details") or {}).get("run_id") == run_id
+            and (a.get("details") or {}).get("action_type") == action_type
+            and (a.get("details") or {}).get("target") == target
+            for a in case.get("activities") or []
+        ):
+            return
+        _add_activity(
+            case_id,
+            "action_already_requested",
+            f"{title}: {held['vendor']} reports it already {held['state']}",
+            details,
+        )
+    except Exception:  # noqa: BLE001 — nothing was filed either way
+        logger.exception("could not note %s on case %s", title, case_id)
+
+
+# True when an earlier ask already covers this one, a run's or a person's: a
+# pending ask now lists this case too, and an approved or executed one is noted
+# here. A rejected or failed one is not an answer to this run's evidence, so it is
+# asked again; nor is an executed one undone since (a released host, an enabled user).
+def _already_asked(
+    service: ApprovalService, match: Any, case_id: str, run_id: str, title: str
+) -> bool:
+    if match.status == "pending":
+        joined = service.add_proposal_case(match.action_id, case_id)
+        if joined is None:  # decided in between: look again
+            match = service.get_action(match.action_id) or match
+        else:
+            first = proposal_case_ids(joined.parameters)[0]
+            _note_shared(
+                case_id,
+                f"{title} already requested on {first}",
+                {"action_id": match.action_id, "run_id": run_id, "case_id": first},
+            )
+            return True
+    from core.response.proposal_targets import undone
+
+    if match.status == "executed" and undone(match.action_type, match.execution_result):
+        return False
+    if match.status in ("approved", "executed"):
+        when = (match.executed_at or match.approved_at or "")[:10]
+        _note_shared(
+            case_id,
+            f"{title} already {match.status}" + (f" on {when}" if when else ""),
+            {"action_id": match.action_id, "run_id": run_id, "status": match.status},
+        )
+        return True
+    return False
+
+
+# Once per run and action: a re-sent terminal finds the same ask and says nothing new.
+def _note_shared(case_id: str, description: str, details: Dict[str, Any]) -> None:
+    from core.storage.database_data_service import DatabaseDataService
+
+    try:
+        case = DatabaseDataService().get_case(case_id) or {}
+        if any(
+            a.get("activity_type") == "action_already_requested"
+            and (a.get("details") or {}).get("run_id") == details["run_id"]
+            and (a.get("details") or {}).get("action_id") == details["action_id"]
+            for a in case.get("activities") or []
+        ):
+            return
+        _add_activity(case_id, "action_already_requested", description, details)
+    except Exception:  # noqa: BLE001 — the ask stands either way
+        logger.exception("could not note %r on case %s", description, case_id)
+
+
+# Once per run and index, so a re-sent terminal says nothing new. Neither the
+# target nor any text from it is copied: the case reads an activity as fact, and
+# the run's conclusion already holds what was asked.
+def _record_rejection(
+    case_id: str, run_id: str, index: int, raw: Any, code: str, kind: str
+) -> None:
+    from core.response.proposal_targets import ACTION_PHRASES, REASON_SENTENCES
+    from core.storage.database_data_service import DatabaseDataService
+
+    action_type = raw.get("action_type") if isinstance(raw, dict) else None
+    if not isinstance(action_type, str) or action_type not in ACTION_PHRASES:
+        action_type = None
+    try:
+        case = DatabaseDataService().get_case(case_id) or {}
+        if any(
+            a.get("activity_type") == "proposal_rejected"
+            and (a.get("details") or {}).get("run_id") == run_id
+            and (a.get("details") or {}).get("index") == index
+            for a in case.get("activities") or []
+        ):
+            return
+        asked = ACTION_PHRASES.get(action_type or "", "propose an action")
+        _add_activity(
+            case_id,
+            "proposal_rejected",
+            f"The run asked to {asked} and nothing was filed: {REASON_SENTENCES[code]}",
+            {
+                "run_id": run_id,
+                "index": index,
+                "action_type": action_type,
+                "reason_code": code,
+                "target_kind": kind,
+            },
+        )
+    except Exception:  # noqa: BLE001 — the run ended either way
+        logger.exception("could not record a refused proposal of %s", run_id)
+
+
+# Once per run: a re-sent terminal finds the same approvals, and the case already
+# says they were proposed.
+def _record_proposals(case_id: str, run_id: str, action_ids: List[str]) -> None:
+    from core.storage.database_data_service import DatabaseDataService
+
+    try:
+        case = DatabaseDataService().get_case(case_id) or {}
+        if any(
+            a.get("activity_type") == "actions_proposed"
+            and (a.get("details") or {}).get("run_id") == run_id
+            for a in case.get("activities") or []
+        ):
+            return
+        count = len(action_ids)
+        _add_activity(
+            case_id,
+            "actions_proposed",
+            f"Run {run_id} recommended {count} action{'' if count == 1 else 's'}",
+            {"run_id": run_id, "action_ids": action_ids},
+        )
+    except Exception:  # noqa: BLE001 — the approvals are filed either way
+        logger.exception(
+            "could not record the proposals of %s on case %s", run_id, case_id
+        )
+
+
+TITLE_MAX = 200
+
+
+# The case is titled once, from its first alert, so after the run it still reads
+# like that alert. A title a person has edited is never replaced, and a closed
+# case keeps the title it was closed under.
+def _retitle_case(case_id: str, run_id: str, title: Optional[str]) -> None:
+    from core.cases.agent_closure import service_session
+    from core.storage.database_data_service import DatabaseDataService
+    from core.storage.models import Case
+
+    new = " ".join((title or "").split())[:TITLE_MAX]
+    if not new:
+        return
+    try:
+        # The case row stays locked from the read to the write, so a person's
+        # edit made meanwhile is waited for and then seen, never overwritten.
+        with service_session() as session:
+            case = session.get(Case, case_id, with_for_update=True)
+            if case is None or str(case.status or "").lower() == "closed":
+                return
+            old = str(case.title or "")
+            if new == old:
+                return
+            activities = list(case.activities or [])
+            if any(a.get("activity_type") == TITLE_EDITED for a in activities):
+                return
+            # The title and its activity in one write, so the write is not taken
+            # for a person's edit.
+            activities.append(
+                {
+                    "timestamp": utcnow().isoformat() + "Z",
+                    "activity_type": "agent_run_retitled",
+                    "description": f"Retitled by the investigation: {old} \u2192 {new}",
+                    "details": {"run_id": run_id, "from": old, "to": new},
+                    **activity_actor(session=session),
+                }
+            )
+            if not DatabaseDataService().update_case(
+                case_id, session=session, title=new, activities=activities
+            ):
+                logger.error("could not retitle case %s", case_id)
+    except Exception:  # noqa: BLE001 — the run ended either way
+        logger.exception("could not apply the title of %s to case %s", run_id, case_id)
+
+
+# The verdicts that close a case where the run may act: (category, false-positive
+# cause, step label, what the activity calls the close). A dismissal closes it as a
+# false positive, the alert not the attack it looked like; ``benign`` was real,
+# authorised activity, so ``expected``, while ``false_positive`` names no cause.
+# A blocked attempt was a real attack that failed: resolved, with no cause.
+CLOSES: Dict[str, Tuple[ClosureCategory, Optional[FalsePositiveCause], str, str]] = {
+    "benign": (
+        ClosureCategory.FALSE_POSITIVE,
+        FalsePositiveCause.EXPECTED,
+        DISMISSAL,
+        "Closed as expected activity: the investigation concluded benign",
+    ),
+    "false_positive": (
+        ClosureCategory.FALSE_POSITIVE,
+        None,
+        DISMISSAL,
+        "Closed as a false positive: the investigation concluded false_positive",
+    ),
+    "blocked_attempt": (
+        ClosureCategory.RESOLVED,
+        None,
+        BLOCKED_ATTEMPT,
+        "Closed as resolved: the investigation verified a blocked attempt",
+    ),
+}
+
+
+def _outstanding_response(case_id: str) -> Optional[str]:
+    """Why response work is left on the case: a pending ask or an approved action
+    not yet carried out, the run's own just-filed proposals included. Read only."""
+    from core.cases.agent_closure import service_session
+    from core.response.approval_service import (
+        ActionStatus,
+        _row_to_pending,
+        on_case,
+    )
+    from core.storage.models import ApprovalAction
+
+    with service_session() as session:
+        rows = session.query(ApprovalAction).filter(
+            ApprovalAction.status.in_(
+                (ActionStatus.PENDING.value, ActionStatus.APPROVED.value)
+            )
+        )
+        actions = on_case([_row_to_pending(row) for row in rows], case_id)
+    if not actions:
+        return None
+    pending = sum(a.status == ActionStatus.PENDING.value for a in actions)
+    approved = len(actions) - pending
+    said = [
+        f"{n} {noun}{'' if n == 1 else 's'}{tail}"
+        for n, noun, tail in (
+            (pending, "pending ask", ""),
+            (approved, "approved action", " not yet carried out"),
+        )
+        if n
+    ]
+    return f"response work remains on the case: {' and '.join(said)}"
+
+
+def _already_closed(case_id: str) -> bool:
+    """True when the case is gone or closed; False when it can't be read, so
+    the close path decides with its own read."""
+    from core.cases.agent_closure import service_session
+    from core.storage.models import Case
+
+    try:
+        with service_session() as session:
+            status = session.query(Case.status).filter(Case.case_id == case_id).scalar()
+    except Exception:  # noqa: BLE001 — the close path reads it again
+        logger.exception("could not read the status of case %s", case_id)
+        return False
+    return status is None or status == "closed"
+
+
+def _case_priority(case_id: str) -> Optional[str]:
+    """The case's stored priority. Raises when unread: close_held holds the close."""
+    from core.cases.agent_closure import service_session
+    from core.storage.models import Case
+
+    with service_session() as session:
+        return session.query(Case.priority).filter(Case.case_id == case_id).scalar()
+
+
+def _close_dismissed(case_id: str, run_id: str, update: TerminalUpdate) -> None:
+    from core.cases.agent_closure import service_session
+    from core.cases.case_workflow_service import CaseWorkflowService
+    from core.response.ceiling import (
+        BarHeld,
+        CapHeld,
+        close_held,
+        finding_keys,
+        read_ceiling,
+        record_hold,
+        workflow_bar,
+        workflow_of,
+    )
+    from core.response.step_confidence import quote, safe_score
+    from core.storage.models import Case
+
+    disposition = (update.disposition or "").strip().lower()
+    if disposition not in CLOSES:
+        return
+    category, cause, step, closed_text = CLOSES[disposition]
+    # close_case overwrites a standing false_positive close, an analyst's
+    # included, so a case closed already, by anyone, is left as it is, and
+    # with nothing said about leaving it open.
+    if _already_closed(case_id):
+        return
+    # Scored whatever the tier (#5275); the workflow's bar reads it last (#5276).
+    step_score = safe_score(step, case_id, update.standing())
+    quoted = quote(step_score)
+    held: Any = None
+    # A blocked attempt says no response remains; work left on the case, or
+    # proposed by this run, says otherwise. The asks themselves stand untouched.
+    if category is ClosureCategory.RESOLVED:
+        if update.proposed_actions:
+            held = "the run proposed a response, so one remains"
+        else:
+            try:
+                held = _outstanding_response(case_id)
+            except Exception:  # noqa: BLE001 — unread, the claim is unchecked
+                logger.exception("could not read the response work on case %s", case_id)
+                held = "the response work on the case could not be read"
+    # Closing is a reversible act; under Assist a person decides.
+    held = held or close_held(
+        run_id,
+        lambda: finding_keys(case_id=case_id),
+        (step_score or {}).get("value"),
+        # The case's priority at the moment of the close (#5770).
+        priority=lambda: _case_priority(case_id),
+    )
+    if isinstance(held, CapHeld):
+        _store_step_score(
+            run_id,
+            step_score,
+            {
+                "check": "held_by_cap",
+                "reason": held,
+                "cap": held.cap,
+                "priority": held.priority,
+            },
+        )
+        record_hold(held, step, case_id, run_id)
+    elif isinstance(held, BarHeld):
+        _store_step_score(
+            run_id,
+            step_score,
+            {"check": "held_by_bar", "reason": held, "bar": held.bar},
+        )
+        record_hold(held, step, case_id, run_id)
+    elif held:
+        _store_step_score(run_id, step_score, {"check": "held", "reason": held})
+    if held:
+        _add_activity(
+            case_id,
+            "agent_run_left_open",
+            f"Left open for a person: the investigation concluded {disposition}, "
+            f"and {held}",
+            {
+                "run_id": run_id,
+                "disposition": disposition,
+                "closure_category": category.value,
+                "reason": held,
+                "step_score": quoted,
+            },
+        )
+        return
+    # The bar the close passed, if any, beside the score on the run row.
+    try:
+        passed = workflow_bar(read_ceiling(), workflow_of(run_id))
+    except Exception:  # noqa: BLE001 — close_held read it a moment ago
+        passed = None
+    try:
+        with service_session() as session:
+            case = session.query(Case).filter(Case.case_id == case_id).first()
+            # Checked again on the session that closes: it may have closed since.
+            if case is None or case.status == "closed":
+                return
+            # A cause only where the disposition names one; omitted, it stores null.
+            CaseWorkflowService().close_case(
+                session,
+                case_id,
+                closure_category=category,
+                closed_by=run_id,
+                closure_notes=update.summary or None,
+                by_model=True,
+                step_score=quoted,
+                **({"false_positive_cause": cause.value} if cause else {}),
+            )
+        _store_step_score(run_id, step_score, {"check": "closed", "bar": passed})
+        _add_activity(
+            case_id,
+            "agent_run_closed",
+            closed_text,
+            {
+                "run_id": run_id,
+                "disposition": disposition,
+                "closure_category": category.value,
+                "false_positive_cause": cause.value if cause else None,
+                "step_score": quoted,
+            },
+        )
+    except Exception:  # noqa: BLE001 — the run ended either way
+        logger.exception(
+            "could not close case %s on the disposition of %s", case_id, run_id
+        )
+
+
+# The close's score and what the close check did, once on the run's row. A
+# score that could not be worked out is stored as null beside the check.
+def _store_step_score(
+    run_id: str, step_score: Optional[Dict[str, Any]], check: Dict[str, Any]
+) -> None:
+    try:
+        WorkflowRunService().set_step_score(
+            run_id, {**(step_score or {"value": None, "unscored": True}), **check}
+        )
+    except Exception:  # noqa: BLE001 — the close stands either way
+        logger.exception("could not store the step score of %s", run_id)
+
+
+# The Vigil case a handoff opens (see handoff_cases), so the run page can name it too.
+def _handoff_case_id(source_run_id: str, handoff: TerminalHandoff) -> str:
+    return handoff_case_id(source_run_id, handoff.case_id)
+
+
+def _case_exists(data: Any, case_id: str) -> bool:
+    try:
+        return bool(data.get_case(case_id))
+    except Exception:  # noqa: BLE001 — a lookup that failed is not a case that exists
+        logger.exception("could not check whether %s is already open", case_id)
+        return False
+
+
+# A hunt with no case of its own (one that started before every run got a case) opens
+# the one that receives its handoff. The agent layer holds no case table, so the document travels and this
+# side files it.
+#
+# Idempotent per handoff, and on its own account rather than the root-cause run's: a
+# handoff that tees up no backward run still arrives twice, and the second arrival
+# must find the case the first opened.
+def _open_case(run_id: str, handoff: TerminalHandoff) -> Optional[str]:
+    from core.cases.case_sla_service import case_title, open_case
+    from core.storage.database_data_service import DatabaseDataService
+
+    case_id = _handoff_case_id(run_id, handoff)
+    data = DatabaseDataService()
+    if _case_exists(data, case_id):
+        return case_id
+
+    try:
+        opened = open_case(
+            data,
+            title=case_title(handoff.title),
+            finding_ids=[],
+            priority="high",
+            description=f"{handoff.markdown}\n\n_Handed off by run {run_id}._\n",
+            case_id=case_id,
+        )
+    except Exception:  # noqa: BLE001 — the run ended either way
+        logger.exception("could not open %s handed off by %s", handoff.case_id, run_id)
+        return None
+
+    opened_id = (opened or {}).get("case_id", "")
+    if opened_id:
+        # Once only: the second arrival returned above.
+        _record_handoff(opened_id, run_id, handoff)
+        return opened_id
+
+    # Nothing came back after the lookup said there was no such case: the concurrent
+    # arrival lost on the primary key, which is the race working rather than failing.
+    # The case is open either way, so it is still what the root-cause run files onto.
+    return case_id if _case_exists(data, case_id) else None
+
+
+def _source_is_hunt(run_id: str) -> bool:
+    """True only when ``run_id``'s ledger opened as run_kind 'hunt' — the one kind
+    whose handoff tees up a backward root-cause run. An RCA's own ledger opened as
+    'root_cause' and returns False, so a root cause never spawns another.
+
+    Read off the ledger rather than resolved through the run's workflow row, because
+    the worker that pushes a handoff early decides to do so from this same value.
+    Going through the row asks a different question and can get a different answer:
+    a hunt started from file paths is filed under its loop ('hunt') rather than its
+    definition ('threat-hunt'), so the definition lookup finds nothing and the run
+    reads as not-a-hunt while the worker pushes its handoffs anyway.
+    """
+    from core.workflows.run_resume import run_kind_of
+    from core.workflows.workflows_service import HUNT_RUN_KIND
+
+    try:
+        return run_kind_of(run_id) == HUNT_RUN_KIND
+    except Exception:  # noqa: BLE001 — an unreadable ledger just means no RCA
+        logger.exception("could not read the run kind of %s", run_id)
+        return False
+
+
+# The join key tying a backward root-cause run to the handoff it traces back from.
+# One spelling, since both the dedup check and the enqueue key off it.
+def _triggered_by(source_run_id: str, handoff: TerminalHandoff) -> str:
+    return f"handoff:{source_run_id}:{handoff.case_id}"
+
+
+# A run row that exists but never ran. execute_workflow persists the row before it
+# enqueues, and finalises it as failed when the queue refuses -- so a row alone does
+# not mean a root-cause run happened, and counting one would retire the terminal's
+# retry for the one outage the retry is there for.
+DEAD_RUN_STATUSES = frozenset({"failed", "cancelled"})
+
+
+# Whether the backward run for this handoff was already teed up, keyed by the
+# handoff it traces back from. The RCA's own gate and nothing else's: the case a
+# handoff opens is keyed on the handoff (_handoff_case_id), so a second arrival is
+# already a no-op there without asking this. Fail-open: a missed dedup is a second
+# root-cause run, better than none at all.
+def _rca_exists(
+    source_run_id: str, handoff: TerminalHandoff, run_service: WorkflowRunService
+) -> bool:
+    try:
+        run = run_service.find_run_by_trigger(_triggered_by(source_run_id, handoff))
+    except Exception:  # noqa: BLE001 — a missed dedup is better than no RCA
+        logger.exception("could not check for an existing root-cause run")
+        return False
+    if not run:
+        return False
+    return run.get("status") not in DEAD_RUN_STATUSES
+
+
+# A proven hunt hands off; the RCA that traces how it started is teed up here rather
+# than left for someone to remember. The finding rides in context. There is no
+# hypothesis to approve. _process_handoff has already guarded on _rca_exists, so
+# this is the sole tee-up.
+def _start_root_cause(
+    source_run_id: str,
+    handoff: TerminalHandoff,
+    case_id: Optional[str],
+) -> None:
+    params = {
+        "context": _rca_context(handoff),
+        # Files the RCA's report back onto the case the handoff was written to.
+        "case_id": case_id,
+    }
+    try:
+        result = asyncio.run(
+            _enqueue_root_cause(
+                params,
+                _triggered_by(source_run_id, handoff),
+                source_run_id=source_run_id,
+            )
+        )
+    except Exception:  # noqa: BLE001 — the case it opened is the deliverable
+        logger.exception(
+            "could not tee up a root-cause run for handoff %s of %s",
+            handoff.case_id,
+            source_run_id,
+        )
+        return
+    # Read rather than assumed: execute_workflow refuses by returning, not by
+    # raising, so nothing above catches a queue outage or a refused definition. The
+    # row it left behind is finalised as failed, which _rca_exists does not count,
+    # so the terminal that re-carries this handoff will try again.
+    if not result.get("success"):
+        logger.error(
+            "root-cause run for handoff %s of %s was not queued: %s",
+            handoff.case_id,
+            source_run_id,
+            result.get("error"),
+        )
+
+
+async def _enqueue_root_cause(
+    params: Dict[str, Any], triggered_by: str, source_run_id: str
+) -> Dict[str, Any]:
+    from core.agents.queue import close_run_queue
+    from core.workflows.workflows_service import WorkflowsService
+
+    try:
+        return await WorkflowsService().execute_workflow(
+            "root-cause-analysis",
+            params,
+            triggered_by=triggered_by,
+            # The join key is not a person. Without this the run event and the
+            # approval an operator is asked to answer both name the escalation's
+            # hash where every other run names api, watchdog or a username.
+            actor="handoff",
+            origin_kind="parent",
+            origin_id=source_run_id,
+        )
+    finally:
+        # asyncio.run closes the loop this ran on, and _run_queue caches one Queue
+        # per loop. Without this the Queue's Redis connection is dropped unclosed,
+        # once per handoff.
+        await close_run_queue()
+
+
+# What a confirmed finding is worth carrying into the backward run's brief. The
+# handoff's markdown is the whole rendered case file, and renderCaseFile inlines
+# every linked record's payload as pretty-printed JSON -- unbounded by anything on
+# either side. It goes into trigger_context as jsonb and verbatim into the run's
+# target context, so with no ceiling one escalation's evidence trail can be the
+# whole of what the lead reads on turn 0. The head is the part that carries the
+# claim and its verdict; the trail below it is what the run is about to re-derive
+# for itself anyway.
+_RCA_FINDING_CHARS = 8000
+
+
+def _rca_finding(handoff: TerminalHandoff) -> str:
+    finding = handoff.markdown.strip() or handoff.title
+    if len(finding) <= _RCA_FINDING_CHARS:
+        return finding
+    # No id named: handoff.case_id is the agent's own, not the Vigil case anyone
+    # could open. The IR case this run reports onto holds the file in full.
+    return (
+        f"{finding[:_RCA_FINDING_CHARS].rstrip()}\n\n"
+        f"[truncated here: {len(finding) - _RCA_FINDING_CHARS} more characters of the "
+        "case file, which the IR case this run reports onto carries in full]"
+    )
+
+
+def _rca_context(handoff: TerminalHandoff) -> str:
+    finding = _rca_finding(handoff)
+    return (
+        "This run follows a CONFIRMED compromise handed to incident response. The "
+        "confirmed finding:\n\n"
+        f"{finding}\n\n"
+        "The run traces backward from it to where it began."
+    )
+
+
+# Whether the case already carries this activity for this handoff. A handoff arrives
+# pushed and again on the terminal, and on a hunt's own case there is no new case
+# whose existence says it was already filed.
+def _filed(
+    case_id: str, activity_type: str, run_id: str, handoff: TerminalHandoff
+) -> bool:
+    from core.storage.database_data_service import DatabaseDataService
+
+    case = DatabaseDataService().get_case(case_id) or {}
+    return any(
+        (a.get("details") or {}).get("handoff_id") == handoff.case_id
+        and (a.get("details") or {}).get("run_id") == run_id
+        for a in case.get("activities") or []
+        if a.get("activity_type") == activity_type
+    )
+
+
+# Once per handoff.
+def _record_handoff(case_id: str, run_id: str, handoff: TerminalHandoff) -> None:
+    try:
+        if _filed(case_id, "agent_run_handoff", run_id, handoff):
+            return
+        _add_activity(
+            case_id,
+            "agent_run_handoff",
+            f"Handed off to incident response: {handoff.title}",
+            {"run_id": run_id, "handoff_id": handoff.case_id},
+        )
+    except Exception:  # noqa: BLE001 — the handoff is filed either way
+        logger.exception("could not record the handoff of %s on %s", run_id, case_id)
+
+
+# What the case says when a handoff's root-cause run was not started. Only
+# telemetry_search needs an integration, so the words name a SIEM rather than a
+# capability id. The retry is the start path every run has: the Run dialog on
+# Workflows, with this case's id.
+ROOT_CAUSE_NOT_STARTED = (
+    "Root cause was not started: it needs a SIEM to search, and none is connected. "
+    "Connect one, then run Root cause analysis on this case from Workflows."
+)
+
+
+# Once per handoff, like the handoff itself: the terminal re-carries it, finds no
+# root-cause run (none was started) and asks again.
+def _record_root_cause_not_started(
+    case_id: Optional[str], run_id: str, handoff: TerminalHandoff, unbound: List[str]
+) -> None:
+    if not case_id:
+        logger.warning(
+            "root-cause run for handoff %s of %s not started (unbound: %s), and "
+            "there is no case to say so on",
+            handoff.case_id,
+            run_id,
+            ", ".join(unbound),
+        )
+        return
+    try:
+        if _filed(case_id, "agent_run_root_cause_not_started", run_id, handoff):
+            return
+        _add_activity(
+            case_id,
+            "agent_run_root_cause_not_started",
+            ROOT_CAUSE_NOT_STARTED,
+            {"run_id": run_id, "handoff_id": handoff.case_id, "unbound": unbound},
+        )
+    except Exception:  # noqa: BLE001 — the handoff is filed either way
+        logger.exception(
+            "could not record on %s why %s's root cause was not started",
+            case_id,
+            run_id,
+        )
+
+
+# What the analyst reads under a checkpoint's question. Never the class name or a
+# threshold: those are config, not an explanation.
+_CHECKPOINT_REASONS = {
+    "hypothesis_approval": "Vigil wants your go-ahead on the explanations it will test.",
+    "verdict_review": "Vigil wants your review before the hunt settles on a verdict.",
+    "scope_extension": "Vigil wants your go-ahead to look beyond the scope you set.",
+    "budget_anomaly": "Vigil's hunt lead is asking a person to look at this run.",
+}
+
+
+# A run parked on a checkpoint, as a question in the approvals inbox. Only the
+# compose path raised these before, so a hunt parked where nobody could see it.
+@router.post("/{run_id}/checkpoints", status_code=204)
+def record_checkpoint(
+    run_id: str,
+    raised: CheckpointRaised,
+    authorization: Optional[str] = Header(default=None),
+    x_vigil_run_principal: Optional[str] = Header(
+        default=None, alias="X-Vigil-Run-Principal"
+    ),
+    approvals: ApprovalService = Depends(provide_approvals),
+) -> None:
+    authorise_run(
+        "run checkpoint", run_id, x_vigil_run_principal, authorization=authorization
+    )
+
+    # A tool call's question carries its arguments, which the card shows whole from
+    # the parameters, so the title only names the tool rather than cutting them.
+    tool = (raised.context or {}).get("tool")
+    tool = tool if isinstance(tool, str) else ""
+    # Idempotent per checkpoint inside raise_for_checkpoint, because a parked run
+    # is announced on every sweep and would otherwise queue the question each time.
+    raise_for_checkpoint(
+        run_id=run_id,
+        checkpoint_id=raised.checkpoint_id,
+        title=(
+            f"Approve {tool}"
+            if tool
+            else raised.question[:120] or raised.checkpoint_class
+        ),
+        description=raised.question,
+        reason=_CHECKPOINT_REASONS.get(
+            raised.checkpoint_class, "The run is waiting on your answer."
+        ),
+        parameters={
+            "checkpoint_class": raised.checkpoint_class,
+            "run_kind": raised.run_kind,
+            **(raised.context or {}),
+        },
+        approvals=approvals,
+    )
+
+
+# The approvals table is the inbox. An analyst answers there, the agent layer
+# reads the answer here, and that layer alone writes it onto the ledger.
+@router.get("/{run_id}/decisions", response_model=Decisions)
+def list_decisions(
+    run_id: str,
+    authorization: Optional[str] = Header(default=None),
+    x_vigil_run_principal: Optional[str] = Header(
+        default=None, alias="X-Vigil-Run-Principal"
+    ),
+    approvals: ApprovalService = Depends(provide_approvals),
+) -> Decisions:
+    from core.response.approval_service import ActionStatus
+
+    authorise_run(
+        "run decisions", run_id, x_vigil_run_principal, authorization=authorization
+    )
+
+    decided: List[Decision] = []
+    for status, answer in (
+        (ActionStatus.APPROVED, "approve"),
+        (ActionStatus.REJECTED, "reject"),
+    ):
+        for action in approvals.list_actions(status=status, workflow_run_id=run_id):
+            checkpoint = (action.parameters or {}).get("checkpoint_id")
+            if not checkpoint:
+                continue
+            decided.append(
+                Decision(
+                    checkpoint_id=str(checkpoint),
+                    actor=action.approved_by or "analyst",
+                    answer=answer,
+                    text=action.rejection_reason or "",
+                    resolved_at=action.approved_at or _iso_utc(utcnow()),
+                )
+            )
+    return Decisions(decisions=decided)
+
+
+# Named by the checkpoint the agent layer raised, so the decision travels back
+# addressed to the step that is waiting and to no other.
+def _raise_approval(
+    run_id: str, update: PhaseUpdate, approvals: ApprovalService
+) -> None:
+    question = update.question or f"Approve {update.name}"
+    # The title is the row's one line. A call's arguments go in the description,
+    # where they can wrap, rather than stretching the line with the payload.
+    title = f"Approve {update.tool}" if update.tool else question
+    parameters: Dict[str, Any] = {"phase_id": update.phase_id, "agent_id": update.agent}
+    if update.tool:
+        parameters["tool"] = update.tool
+    if update.args is not None:
+        parameters["args"] = update.args
+    reason = (
+        "The call changes the estate and waits for approval"
+        if update.tool
+        else "The playbook marks this phase approval_required"
+    )
+    raise_for_checkpoint(
+        run_id=run_id,
+        checkpoint_id=str(update.checkpoint_id),
+        title=title[:120],
+        description=question,
+        reason=reason,
+        parameters=parameters,
+        phase_id=update.phase_id,
+        approvals=approvals,
+    )

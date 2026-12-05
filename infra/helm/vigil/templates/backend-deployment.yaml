@@ -1,0 +1,161 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "vigil.backend.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "vigil.componentLabels" (dict "context" . "component" "backend") | nindent 4 }}
+spec:
+  # Always set, the autoscaler's minimum under one: the upgrade hook scales
+  # every workload to 0, and Helm only scales back what the manifest names.
+  replicas: {{ ternary .Values.backend.autoscaling.minReplicas .Values.backend.replicaCount .Values.backend.autoscaling.enabled }}
+  selector:
+    matchLabels:
+      {{- include "vigil.componentSelectorLabels" (dict "context" . "component" "backend") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "vigil.componentLabels" (dict "context" . "component" "backend") | nindent 8 }}
+        {{- with .Values.backend.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- if .Values.mcpRunner.enabled }}
+        {{- /* The set value, not the rendered Secret: a generated token is drawn
+               again on every include. */}}
+        checksum/mcp-runner-token: {{ .Values.secrets.mcpRunnerToken | default "" | sha256sum }}
+        {{- end }}
+        {{- if .Values.agentShell.enabled }}
+        checksum/agent-shell-token: {{ .Values.secrets.agentShellToken | default "" | sha256sum }}
+        {{- end }}
+        {{- with .Values.backend.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "vigil.serviceAccountName" . }}
+      {{- include "vigil.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: backend
+          image: {{ include "vigil.image" (dict "context" . "component" "backend") | quote }}
+          imagePullPolicy: {{ include "vigil.imagePullPolicy" (dict "context" . "component" "backend") }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.backend.service.port }}
+              protocol: TCP
+          envFrom:
+            {{- include "vigil.envFrom" . | nindent 12 }}
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "vigil.postgres.appPasswordSecret" . }}
+                  key: {{ include "vigil.postgres.appPasswordSecretKey" . }}
+            {{- include "vigil.env" . | nindent 12 }}
+            # Medic's master switch, read by the backend too so Off never shows
+            # as Down (C8). Rendered whether or not Medic is.
+            - name: VIGIL_MEDIC_ENABLED
+              value: {{ ternary "true" "false" (eq ((.Values.medic).enabled | toString) "true") | quote }}
+            {{- if eq ((.Values.medic).enabled | toString) "true" }}
+            # The status poll (C5 §5.3, V2-8): through the gateway's inbound
+            # listener, with the key Medic checks. Never a direct path to Medic.
+            - name: VIGIL_MEDIC_API_URL
+              value: {{ printf "http://%s-in:%s" (include "vigil.medicGateway.fullname" .) (include "vigil.medicGateway.inPort" .) | quote }}
+            {{- include "vigil.medic.apiKeyEnv" . | nindent 12 }}
+            {{- end }}
+            {{- include "vigil.stateEnv" . | nindent 12 }}
+            {{- include "vigil.caBundleEnv" . | nindent 12 }}
+            {{- include "vigil.mcpRunnerEnv" . | nindent 12 }}
+            {{- if .Values.agentShell.enabled }}
+            # read_case_shell's sidecar; unset, the tool leaves the catalogue.
+            - name: SHELL_URL
+              value: {{ printf "http://%s:6992" (include "vigil.agentShell.fullname" .) | quote }}
+            # Optional: an existingSecret without the key leaves only the shell
+            # unready, and read_case_shell unavailable, not the backend.
+            - name: SHELL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "vigil.agentShell.tokenSecret" . }}
+                  key: SHELL_TOKEN
+                  optional: true
+            {{- end }}
+            {{- range $k, $v := .Values.backend.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+            {{- with .Values.backend.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # Gate liveness/readiness on a slow first boot. Startup work (MCP
+          # server connection retries, model-registry warmup) can push the
+          # first successful /api/health past the liveness initialDelaySeconds
+          # and trip a kill-restart loop before the app ever serves. While this
+          # probe is in progress the kubelet suppresses liveness AND readiness;
+          # once it passes, they take over. Allows up to
+          # failureThreshold * periodSeconds = 300s for first serve.
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          # Liveness stays on /api/health (200 while the process is up): Postgres
+          # being down must not restart the pod.
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # Readiness answers 503 while storage is degraded, so the pod leaves
+          # rotation without being restarted.
+          readinessProbe:
+            httpGet:
+              path: /api/health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.backend.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            {{- include "vigil.stateVolumeMount" . | nindent 12 }}
+            {{- include "vigil.caBundleVolumeMount" . | nindent 12 }}
+            {{- include "vigil.detectionRulesVolumeMount" (dict "context" .) | nindent 12 }}
+            {{- if eq ((.Values.medic).enabled | toString) "true" }}
+            {{- include "vigil.medic.apiKeyMount" . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.backend.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        {{- include "vigil.stateVolume" . | nindent 8 }}
+        {{- include "vigil.caBundleVolume" . | nindent 8 }}
+        {{- include "vigil.detectionRulesVolume" . | nindent 8 }}
+        {{- if eq ((.Values.medic).enabled | toString) "true" }}
+        {{- include "vigil.medic.apiKeyVolume" (dict "context" . "optional" true) | nindent 8 }}
+        {{- end }}
+        {{- with .Values.backend.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.backend.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.backend.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.backend.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

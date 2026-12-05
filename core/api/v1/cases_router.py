@@ -1,0 +1,1478 @@
+"""Cases — versioned contract surface (``/api/v1/cases``).
+
+The case record and its lifecycle: list, get, create, update, close, merge,
+search, the case summary, finding links, evidence (chain of custody), and IOCs.
+These are the durable record an external caller or the platform reads and
+writes.
+
+Everything console-flavoured or unsettled stays on the unversioned router in
+``services/api/routers/cases.py`` at ``/api/cases``: comments, watchers, tasks,
+activities, resolution steps, SLA, escalation, relationships, per-case report
+generation, and the destructive ``DELETE /all`` and ``DELETE /{id}`` wipes.
+
+Request schemas for the contract routes are defined here (they are part of the
+contract); the console router does not use them.
+"""
+
+import logging
+from dataclasses import asdict
+from datetime import datetime
+from typing import Dict, List, Literal, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from core.audit import outside, trail
+from core.auth.current_user import get_current_user
+from core.auth.permissions import deny_unless, may_read_case, permission_gate
+from core.cases import (
+    case_journal_service,
+    case_readers,
+    case_records_service,
+    case_trail,
+)
+from core.cases.agent_closure import title_edited_activities
+from core.cases.assignee import (
+    owner_states,
+    require_current_owner,
+    require_owner_reads,
+    resolve_assignee,
+    with_owner_state,
+)
+from core.cases.case_evidence_service import CaseEvidenceService
+from core.cases.case_handoff import (
+    assignee_needs_assign,
+    claim_case,
+)
+from core.cases.case_handoff import move_case as move_case_row
+from core.cases.case_handoff import (
+    newly_set_owner,
+    note_owner,
+    require_case_owner_on_team,
+    require_owner_can_write,
+)
+from core.cases.case_ioc_service import CaseIOCService
+from core.cases.case_sla_service import open_case
+from core.cases.case_state import detail_fields, run_ids
+from core.cases.case_status import (
+    CLOSED,
+    CaseStatus,
+    record_status_change,
+    status_change,
+)
+from core.cases.closure import PERSON_CHANNELS, ClosureCategory, FalsePositiveCause
+from core.cases.combined_state import queue_item
+from core.cases.linked_entities import finding_entities
+from core.deps import provide_workflows
+from core.detections.inventory import catalog
+from core.findings.arrival_counts import range_window
+from core.findings.source_evidence import stored_rule_guide
+from core.findings.source_link import resolve_source_link
+from core.integrations.elastic.ingestion import ElasticIngestion, elastic_alert_status
+from core.memory.entity_keys import finding_entity_keys
+from core.reporting.recheck_review import case_recheck
+from core.response.approval_service import needs_you_case_ids
+from core.routing import Auth, OptionalUnitOfWorkSession, RouterMeta, UnitOfWorkSession
+from core.storage.case_repository import PAGE_LIMIT, CaseRepository, first_finding_id
+from core.storage.database_data_service import DatabaseDataService
+from core.storage.models import Case, CaseClosureInfo, Finding, User, case_findings
+from core.storage.schemas import (
+    CaseClosureInfoSchema,
+    CaseEvidenceSchema,
+    CaseIOCSchema,
+    CaseSchema,
+)
+from core.storage.schemas.case_api import (
+    CaseCloseResponse,
+    CaseConflictResponse,
+    CaseDetailResponse,
+    CaseEvidenceListResponse,
+    CaseFieldConflict,
+    CaseIOCBulkResponse,
+    CaseIOCExportResponse,
+    CaseIOCListResponse,
+    CaseLinkedFinding,
+    CaseListResponse,
+    CaseMergeResponse,
+    CaseOwnersResponse,
+    CaseRulesResponse,
+    CaseSearchResponse,
+    CaseSuccessResponse,
+    CaseSummaryResponse,
+)
+from core.storage.unit_of_work import unit_of_work
+from core.time import utcnow
+from core.workflows.workflows_service import WorkflowsService
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+router.dependencies.append(permission_gate("cases.read"))
+
+_CASES_WRITE = [permission_gate("cases.write")]
+# Versioned, not frozen: the contract snapshot skips x-vigil-beta.
+_BETA = {"openapi_extra": {"x-vigil-beta": True}}
+
+ROUTER_META = RouterMeta(
+    prefix="/api/v1/cases",
+    tags=["cases"],
+    auth=Auth.REQUIRED,
+    legacy_prefixes=("/api/cases",),
+)
+
+data_service = DatabaseDataService()
+
+
+def _sync_actor(session, username: str) -> tuple:
+    """Who this request is. The background task has no request user."""
+    try:
+        return case_trail._actor(session, username)
+    except Exception:
+        logger.exception("could not name who changed case status")
+        return (None, username, None)
+
+
+def _elastic_alert_ids(findings, *, linked: bool) -> list[str]:
+    """Alert ids the sync visits.
+
+    The loop has always read ``metadata.elastic_alert_id``. A stored finding
+    has no metadata column; the id ingest keeps is ``external_id``. That link
+    is followed only when the trail is recording the call, so an install
+    without the trail still syncs only what it synced before.
+    """
+    ids = []
+    for finding in findings:
+        alert_id = (finding.get("metadata") or {}).get("elastic_alert_id")
+        if (
+            not alert_id
+            and linked
+            and finding.get("data_source") == "elastic"
+            and finding.get("external_id")
+        ):
+            alert_id = finding["external_id"]
+        if alert_id:
+            ids.append(str(alert_id))
+    return ids
+
+
+async def _sync_one(svc: ElasticIngestion, alert_id: str, new_status: str) -> None:
+    """Today's sync: the result is an application log line."""
+    try:
+        synced = await svc.update_upstream_alert_status(alert_id, new_status)
+    except Exception as exc:
+        logger.warning("Failed to sync status to elastic alert %s: %s", alert_id, exc)
+        return
+    if synced:
+        logger.info("Synced status '%s' to elastic alert %s", new_status, alert_id)
+    else:
+        logger.warning(
+            "Elastic did not accept status '%s' for alert %s", new_status, alert_id
+        )
+
+
+async def _sync_recorded(
+    svc: ElasticIngestion,
+    case_id: str,
+    alert_id: str,
+    new_status: str,
+    actor: tuple,
+) -> None:
+    """One intent, then the call, then an outcome. No intent means no call."""
+    status = elastic_alert_status(new_status)
+    try:
+        seq = outside.commit_intent(
+            actor,
+            outside.ELASTIC_INTENT,
+            case_id=case_id,
+            elastic_alert_id=alert_id,
+            status=status,
+        )
+    except Exception as exc:
+        logger.warning(
+            "skipping elastic alert %s: intent was not recorded: %s", alert_id, exc
+        )
+        return
+    if seq is None:
+        await _sync_one(svc, alert_id, new_status)
+        return
+    outcome = trail.OUTCOME_FAILED
+    try:
+        code = await svc.push_alert_status(alert_id, new_status)
+    except Exception as exc:
+        logger.warning("Failed to sync status to elastic alert %s: %s", alert_id, exc)
+    else:
+        if code is None:
+            logger.warning(
+                "Elastic did not accept status '%s' for alert %s", new_status, alert_id
+            )
+        else:
+            outcome = outside.http_outcome(code)
+            if outcome == trail.OUTCOME_DONE:
+                logger.info(
+                    "Synced status '%s' to elastic alert %s", new_status, alert_id
+                )
+            else:
+                logger.warning(
+                    "Elastic did not accept status '%s' for alert %s",
+                    new_status,
+                    alert_id,
+                )
+    # The case row committed, with its own trail entry, before this task ran.
+    outside.commit_outcome(
+        actor,
+        outside.ELASTIC_OUTCOME,
+        intent=seq,
+        outcome=outcome,
+        case_id=case_id,
+        elastic_alert_id=alert_id,
+        status=status,
+        local_committed=True,
+    )
+
+
+async def _sync_upstream_status(case_id: str, new_status: str, actor: tuple) -> None:
+    try:
+        findings = data_service.get_findings_by_case(case_id)
+    except Exception as exc:
+        logger.warning("Upstream status sync error for case %s: %s", case_id, exc)
+        return
+    try:
+        record = outside.recording()
+    except Exception as exc:
+        # Can't tell whether the call would be unrecorded, so it is not made.
+        logger.warning("Upstream status sync skipped for case %s: %s", case_id, exc)
+        return
+    alert_ids = _elastic_alert_ids(findings, linked=record)
+    if not alert_ids:
+        return
+    try:
+        svc = ElasticIngestion()
+    except Exception as exc:
+        logger.warning("Upstream status sync error for case %s: %s", case_id, exc)
+        return
+    if not record:
+        for alert_id in alert_ids:
+            await _sync_one(svc, alert_id, new_status)
+        return
+    # A missing Kibana URL returns before any call: no intent for it.
+    try:
+        ready = svc.calls_kibana()
+    except Exception as exc:
+        logger.warning("Upstream status sync error for case %s: %s", case_id, exc)
+        return
+    if not ready:
+        for alert_id in alert_ids:
+            logger.warning(
+                "Elastic did not accept status '%s' for alert %s", new_status, alert_id
+            )
+        return
+    for alert_id in alert_ids:
+        await _sync_recorded(svc, case_id, alert_id, new_status, actor)
+
+
+class CaseCreate(BaseModel):
+    """Case creation request.
+
+    ``restricted`` (or a ``readers`` or ``reader_teams`` list) creates the case
+    restricted in the same insert, so its content is never open. ``readers`` are
+    principal ids; left out, the list is the defaults (you, when you are a person
+    or service account). ``reader_teams`` are team ids whose members read it:
+    naming one is a person's own act and needs users.read; never the default team.
+    """
+
+    title: str
+    description: str = ""
+    finding_ids: List[str]
+    priority: str = "medium"
+    status: CaseStatus = "open"
+    restricted: Optional[bool] = None
+    readers: Optional[List[str]] = None
+    reader_teams: Optional[List[str]] = None
+
+
+class CaseRestrict(BaseModel):
+    """Restrict an open case. ``readers`` (principal ids) is the whole list in one
+    act; left out, it is the owner, the task assignees, and you. ``reader_teams``
+    (team ids) adds teams whose members read it, a person's own act."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    readers: Optional[List[str]] = None
+    reader_teams: Optional[List[str]] = None
+
+
+class CaseReadersChange(BaseModel):
+    """Change a restricted case's readers and reader teams. Removing narrows;
+    adding widens and needs a person acting directly."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    add: List[str] = []
+    remove: List[str] = []
+    add_teams: List[str] = []
+    remove_teams: List[str] = []
+
+
+class CaseExpected(BaseModel):
+    """The values a caller last saw, for the fields it means to change.
+
+    A field left out is not compared. Per field, not ``updated_at``: agents and
+    runs touch a case throughout an investigation, so a whole-row version would
+    refuse every edit made during a run.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+    priority: Optional[str] = None
+    assignee: Optional[str] = None
+
+
+class CaseMove(BaseModel):
+    """Move a case to another team. Beta: the shape may still change.
+
+    ``source_team_id`` is the team the caller showed. No ``expected`` object.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_team_id: str = Field(min_length=1)
+    destination_team_id: str = Field(min_length=1)
+    reason: Optional[str] = None
+    owner: Optional[str] = None
+
+
+class CaseUpdate(BaseModel):
+    """Case update request."""
+
+    title: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[CaseStatus] = None
+    priority: Optional[str] = None
+    notes: Optional[str] = None
+    assignee: Optional[str] = None
+    expected: Optional[CaseExpected] = None
+
+
+class EvidenceAdd(BaseModel):
+    """Add evidence to case."""
+
+    evidence_type: str
+    name: str
+    collected_by: Optional[str] = Field(
+        default=None,
+        description="Ignored: the signed-in user is recorded as the collector.",
+    )
+    description: Optional[str] = None
+    file_path: Optional[str] = None
+    source: Optional[str] = None
+    tags: Optional[List[str]] = None
+
+
+class IOCAdd(BaseModel):
+    """Add IOC to case."""
+
+    ioc_type: str
+    value: str
+    threat_level: Optional[str] = None
+    confidence: Optional[float] = None
+    source: Optional[str] = None
+    tags: Optional[List[str]] = None
+    context: Optional[str] = None
+
+
+class IOCMark(BaseModel):
+    """Mark or clear an indicator as a false positive on this case.
+
+    Named by type and value, not id: an indicator a linked alert names has none.
+    """
+
+    ioc_type: str
+    value: str
+    is_false_positive: bool = True
+
+
+class IOCBulkAdd(BaseModel):
+    """Bulk add IOCs."""
+
+    iocs: List[Dict]
+
+
+class ClosureInfo(BaseModel):
+    """Close case with metadata.
+
+    No ``closed_by`` and no channel: who closed it, and whether that was the
+    console cookie, come from the session. A client-supplied name or kind
+    would let any caller claim an analyst concluded.
+    """
+
+    closure_category: ClosureCategory
+    root_cause: Optional[str] = None
+    lessons_learned: Optional[str] = None
+    recommendations: Optional[str] = None
+    executive_summary: Optional[str] = None
+    false_positive_reason: Optional[str] = None
+    # Stated, including null, stores that on a false-positive close. Omitted
+    # leaves a standing cause. Any other category drops a value in the set.
+    false_positive_cause: Optional[FalsePositiveCause] = None
+    closure_notes: Optional[str] = None
+    # Whether this person opened the evidence. Absent stores null. An agent
+    # close stores null even when the field is sent.
+    evidence_opened: Optional[bool] = None
+    expected: Optional[CaseExpected] = None
+    # False when the same save already named an owner: the close then leaves
+    # it. Can only narrow (#4983).
+    take_ownership: bool = True
+
+
+class MergeRequest(BaseModel):
+    """Merge another case into this one."""
+
+    source_case_id: str
+    merged_by: str = "system"
+
+
+class SearchRequest(BaseModel):
+    """Advanced search request."""
+
+    query_text: Optional[str] = None
+    status: Optional[List[str]] = None
+    priority: Optional[List[str]] = None
+    assignee: Optional[List[str]] = None
+    # Cases with no owner (NULL or ""), alongside any named in ``assignee``.
+    unassigned: bool = False
+    tags: Optional[List[str]] = None
+    mitre_techniques: Optional[List[str]] = None
+    created_after: Optional[datetime] = None
+    created_before: Optional[datetime] = None
+    limit: int = 100
+    offset: int = 0
+
+
+def _team_ids(values: Optional[List[str]]) -> Optional[List[str]]:
+    """Blank team ids are no filter. Duplicates are dropped, order kept."""
+    if not values:
+        return None
+    ids: List[str] = []
+    for value in values:
+        text = (value or "").strip()
+        if text and text not in ids:
+            ids.append(text)
+    return ids or None
+
+
+def _owner(value: Optional[str]) -> Optional[str]:
+    """An owner filter is exact: blank is no filter, anything else is kept as sent."""
+    return value if value and value.strip() else None
+
+
+def _blank(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _empty_queue(limit: int, offset: int) -> dict:
+    """A database that is not connected has nothing to page."""
+    return {
+        "cases": [],
+        "total": 0,
+        "limit": limit,
+        "offset": offset,
+        "has_more": False,
+        "strip": {
+            "by_state": {},
+            "sla_at_risk": 0,
+            "closed_today": 0,
+            "agent_closure_share": 0.0,
+            "needs_you": 0,
+            "waiting": 0,
+        },
+    }
+
+
+@router.get("", response_model=CaseListResponse)
+def get_cases(
+    state: Optional[str] = None,
+    workflow: Optional[str] = None,
+    priority: Optional[str] = None,
+    data_source: Optional[str] = None,
+    sla_at_risk: bool = False,
+    assignee: Optional[str] = None,
+    team: Optional[List[str]] = Query(default=None),
+    unassigned: bool = False,
+    closed: Optional[bool] = None,
+    query: Optional[str] = None,
+    needs_you_only: bool = Query(default=False, alias="needs_you"),
+    working: bool = False,
+    closed_by: Optional[Literal["agent", "person", "draw"]] = None,
+    alerts_from: Optional[Literal["today", "24h", "all"]] = None,
+    kind: Optional[str] = None,
+    limit: int = Query(default=PAGE_LIMIT, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    workflows: WorkflowsService = Depends(provide_workflows),
+    # The caller the restricted-case rule reads as (#4354).
+    current_user: User = Depends(get_current_user),
+):
+    """One page of the case queue, plus the strip.
+
+    Default is cases that are not closed. One ``needs_you()`` read supplies
+    the case ids that sort first; then resolution time left ascending, rows
+    with no SLA last, then last activity descending. The same set marks
+    ``needs_you`` on each row. Page size defaults to the repository limit.
+    ``needs_you=true`` keeps just those cases, and ``kind`` keeps cases whose
+    latest investigation ran a workflow of that ``run_kind`` (none when no
+    workflow has it); both compose with the other filters. ``working=true``
+    keeps open cases that do not need you, ``closed_by=agent|person|draw`` keeps
+    closed cases by who closed them (``draw`` is a sampled dismissal still on
+    the agent channel), and ``alerts_from=today|24h|all`` keeps cases holding an
+    alert created that UTC day, in the last 24 hours, or ever. The strip follows
+    ``alerts_from`` and ``team``, and ignores the other filters. ``team`` is
+    the owning team's id, repeated for several; omitting it returns every
+    readable case. ``assignee`` is an exact stored owner; ``unassigned=true``
+    adds cases with no owner (NULL or "").
+
+    Restricted cases the caller may not read are left out of the page, the
+    total and the strip; ``restricted_not_counted`` says how many there are,
+    whatever the filters, so a filter can't probe what they hold.
+    """
+    team_ids = _team_ids(team)
+    # Demo cases live in memory. The database being down is a different empty.
+    if data_service.is_demo_mode():
+        from core.findings.demo_reads import case_queue, load_demo
+
+        findings, cases = load_demo()
+        return case_queue(
+            cases,
+            findings,
+            now=utcnow(),
+            limit=limit,
+            offset=offset,
+            query=_blank(query),
+            priority=_blank(priority),
+            assignee=_owner(assignee),
+            unassigned=unassigned,
+            state=_blank(state),
+            closed=closed,
+            sla_at_risk=sla_at_risk,
+            needs_you_only=needs_you_only,
+            working=working,
+            closed_by=closed_by,
+            alerts_from=alerts_from,
+            workflow_constrained=bool(_blank(workflow) or _blank(kind)),
+            data_source=_blank(data_source),
+            teams=team_ids,
+        )
+    if not data_service.is_using_database():
+        return _empty_queue(limit, offset)
+
+    now = utcnow()
+    needs_you_ids = needs_you_case_ids()
+    kind = _blank(kind)
+    workflow_ids = (
+        {w["id"] for w in workflows.list_workflows() if w.get("run_kind") == kind}
+        if kind
+        else None
+    )
+    alerts_span = (
+        None if alerts_from is None else range_window(alerts_from, now) or (None, None)
+    )
+    with unit_of_work() as session:
+        repo = CaseRepository(session)
+        rows, total, hidden = repo.queue(
+            limit=limit,
+            offset=offset,
+            query_text=_blank(query),
+            priority=_blank(priority),
+            assignee=_owner(assignee),
+            unassigned=unassigned,
+            workflow=_blank(workflow),
+            data_source=_blank(data_source),
+            sla_at_risk=sla_at_risk,
+            state=_blank(state),
+            closed=closed,
+            now=now,
+            needs_you_ids=needs_you_ids,
+            needs_you_only=needs_you_only,
+            workflow_ids=workflow_ids,
+            working=working,
+            closed_by=closed_by,
+            person_channels=PERSON_CHANNELS,
+            alerts_span=alerts_span,
+            team_ids=team_ids,
+        )
+        strip = repo.strip(
+            now=now,
+            needs_you_ids=needs_you_ids,
+            alerts_span=alerts_span,
+            team_ids=team_ids,
+        )
+        cases = [
+            asdict(
+                queue_item(
+                    row,
+                    now,
+                    needs_you=row.case_id in needs_you_ids,
+                )
+            )
+            for row in rows
+        ]
+        # owner_state and owner_on_team, from one membership lookup.
+        with_owner_state(session, cases)
+    return {
+        "cases": cases,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(rows) < total,
+        "strip": asdict(strip),
+        "restricted_not_counted": hidden,
+    }
+
+
+@router.get("/owners", response_model=CaseOwnersResponse)
+def get_case_owners():
+    """The Cases list's owner filter values.
+
+    Each distinct non-blank owner stored on a case the reader can list, closed
+    included, with its owner state. Unassigned is the ``unassigned`` filter,
+    not a value here.
+    """
+    if data_service.is_demo_mode():
+        from core.findings.demo_reads import case_owners, load_demo
+
+        return {"owners": case_owners(load_demo()[1])}
+    if not data_service.is_using_database():
+        return {"owners": []}
+    with unit_of_work() as session:
+        names = CaseRepository(session).owners()
+        states = owner_states(session, names)
+    return {"owners": [{"owner": n, "owner_state": states[n]} for n in names]}
+
+
+def _linked_findings(session, finding_ids: object) -> List[CaseLinkedFinding]:
+    """Rows that still exist for the ids already on the case, in that order.
+
+    One query. An id with no row is omitted. ``source_link`` is the same
+    resolver Overview uses, and ``configs`` is the per-source cache it passes.
+    """
+    ids = (
+        [item for item in finding_ids if isinstance(item, str)]
+        if isinstance(finding_ids, list)
+        else []
+    )
+    rows = {
+        row.finding_id: row for row in CaseRepository(session).resolve_findings(ids)
+    }
+    configs: Dict[str, Dict[str, str]] = {}
+    entries: List[CaseLinkedFinding] = []
+    for finding_id in ids:
+        row = rows.get(finding_id)
+        if row is None:
+            continue
+        entries.append(
+            CaseLinkedFinding(
+                finding_id=row.finding_id,
+                title=row.title,
+                description=row.description,
+                entities=finding_entities(row.entity_context),
+                entity_keys=finding_entity_keys(
+                    [{"entity_context": row.entity_context}]
+                ),
+                rule_guide=stored_rule_guide(row.entity_context),
+                source_link=resolve_source_link(
+                    {
+                        "evidence_links": list(row.evidence_links or []),
+                        "data_source": row.data_source,
+                        "external_id": row.external_id,
+                    },
+                    configs=configs,
+                ),
+            )
+        )
+    return entries
+
+
+def _load_case(case_id: str) -> Optional[dict]:
+    """Demo rows come from the in-memory service even if this process's snapshot is stale."""
+    if data_service.is_demo_mode():
+        from core.platform.demo_data_service import DemoDataService
+
+        return DemoDataService().get_case(case_id)
+    return data_service.get_case(case_id)
+
+
+@router.get("/{case_id}", response_model=CaseDetailResponse)
+def get_case(case_id: str, session: OptionalUnitOfWorkSession):
+    """
+    Get a specific case by ID.
+
+    ``combined_state`` is the one function the header pill reads. Investigations
+    are newest first; the audit run is ``run_id_for`` of the latest, never the
+    shadow adjudication. ``linked_findings`` is one entry per linked finding
+    that still exists, with ``source_link`` when the resolver can fill one.
+    ``opened_from`` is the first finding linked to the case.
+
+    Args:
+        case_id: The case ID
+
+    Returns:
+        Case details
+    """
+    loaded = _load_case(case_id)
+    if not loaded:
+        raise HTTPException(status_code=404, detail="Case not found")
+    if session is None and not data_service.is_demo_mode():
+        raise HTTPException(status_code=503, detail="Database not initialized")
+    # Copy: a demo-mode case is the stored dict, and this read must not write it.
+    case = dict(loaded)
+    if session is None:
+        investigations, closure, runs, steps, facts = [], None, [], {}, {}
+    else:
+        investigations = case_records_service.list_case_investigations(session, case_id)
+        closure = session.get(CaseClosureInfo, case_id)
+        runs = case_records_service.list_case_runs(session, case_id)
+        steps = case_records_service.run_step_counts(
+            session, [run.run_id for run in runs]
+        )
+        facts = case_records_service.list_run_facts(
+            session, run_ids(investigations, runs)
+        )
+    case.update(
+        detail_fields(case.get("status"), investigations, closure, runs, steps, facts)
+    )
+    with_owner_state(session, [case])
+    if session is not None:
+        case["alerts_since_last_run"] = case_records_service.alerts_since_last_run(
+            session, case_id
+        )
+    if data_service.is_demo_mode():
+        from core.findings.demo_reads import linked_findings, load_demo
+
+        findings, _cases = load_demo()
+        case["linked_findings"] = linked_findings(case.get("finding_ids"), findings)
+    else:
+        case["linked_findings"] = _linked_findings(session, case.get("finding_ids"))
+    case["opened_from"] = (
+        first_finding_id(session, case_id) if session is not None else None
+    )
+    if session is not None:
+        case.update(case_recheck(session, case_id))
+    else:
+        case["recheck"] = None
+        case["reviewers_differ"] = False
+    return case
+
+
+@router.post("", dependencies=_CASES_WRITE, response_model=CaseSchema)
+def create_case(
+    case_data: CaseCreate,
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Create a new case, open or restricted.
+
+    Args:
+        case_data: Case creation data
+
+    Returns:
+        Created case
+    """
+    readers = reader_teams = None
+    # ``restricted`` decides when sent; a reader or team list alone also restricts.
+    restricted = case_data.restricted
+    if restricted is None:
+        restricted = case_data.readers is not None or case_data.reader_teams is not None
+    if restricted:
+        _refuse_demo_restrict()
+        with unit_of_work() as session:
+            readers, reader_teams = case_readers.readers_for_new_case(
+                session,
+                case_data.readers,
+                case_readers.http_restricter(session, current_user),
+                case_data.reader_teams,
+            )
+    case = open_case(
+        data_service,
+        title=case_data.title,
+        finding_ids=case_data.finding_ids,
+        priority=case_data.priority,
+        description=case_data.description,
+        status=case_data.status,
+        readers=readers,
+        reader_teams=reader_teams,
+    )
+
+    if not case:
+        raise HTTPException(status_code=500, detail="Failed to create case")
+    return case
+
+
+def _case_to_edit(session: Session, case_id: str) -> Optional[dict]:
+    """The case as it stands, with its row locked until the request's commit.
+
+    Every read the edit makes comes from here, on the session that writes: a
+    read on a second connection would need a free one while this lock has other
+    edits of the case queued up holding theirs.
+    """
+    if data_service.is_demo_mode():
+        return data_service.get_case(case_id)
+    case = session.get(Case, case_id, with_for_update=True)
+    # A restricted case the caller may not read is not there (#4354).
+    return CaseSchema.dump(case) if case and may_read_case(case) else None
+
+
+def _refuse_demo_restrict() -> None:
+    """Demo mode holds no restricted cases."""
+    if data_service.is_demo_mode():
+        raise HTTPException(status_code=409, detail="Demo cases can't be restricted")
+
+
+def _case_for_readers(session: Session, case_id: str) -> Case:
+    """The case row, locked, if the caller may read it; else 404."""
+    _refuse_demo_restrict()
+    case = session.get(Case, case_id, with_for_update=True)
+    if case is None or not may_read_case(case):
+        raise HTTPException(status_code=404, detail="Case not found")
+    return case
+
+
+@router.post(
+    "/{case_id}/restrict",
+    dependencies=_CASES_WRITE,
+    response_model=CaseSchema,
+    openapi_extra=_BETA["openapi_extra"],
+)
+def restrict_case(
+    case_id: str,
+    body: CaseRestrict,
+    session: UnitOfWorkSession,
+    current_user: User = Depends(get_current_user),
+):
+    """Restrict an open case to the named readers. Beta.
+
+    Any principal holding cases.write that can read the case may restrict it.
+    The list is taken whole; an empty one is refused. A service account is
+    named only by itself, when it is the one restricting.
+    """
+    case = _case_for_readers(session, case_id)
+    case_readers.restrict(
+        session,
+        case,
+        body.readers,
+        case_readers.http_restricter(session, current_user),
+        body.reader_teams,
+    )
+    return CaseSchema.dump(case)
+
+
+@router.patch(
+    "/{case_id}/readers",
+    dependencies=_CASES_WRITE,
+    response_model=CaseSchema,
+    openapi_extra=_BETA["openapi_extra"],
+)
+def change_case_readers(
+    case_id: str,
+    body: CaseReadersChange,
+    session: UnitOfWorkSession,
+    current_user: User = Depends(get_current_user),
+):
+    """Add or remove readers on a restricted case. Beta.
+
+    Removing is open to any principal holding cases.write. Adding needs a person
+    acting directly (a person must do this). The list may not end empty.
+    """
+    case = _case_for_readers(session, case_id)
+    case_readers.change_readers(
+        session,
+        case,
+        case_readers.http_restricter(session, current_user),
+        add=body.add,
+        remove=body.remove,
+        add_teams=body.add_teams,
+        remove_teams=body.remove_teams,
+    )
+    return CaseSchema.dump(case)
+
+
+@router.delete(
+    "/{case_id}/restrict",
+    dependencies=_CASES_WRITE,
+    response_model=CaseSchema,
+    openapi_extra=_BETA["openapi_extra"],
+)
+def lift_case_restriction(
+    case_id: str,
+    session: UnitOfWorkSession,
+    current_user: User = Depends(get_current_user),
+):
+    """Open a restricted case to everyone again: a person's own act. Beta."""
+    case = _case_for_readers(session, case_id)
+    case_readers.lift(
+        session, case, case_readers.http_restricter(session, current_user)
+    )
+    return CaseSchema.dump(case)
+
+
+def _stale_fields(case: dict, expected: CaseExpected) -> List[CaseFieldConflict]:
+    """Blank and null are the same value: a form cannot tell them apart."""
+    return [
+        CaseFieldConflict.model_validate(
+            {"field": field, "expected": seen, "current": case.get(field)}
+        )
+        for field, seen in expected.model_dump(exclude_unset=True).items()
+        if (case.get(field) or "") != (seen or "")
+    ]
+
+
+def _conflict_response(conflicts: List[CaseFieldConflict]) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=CaseConflictResponse(
+            detail="This case changed after you last read it.",
+            conflicts=conflicts,
+        ).model_dump(),
+    )
+
+
+_STALE_RESPONSE = {
+    409: {
+        "model": CaseConflictResponse,
+        "description": "A field in `expected` no longer holds that value.",
+    }
+}
+
+
+@router.patch(
+    "/{case_id}",
+    dependencies=_CASES_WRITE,
+    response_model=CaseSuccessResponse,
+    responses=_STALE_RESPONSE,
+)
+def update_case(
+    case_id: str,
+    case_data: CaseUpdate,
+    session: UnitOfWorkSession,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Update an existing case.
+
+    A field named in ``expected`` is compared with the stored value before
+    anything is written; a mismatch is a 409 naming each such field, and writes
+    nothing. A field left out of ``expected`` is written without a comparison.
+
+    Args:
+        case_id: The case ID
+        case_data: Case update data
+
+    Returns:
+        Success status
+    """
+    case = _case_to_edit(session, case_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+    if case_data.expected and (conflicts := _stale_fields(case, case_data.expected)):
+        return _conflict_response(conflicts)
+
+    # Build updates dict
+    updates = {}
+    if case_data.title is not None:
+        updates["title"] = case_data.title
+        if edited := title_edited_activities(case, case_data.title):
+            updates["activities"] = edited
+    if case_data.description is not None:
+        updates["description"] = case_data.description
+    if case_data.status is not None:
+        updates["status"] = case_data.status
+    if case_data.priority is not None:
+        updates["priority"] = case_data.priority
+    if case_data.assignee is not None:
+        # Empty or whitespace unassigns; anything else must name one person.
+        stored_owner = case.get("assignee")
+        updates["assignee"] = resolve_assignee(
+            session, case_data.assignee, current=stored_owner
+        )
+        # An echo needs nothing extra. Clearing your own needs cases.write,
+        # which this route already required. Anyone else's owner needs assign.
+        if assignee_needs_assign(
+            stored_owner, updates["assignee"], current_user.username
+        ):
+            deny_unless(current_user.user_id, "cases.assign", session)
+        if named := newly_set_owner(stored_owner, updates["assignee"]):
+            require_owner_can_write(session, named)
+            require_case_owner_on_team(session, case, named, case_id)
+            require_owner_reads(session, case, named)
+    if case_data.notes is not None:
+        updates["notes"] = [
+            *(case.get("notes") or []),
+            {
+                "timestamp": utcnow().isoformat() + "Z",
+                "content": case_data.notes,
+            },
+        ]
+
+    # Open work keeps a current owner or none, whatever this save changed.
+    require_current_owner(
+        session,
+        updates["assignee"] if "assignee" in updates else case.get("assignee"),
+        is_open=updates.get("status", case.get("status")) != CLOSED,
+    )
+
+    change = status_change(case.get("status"), case_data.status)
+
+    # The write and a close share this session: a refused trail append raises
+    # (500, nothing written); Paused is a 503.
+    if not data_service.update_case(case_id, session=session, **updates):
+        raise HTTPException(status_code=500, detail="Failed to update case")
+
+    if "assignee" in updates:
+        note_owner(
+            session,
+            case_id=case_id,
+            previous=case.get("assignee"),
+            new=updates["assignee"],
+        )
+
+    if change:
+        record_status_change(
+            session,
+            case_id,
+            change,
+            closed_by=current_user.username,
+            take_ownership="assignee" not in updates,
+        )
+
+    # Fire upstream SIEM status sync when status changes
+    if case_data.status is not None:
+        background_tasks.add_task(
+            _sync_upstream_status,
+            case_id,
+            case_data.status,
+            _sync_actor(session, current_user.username),
+        )
+
+    return {"success": True}
+
+
+@router.post(
+    "/{case_id}/move",
+    dependencies=_CASES_WRITE,
+    response_model=CaseSchema,
+    openapi_extra=_BETA["openapi_extra"],
+)
+def move_case(
+    case_id: str,
+    body: CaseMove,
+    session: UnitOfWorkSession,
+    current_user: User = Depends(get_current_user),
+):
+    """Move the case to another team. Beta, and left out of the frozen snapshot.
+
+    A person sends a reason. The owner stays only when they are a current
+    member of the destination; otherwise the case arrives unowned.
+    """
+    case = move_case_row(
+        session,
+        case_id,
+        source_team_id=body.source_team_id,
+        destination_team_id=body.destination_team_id,
+        reason=body.reason,
+        owner=body.owner,
+        username=current_user.username,
+        user_id=current_user.user_id,
+        http=True,
+    )
+    return CaseSchema.dump(case)
+
+
+@router.post(
+    "/{case_id}/claim",
+    dependencies=_CASES_WRITE,
+    response_model=CaseSchema,
+    openapi_extra=_BETA["openapi_extra"],
+)
+def claim_case_route(
+    case_id: str,
+    session: UnitOfWorkSession,
+    current_user: User = Depends(get_current_user),
+):
+    """Assign to me. Beta, and left out of the frozen snapshot.
+
+    A current member of the case's team takes it when it is unowned or the
+    stored owner is not a current account.
+    """
+    case = claim_case(session, case_id, current_user)
+    return CaseSchema.dump(case)
+
+
+@router.post(
+    "/{case_id}/findings/{finding_id}",
+    dependencies=_CASES_WRITE,
+    response_model=CaseSchema,
+)
+def add_finding_to_case(case_id: str, finding_id: str):
+    """
+    Add a finding to a case.
+
+    Args:
+        case_id: The case ID
+        finding_id: The finding ID to add
+
+    Returns:
+        Updated case
+    """
+    linked = case_journal_service.link_finding(data_service, case_id, finding_id)
+    if linked is None:
+        if not data_service.get_case(case_id):
+            raise HTTPException(status_code=404, detail="Case not found")
+        raise HTTPException(status_code=500, detail="Failed to add finding")
+
+    return data_service.get_case(case_id)
+
+
+@router.delete(
+    "/{case_id}/findings/{finding_id}",
+    dependencies=_CASES_WRITE,
+    response_model=CaseSchema,
+)
+def remove_finding_from_case(case_id: str, finding_id: str):
+    """
+    Remove a finding from a case.
+
+    Removing an alert that intake merged into this Case sends it back to intake.
+
+    Args:
+        case_id: The case ID
+        finding_id: The finding ID to remove
+
+    Returns:
+        Updated case
+    """
+    unlinked = case_journal_service.unlink_finding(data_service, case_id, finding_id)
+    if unlinked is None:
+        if not data_service.get_case(case_id):
+            raise HTTPException(status_code=404, detail="Case not found")
+        raise HTTPException(status_code=500, detail="Failed to remove finding")
+
+    return data_service.get_case(case_id)
+
+
+@router.get("/stats/summary", response_model=CaseSummaryResponse)
+def get_cases_summary():
+    """
+    Get summary statistics for cases.
+
+    Counted and grouped in SQL over every case, so ``total`` is not capped by
+    a row limit (#1438). Restricted cases the caller may not read are not
+    counted; ``restricted_not_counted`` says how many.
+
+    Returns:
+        Summary statistics
+    """
+    return data_service.get_cases_summary()
+
+
+def _missing_case(case_id: str) -> None:
+    """A write that failed on a case that is not there is a 404, not a 500."""
+    if not data_service.get_case(case_id):
+        raise HTTPException(status_code=404, detail="Case not found")
+
+
+@router.post(
+    "/{case_id}/evidence", dependencies=_CASES_WRITE, response_model=CaseEvidenceSchema
+)
+def add_evidence(
+    case_id: str,
+    data: EvidenceAdd,
+    current_user: User = Depends(get_current_user),
+):
+    """Add evidence to case."""
+    evidence_service = CaseEvidenceService()
+    try:
+        # The body field stays for the frozen contract; the record names the session user.
+        evidence = evidence_service.add_evidence(
+            case_id=case_id,
+            evidence_type=data.evidence_type,
+            name=data.name,
+            collected_by=current_user.username,
+            description=data.description,
+            file_path=data.file_path,
+            source=data.source,
+            tags=data.tags,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not evidence:
+        _missing_case(case_id)
+        raise HTTPException(status_code=500, detail="Failed to add evidence")
+    return CaseEvidenceSchema.dump(evidence)
+
+
+@router.get("/{case_id}/rules", response_model=CaseRulesResponse)
+def get_case_rules(case_id: str, session: UnitOfWorkSession):
+    """The proof card of each rule version that raised the case's alerts.
+
+    Each linked finding is traced to the rule version that fired it as the
+    Detections page traces it; one version is one card, with its stored checks,
+    worst problem and (overlay) stage, worst first. Alerts traced to no rule are
+    counted in ``unresolved``, each with why.
+    """
+    case = session.get(Case, case_id)
+    if case is None or not may_read_case(case):
+        raise HTTPException(status_code=404, detail="Case not found")
+    rows = session.execute(
+        select(
+            Finding.finding_id,
+            Finding.title,
+            Finding.timestamp,
+            Finding.data_source,
+            Finding.entity_context,
+        )
+        .join(case_findings, case_findings.c.finding_id == Finding.finding_id)
+        .where(case_findings.c.case_id == case_id)
+        .order_by(Finding.timestamp.desc(), Finding.finding_id)
+    ).all()
+    return catalog.case_rules(session, rows)
+
+
+@router.get("/{case_id}/evidence", response_model=CaseEvidenceListResponse)
+def get_evidence(case_id: str, evidence_type: Optional[str] = None):
+    """Get all evidence for case."""
+    evidence_service = CaseEvidenceService()
+    evidence_list = evidence_service.get_case_evidence(case_id, evidence_type)
+    return {"evidence": CaseEvidenceSchema.dump_many(evidence_list)}
+
+
+@router.post("/{case_id}/iocs", dependencies=_CASES_WRITE, response_model=CaseIOCSchema)
+def add_ioc(
+    case_id: str,
+    data: IOCAdd,
+    current_user: User = Depends(get_current_user),
+):
+    """Add IOC to case."""
+    ioc_service = CaseIOCService()
+    ioc = ioc_service.add_ioc(
+        case_id=case_id,
+        ioc_type=data.ioc_type,
+        value=data.value,
+        threat_level=data.threat_level,
+        confidence=data.confidence,
+        source=data.source,
+        tags=data.tags,
+        context=data.context,
+        added_by=current_user.username,
+    )
+    if not ioc:
+        _missing_case(case_id)
+        raise HTTPException(status_code=500, detail="Failed to add IOC")
+    return CaseIOCSchema.dump(ioc)
+
+
+@router.put(
+    "/{case_id}/iocs/false-positive",
+    dependencies=_CASES_WRITE,
+    response_model=CaseIOCListResponse,
+)
+def mark_ioc_false_positive(
+    case_id: str,
+    data: IOCMark,
+    session: UnitOfWorkSession,
+    current_user: User = Depends(get_current_user),
+):
+    """Mark or clear an indicator as a false positive on this case.
+
+    While marked, no alert joins the case or links to it on that value. It
+    covers the value under any spelling, and a value a linked alert names gets
+    a recorded, marked row.
+    """
+    try:
+        rows, _ = CaseIOCService().set_false_positive(
+            case_id,
+            data.ioc_type,
+            data.value,
+            data.is_false_positive,
+            session=session,
+            added_by=current_user.username,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    session.flush()
+    return {"iocs": CaseIOCSchema.dump_many(rows)}
+
+
+@router.get("/{case_id}/iocs", response_model=CaseIOCListResponse)
+def get_iocs(case_id: str, session: UnitOfWorkSession, ioc_type: Optional[str] = None):
+    """Get all IOCs for case: the ones recorded, then those its linked alerts name.
+
+    Each says what intake does with it and whether the index holds it yet.
+    """
+    return {"iocs": CaseIOCService().list_iocs(case_id, ioc_type, session=session)}
+
+
+@router.post(
+    "/{case_id}/iocs/bulk",
+    dependencies=_CASES_WRITE,
+    response_model=CaseIOCBulkResponse,
+)
+def bulk_add_iocs(
+    case_id: str,
+    data: IOCBulkAdd,
+    current_user: User = Depends(get_current_user),
+):
+    """Bulk add IOCs to case."""
+    ioc_service = CaseIOCService()
+    count = ioc_service.bulk_add_iocs(
+        case_id, data.iocs, added_by=current_user.username
+    )
+    if count is None:
+        _missing_case(case_id)
+        raise HTTPException(status_code=500, detail="Failed to add IOCs")
+    return {"added": count}
+
+
+@router.get("/{case_id}/iocs/export", response_model=CaseIOCExportResponse)
+def export_iocs(case_id: str, format: str = "json"):
+    """Export IOCs (json, csv, or stix)."""
+    ioc_service = CaseIOCService()
+
+    if format == "csv":
+        content = ioc_service.export_iocs_csv(case_id)
+        return {"format": "csv", "content": content}
+    elif format == "stix":
+        content = ioc_service.export_iocs_stix(case_id)
+        return {"format": "stix", "content": content}
+    else:
+        content = ioc_service.export_iocs_json(case_id)
+        return {"format": "json", "content": content}
+
+
+@router.post(
+    "/{case_id}/close",
+    dependencies=_CASES_WRITE,
+    response_model=CaseCloseResponse,
+    responses=_STALE_RESPONSE,
+)
+def close_case(
+    case_id: str,
+    data: ClosureInfo,
+    session: UnitOfWorkSession,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+):
+    """Close case with closure metadata."""
+
+    from core.cases.case_workflow_service import CaseWorkflowService
+
+    if data.expected:
+        case = _case_to_edit(session, case_id)
+        if not case:
+            raise HTTPException(status_code=404, detail="Case not found")
+        if conflicts := _stale_fields(case, data.expected):
+            return _conflict_response(conflicts)
+
+    closure = CaseWorkflowService().close_case(
+        session,
+        case_id,
+        closure_category=data.closure_category,
+        closed_by=current_user.username,
+        root_cause=data.root_cause,
+        lessons_learned=data.lessons_learned,
+        recommendations=data.recommendations,
+        executive_summary=data.executive_summary,
+        false_positive_reason=data.false_positive_reason,
+        closure_notes=data.closure_notes,
+        evidence_opened=data.evidence_opened,
+        take_ownership=data.take_ownership,
+        **(
+            {
+                "false_positive_cause": (
+                    data.false_positive_cause.value
+                    if data.false_positive_cause
+                    else None
+                )
+            }
+            if "false_positive_cause" in data.model_fields_set
+            else {}
+        ),
+    )
+    if not closure:
+        raise HTTPException(status_code=404, detail="Case not found")
+
+    # The PATCH route has always told the upstream SIEM when a status changed, and
+    # this one never did: a Case closed here, by either MCP tool or by a merge,
+    # stayed open in the SIEM that raised it. Best-effort and fire-and-forget, as
+    # it is there -- the close is recorded either way.
+    background_tasks.add_task(
+        _sync_upstream_status,
+        case_id,
+        "closed",
+        _sync_actor(session, current_user.username),
+    )
+    return {"success": True, "closure": CaseClosureInfoSchema.dump(closure)}
+
+
+@router.post(
+    "/{case_id}/merge", dependencies=_CASES_WRITE, response_model=CaseMergeResponse
+)
+def merge_cases(
+    case_id: str,
+    data: MergeRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """Merge source case into target case.
+
+    Moves all findings, timeline entries, activities, IOCs, evidence, tasks,
+    and comments from the source case into the target. The source case is
+    closed with a note and linked via a 'merged_into' relationship.
+    """
+    if case_id == data.source_case_id:
+        raise HTTPException(status_code=400, detail="Cannot merge a case into itself")
+
+    from core.cases.case_workflow_service import CaseWorkflowService
+
+    # A missing case surfaces as NotFoundError, which the shared handler
+    # renders as a 404 naming which of the two it was.
+    moved_findings = CaseWorkflowService().merge_cases(
+        case_id, data.source_case_id, current_user.username, current_user
+    )
+
+    result_case = data_service.get_case(case_id)
+    return {
+        "success": True,
+        "target_case": result_case,
+        "findings_moved": moved_findings,
+        "source_case_status": "closed",
+        "message": f"Case {data.source_case_id} merged into {case_id}",
+    }
+
+
+@router.post("/search", response_model=CaseSearchResponse)
+def search_cases(data: SearchRequest):
+    """Advanced case search."""
+    from core.cases.case_search_service import CaseSearchService
+
+    search_service = CaseSearchService()
+
+    results = search_service.search_cases(
+        query_text=data.query_text,
+        status=data.status,
+        priority=data.priority,
+        assignee=data.assignee,
+        unassigned=data.unassigned,
+        tags=data.tags,
+        mitre_techniques=data.mitre_techniques,
+        created_after=data.created_after,
+        created_before=data.created_before,
+        limit=data.limit,
+        offset=data.offset,
+    )
+    return results

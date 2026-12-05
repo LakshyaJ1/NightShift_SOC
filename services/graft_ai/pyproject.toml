@@ -1,0 +1,6 @@
+[project]
+name = "nightshift-ai"
+version = "1.0.3"
+description = "Nightshift AI-surface Graftcode receiver (read + propose only, MCP)"
+requires-python = ">=3.8"
+dependencies = []

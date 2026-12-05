@@ -1,0 +1,294 @@
+"""
+Storage backend status API endpoints.
+
+Provides information about the current PostgreSQL storage backend.
+"""
+
+import logging
+import threading
+
+from fastapi import APIRouter, Depends
+
+from core.auth.permissions import deny_unless, permission_gate
+from core.backup.status import read_last_success_at
+from core.routing import Auth, RouterMeta
+from core.storage.connection import get_db_manager
+from core.storage.models import User
+from services.api.errors import INTERNAL_ERROR_DETAIL
+from services.api.middleware.auth import get_current_active_user
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+router.dependencies.append(permission_gate("platform.read"))
+
+ROUTER_META = RouterMeta(
+    prefix="/api/storage",
+    tags=["storage"],
+    auth=Auth.REQUIRED,
+)
+
+# Serializes engine swaps; two concurrent retargets would race on the manager.
+_RETARGET_LOCK = threading.Lock()
+
+
+@router.get("/status")
+async def get_storage_status():
+    """
+    Get information about the current storage backend.
+
+    Returns:
+        Dictionary with storage backend information
+    """
+    try:
+        from core.config import is_demo_mode
+        from core.storage.database_data_service import get_database_data_service
+
+        test_service = get_database_data_service()
+        backend_info = test_service.get_backend_info()
+        demo_mode = is_demo_mode()
+
+        return {
+            "backend": backend_info["backend"],
+            "database_available": backend_info.get("database_available", False),
+            "demo_mode": demo_mode,
+            "description": _get_backend_description(backend_info["backend"], demo_mode),
+            "recommendations": _get_recommendations(backend_info),
+        }
+
+    except Exception as e:
+        logger.error(f"Error getting storage status: {e}")
+        return {
+            "backend": "unknown",
+            "database_available": False,
+            "demo_mode": False,
+            "error": INTERNAL_ERROR_DETAIL,
+            "description": "Unable to determine storage backend",
+        }
+
+
+def _get_backend_description(backend: str, demo_mode: bool = False) -> str:
+    """Get human-readable description of the backend."""
+    if demo_mode or backend == "demo":
+        return "Demo mode: Using generated sample data for demonstration"
+    descriptions = {
+        "postgresql": "Using PostgreSQL database for production-grade data storage",
+        "none": "PostgreSQL is not connected",
+        "unknown": "Storage backend status unknown",
+    }
+    return descriptions.get(backend, "Unknown storage backend")
+
+
+def _get_recommendations(backend_info: dict) -> list:
+    """Get recommendations based on current backend status."""
+    recommendations = []
+
+    backend = backend_info.get("backend")
+    database_available = backend_info.get("database_available", False)
+
+    if backend == "none" and not database_available:
+        recommendations.append(
+            {
+                "title": "Connect PostgreSQL",
+                "description": "PostgreSQL is not connected. Findings and cases cannot be stored until it is.",
+                "action": "Start database with: cd docker && docker compose up -d postgres",
+                "priority": "medium",
+            }
+        )
+
+    if backend == "postgresql":
+        when = read_last_success_at()
+        recommendations.append(
+            {
+                "title": "Database Running",
+                "description": "PostgreSQL is active and ready for production use.",
+                "action": (
+                    f"Last successful backup at {when.isoformat()}"
+                    if when is not None
+                    else "Set up automated backups for data protection"
+                ),
+                "priority": "low",
+            }
+        )
+
+    return recommendations
+
+
+@router.get("/health")
+def check_storage_health():
+    """
+    Perform health check on the storage backend.
+
+    Returns:
+        Health status of the storage backend
+    """
+    try:
+        from core.config import is_demo_mode
+        from core.storage.database_data_service import get_database_data_service
+
+        service = get_database_data_service()
+        demo_mode = is_demo_mode()
+
+        try:
+            # Counted in SQL: the row reads stop at their default limit, so
+            # their length under-reports a table larger than it.
+            findings_count = service.count_findings()
+            cases_count = service.get_cases_summary()["total"]
+
+            if demo_mode:
+                backend = "demo"
+            elif service.is_using_database():
+                backend = "postgresql"
+            else:
+                backend = "none"
+
+            return {
+                "healthy": backend != "none",
+                "backend": backend,
+                "demo_mode": demo_mode,
+                "findings_count": findings_count,
+                "cases_count": cases_count,
+                "message": (
+                    "Demo mode active with sample data"
+                    if demo_mode
+                    else (
+                        "Storage backend is functioning normally"
+                        if backend != "none"
+                        else "PostgreSQL is not connected"
+                    )
+                ),
+            }
+
+        except Exception as e:
+            logger.error("Storage health check failed: %s", e)
+            return {
+                "healthy": False,
+                "backend": "unknown",
+                "demo_mode": demo_mode,
+                "error": INTERNAL_ERROR_DETAIL,
+                "message": "Storage backend health check failed",
+            }
+
+    except Exception as e:
+        logger.error(f"Health check error: {e}")
+        return {
+            "healthy": False,
+            "backend": "unknown",
+            "demo_mode": False,
+            "error": INTERNAL_ERROR_DETAIL,
+            "message": "Unable to perform health check",
+        }
+
+
+@router.post("/reconnect")
+def reconnect_database(current_user: User = Depends(get_current_active_user)):
+    """
+    Re-read the database configuration and swap onto it, without a restart.
+
+    Handles both "PostgreSQL came up after the app did" and "the admin changed
+    the connection string in Settings" — the config is re-read every call.
+
+    The new engine is built and probed *before* the old one is discarded, so a
+    bad target leaves the working connection serving. Sync def on purpose: it
+    blocks on I/O, so FastAPI runs it in a threadpool instead of stalling the
+    event loop.
+    """
+    deny_unless(current_user.user_id, "platform.write")
+
+    with _RETARGET_LOCK:
+        db_manager = get_db_manager()
+        previous = getattr(db_manager, "config", None)
+        try:
+            result = db_manager.retarget(validate=True)
+        except Exception as e:
+            logger.error("Database retarget rejected: %s", e)
+            return {
+                "success": False,
+                "changed": False,
+                "backend": "postgresql" if db_manager.health_check() else "none",
+                "message": f"New target rejected; the existing connection is intact: {e}",
+                "database_available": db_manager.health_check(),
+                "recommendation": "Check the connection string, and that the database is reachable.",
+            }
+
+        cfg = result.config
+        schema = db_manager.schema_report()
+        _audit_retarget(previous, cfg, current_user)
+        logger.info(
+            "Reconnected to %s:%s/%s (schema=%s)",
+            cfg.host,
+            cfg.port,
+            cfg.database,
+            schema["state"],
+        )
+        if schema["state"] == "drifted":
+            logger.warning(
+                "Target schema is out of date: missing tables=%s columns=%s",
+                schema["missing_tables"],
+                schema["missing_columns"],
+            )
+        return {
+            "success": True,
+            "changed": True,
+            "backend": "postgresql",
+            "message": _schema_message(schema),
+            "database_available": True,
+            "connection_info": {
+                "host": cfg.host,
+                "port": cfg.port,
+                "database": cfg.database,
+                "source": cfg.source,
+            },
+            # Connections checked out at swap time finish against the previous
+            # database — surface that rather than let it look atomic.
+            "in_flight_connections_at_swap": result.in_flight_at_swap,
+            "schema_state": schema["state"],
+            "missing_tables": schema["missing_tables"],
+            "missing_columns": schema["missing_columns"],
+            "requires_schema_init": schema["state"] == "empty",
+            "requires_migration": schema["state"] == "drifted",
+            # The worker and daemon are separate processes with their own
+            # engines; they converge on their next config check.
+            "other_processes_stale": True,
+        }
+
+
+def _schema_message(schema: dict) -> str:
+    state = schema["state"]
+    if state == "empty":
+        return (
+            "Connected. The database has no Vigil tables yet. "
+            "Run python -m core.upgrade as the database owner, then reconnect."
+        )
+    if state == "drifted":
+        return (
+            "Connected, but the database schema is out of date and the app will "
+            "misbehave against it. Run python -m core.upgrade as the database owner "
+            "to bring it up to date."
+        )
+    if state == "unknown":
+        return "Connected, but the schema could not be inspected."
+    return "Connected to PostgreSQL database"
+
+
+def _audit_retarget(previous, current, user: User) -> None:
+    """Record the target change. Best-effort: never fails the swap."""
+    try:
+        from core.storage.config_service import get_config_service
+
+        def _target(t):
+            return (
+                {"host": t.host, "port": t.port, "database": t.database} if t else None
+            )
+
+        # config_type is NOT NULL and old_value/new_value are JSONB, so they
+        # take dicts, not text; the service commits via its session_scope.
+        get_config_service(user_id=str(user.user_id)).record_audit(
+            config_type="database",
+            config_key="DATABASE_TARGET",
+            action="update",
+            old_value=_target(previous),
+            new_value=_target(current),
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not write retarget audit log: %s", e)

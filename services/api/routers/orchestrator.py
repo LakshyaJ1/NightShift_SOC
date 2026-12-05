@@ -1,0 +1,807 @@
+"""Orchestrator API endpoints for autonomous investigation management.
+
+Provides REST endpoints to control the orchestrator (enable/disable/kill),
+view investigations, read working directory files, and trigger manual
+investigations.
+"""
+
+import asyncio
+import io
+import json
+import logging
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import exists, func, select
+
+from core.auth import tool_principal
+from core.auth.current_user import get_current_user
+from core.auth.permissions import permission_gate
+from core.response.ceiling import stop_ceiling
+from core.routing import Auth, RouterMeta
+from core.storage.config_service import get_config_service
+from core.storage.models import (
+    FINISHED_INVESTIGATION_STATUSES,
+    LIVE_INVESTIGATION_STATUSES,
+    PARKED_INVESTIGATION_STATUSES,
+    User,
+)
+from core.time import utcnow
+from core.workflows.routing import EMULATE_WORKFLOW
+from services.api.middleware.auth import get_current_active_user
+
+router = APIRouter()
+
+ROUTER_META = RouterMeta(
+    prefix="/api/orchestrator",
+    tags=["orchestrator"],
+    auth=Auth.REQUIRED,
+)
+logger = logging.getLogger(__name__)
+
+# Reads are automation.read. Enabling the orchestrator is ai_autonomy.write and
+# disabling it ai_autonomy.stop, both with that read. Kill is only the ceiling
+# gate. Wiping investigations is platform.
+_AREA_READ = [permission_gate("automation.read")]
+_ENABLE = [permission_gate("ai_autonomy.write"), *_AREA_READ]
+_DISABLE = [permission_gate("ai_autonomy.stop"), *_AREA_READ]
+_PLATFORM_WRITE = [permission_gate("platform.write"), *_AREA_READ]
+# Queueing an investigation is the same act as POST /api/v1/agent-runs.
+_RUN_AGENTS = [permission_gate("ai_chat.use"), *_AREA_READ]
+# Stopping one investigation is a decision, like resuming or cancelling a run.
+_KILL = [permission_gate("ai_decisions.approve"), *_AREA_READ]
+_STOP = [permission_gate("ai_autonomy.stop")]
+
+
+_cached_orchestrator = None
+
+
+def _unreadable():
+    """An investigation on a restricted case the caller can't read: hidden on
+    every route here, as its case is on its own routes (#4359)."""
+    from core.auth.permissions import case_read_clause
+    from core.storage.models import Case, Investigation
+
+    return exists().where(Case.case_id == Investigation.case_id, ~case_read_clause())
+
+
+def _readable_investigations(status: Optional[str] = None) -> List[Dict]:
+    """Every investigation the caller may read, newest first."""
+    from core.storage.connection import get_db_manager
+    from core.storage.models import Investigation
+    from core.storage.schemas import InvestigationSchema
+
+    with get_db_manager().session_scope() as session:
+        query = session.query(Investigation).filter(~_unreadable())
+        if status:
+            query = query.filter_by(status=status)
+        return InvestigationSchema.dump_many(
+            query.order_by(Investigation.created_at.desc()).all()
+        )
+
+
+def _require_readable(investigation_id: str) -> None:
+    """Not found, as one that isn't there, when its case is hidden from the caller."""
+    from core.storage.connection import get_db_manager
+    from core.storage.models import Investigation
+
+    with get_db_manager().session_scope() as session:
+        hidden = session.execute(
+            select(
+                exists().where(
+                    Investigation.investigation_id == investigation_id, _unreadable()
+                )
+            )
+        ).scalar()
+    if hidden:
+        raise HTTPException(
+            status_code=404, detail=f"Investigation not found: {investigation_id}"
+        )
+
+
+def _get_orchestrator():
+    global _cached_orchestrator
+    try:
+        from core.daemon_config import DaemonConfig
+        from services.daemon.orchestrator import Orchestrator
+
+        config = DaemonConfig.from_env().orchestrator
+        if _cached_orchestrator is None or _cached_orchestrator.config != config:
+            _cached_orchestrator = Orchestrator(config)
+        return _cached_orchestrator
+    except Exception as e:
+        logger.debug(f"Orchestrator init: {e}")
+        return None
+
+
+class InvestigationCreateRequest(BaseModel):
+    workflow_id: str = "incident-response"
+    finding_ids: list = []
+    case_id: Optional[str] = None
+    hypothesis: Optional[str] = None
+    # What each stated claim is about, keyed by the claim. Declared or absent: a
+    # subject is what makes a Verdict findable later, and nothing infers one here.
+    hypothesis_subjects: Optional[Dict[str, List[str]]] = None
+    priority: str = "medium"
+    # Opaque: a URL, a path, or the report text itself. Nothing here resolves,
+    # fetches or parses it -- it rides the trigger payload into the run's brief,
+    # and onto the Case as evidence when the ask has one. The cap is the only
+    # check, and it is sized for a pasted report.
+    document: Optional[str] = Field(None, max_length=65_536)
+    # Open no Case: only for the MITRE analyst (a person's Emulate), whose record is
+    # the run's coverage report, as the daily gaps run's is.
+    no_case: bool = False
+
+
+# ---- Status & Control ----
+
+
+@router.get("/status", dependencies=_AREA_READ)
+def get_orchestrator_status():
+    """Get orchestrator status: enabled state, active agents, stats, cost."""
+    orch = _get_orchestrator()
+
+    investigations = []
+    cost_summary = {}
+    stats = {}
+
+    if orch:
+        investigations = _readable_investigations()
+        cost_summary = orch.get_cost_summary()
+        stats = orch.stats
+
+    enabled = False
+    max_agents = 3
+    try:
+        settings = get_config_service().get_system_config("orchestrator.settings")
+        if isinstance(settings, dict):
+            enabled = bool(settings.get("enabled", False))
+            max_agents = int(settings.get("max_concurrent_agents", 3))
+    except Exception:
+        if orch:
+            max_agents = orch.config.max_concurrent_agents
+
+    active = [i for i in investigations if i.get("status") in ("assigned", "executing")]
+    completed = [i for i in investigations if i.get("status") == "completed"]
+    failed = [i for i in investigations if i.get("status") == "failed"]
+
+    # Waiting room is intake_triggers. Count it here like GET /intake;
+    # swallowing a miss as 0 would look like an empty queue.
+    from core.storage.connection import get_db_manager
+    from core.storage.models import IntakeTrigger, Investigation
+
+    with get_db_manager().session_scope() as session:
+        queued = session.query(IntakeTrigger).filter_by(state="queued").count()
+        is_parked = (
+            Investigation.status.in_(PARKED_INVESTIGATION_STATUSES) & ~_unreadable()
+        )
+        parked = dict(
+            session.query(Investigation.status, func.count())
+            .filter(is_parked)
+            .group_by(Investigation.status)
+            .all()
+        )
+        # A parked run's heartbeat stopped when it parked.
+        parked_since = (
+            session.query(
+                func.min(
+                    func.coalesce(
+                        Investigation.last_activity_at, Investigation.created_at
+                    )
+                )
+            )
+            .filter(is_parked)
+            .scalar()
+        )
+
+    return {
+        "enabled": enabled,
+        "active_agents": len(active),
+        "max_concurrent_agents": max_agents,
+        "queued": queued,
+        "waiting_approval": parked.get("waiting_approval", 0),
+        "paused": parked.get("paused", 0),
+        "oldest_parked_age_seconds": (
+            None if parked_since is None else (utcnow() - parked_since).total_seconds()
+        ),
+        "completed": len(completed),
+        "failed": len(failed),
+        "total_investigations": len(investigations),
+        "cost": cost_summary,
+        "stats": stats,
+    }
+
+
+def _persist_orchestrator_enabled(
+    enabled: bool, user_id: str, reason: Optional[str] = None
+) -> None:
+    """Write the `enabled` flag into the single `orchestrator.settings` key.
+
+    Read-modify-write so the rest of the settings struct is preserved. If no
+    settings row exists yet (first toggle on a fresh DB), seed it from the
+    defaults defined in services/api/routers/config.py. Raises when the write
+    fails: the daemon only learns of a toggle through this row.
+    """
+    from core.response.config import settle_pending
+    from core.storage.config_service import get_config_service
+    from services.api.routers.config import (
+        ORCHESTRATOR_DEFAULTS,
+        refuse_managed_widening,
+    )
+
+    if enabled:
+        refuse_managed_widening({"investigate.enabled": True})
+    svc = get_config_service(user_id=user_id)
+    current = svc.get_system_config("orchestrator.settings")
+    base = dict(current) if isinstance(current, dict) else dict(ORCHESTRATOR_DEFAULTS)
+    base["enabled"] = bool(enabled)
+    stored = svc.set_system_config(
+        key="orchestrator.settings",
+        value=base,
+        description="Autonomous orchestrator settings",
+        config_type="orchestrator",
+        change_reason=reason
+        or f'Orchestrator {"enabled" if enabled else "disabled"} via API',
+        # Turning it off is a safety write: not held by a restore's write pause.
+        gated=bool(enabled),
+    )
+    if stored is False:
+        raise RuntimeError("orchestrator.settings was not stored")
+    if enabled:
+        settle_pending({"investigate.enabled": True}, user_id)
+
+
+@router.post("/enable", dependencies=_ENABLE)
+def enable_orchestrator(
+    current_user: User = Depends(get_current_active_user),
+):
+    """Enable the orchestrator at runtime."""
+    _persist_orchestrator_enabled(True, str(current_user.user_id))
+    return {"success": True, "enabled": True, "message": "Orchestrator enabled"}
+
+
+@router.post("/disable", dependencies=_DISABLE)
+def disable_orchestrator(
+    current_user: User = Depends(get_current_active_user),
+):
+    """Gracefully disable the orchestrator. Running agents finish their current step."""
+    _persist_orchestrator_enabled(False, str(current_user.user_id))
+    return {
+        "success": True,
+        "enabled": False,
+        "message": "Orchestrator disabled (graceful)",
+    }
+
+
+@router.post("/kill", dependencies=_STOP)
+async def kill_orchestrator(
+    current_user: User = Depends(get_current_active_user),
+):
+    """Stop: set the autonomy ceiling stopped, disable the orchestrator, and
+    fail in-flight investigation records.
+
+    Effective act flags are off while stopped. The stored act flags stay so
+    resume can restore them. The daemon learns of the orchestrator switch
+    through the persisted ``enabled`` flag, written the same way ``/disable``
+    writes it. A run already executing on the agent worker is not cancelled;
+    it stops at its own ceiling (#633).
+    """
+    try:
+        await asyncio.to_thread(
+            _persist_orchestrator_enabled,
+            False,
+            str(current_user.user_id),
+            "Orchestrator killed via API",
+        )
+        await asyncio.to_thread(stop_ceiling, str(current_user.user_id))
+        orch = _get_orchestrator()
+        if orch:
+            await orch.kill()
+        return {
+            "success": True,
+            "enabled": False,
+            "stopped": True,
+            "message": (
+                "Orchestrator disabled and in-flight investigations marked failed; "
+                "runs already executing stop at their own ceiling"
+            ),
+        }
+    except Exception as e:
+        logger.error("Error killing orchestrator: %s", e)
+        raise HTTPException(status_code=500, detail="Failed to kill the orchestrator")
+
+
+@router.post("/investigations/purge", dependencies=_PLATFORM_WRITE)
+async def purge_investigations(
+    current_user: User = Depends(get_current_active_user),
+):
+    """Hard reset: stop all running agents, delete every investigation
+    record (and its cascading logs), and wipe the on-disk workdir tree.
+
+    Triggered from the Settings → Auto Investigate "Clear All
+    Investigations" button.
+    """
+    orch = _get_orchestrator()
+    if not orch:
+        raise HTTPException(status_code=503, detail="Orchestrator not available")
+    # The purge keeps investigation_logs and the investigations they name;
+    # config_audit_log is not touched by it, so this row records who did it.
+    await asyncio.to_thread(
+        get_config_service(user_id=str(current_user.user_id)).record_audit,
+        config_type="orchestrator",
+        config_key="investigations",
+        action="purge",
+        old_value=None,
+        new_value=None,
+        change_reason="All investigations purged via API",
+    )
+    result = await orch.purge_all_investigations()
+    return {
+        "success": True,
+        "deleted": result.get("deleted", 0),
+        "message": f"Purged {result.get('deleted', 0)} investigations",
+    }
+
+
+# ---- Investigations ----
+
+
+@router.get("/investigations", dependencies=_AREA_READ)
+def list_investigations(status: Optional[str] = Query(None)):
+    """List all investigations with optional status filter."""
+    orch = _get_orchestrator()
+    if not orch:
+        return {"investigations": [], "count": 0}
+
+    investigations = _readable_investigations(status)
+    return {
+        "investigations": investigations,
+        "count": len(investigations),
+    }
+
+
+@router.get("/investigations/{investigation_id}", dependencies=_AREA_READ)
+def get_investigation(investigation_id: str):
+    """Get detailed information about a specific investigation."""
+    _require_readable(investigation_id)
+    orch = _get_orchestrator()
+    if not orch:
+        raise HTTPException(status_code=404, detail="Orchestrator not available")
+
+    inv = orch.get_investigation(investigation_id)
+    if not inv:
+        raise HTTPException(
+            status_code=404, detail=f"Investigation not found: {investigation_id}"
+        )
+
+    files = orch.workdir.list_files(investigation_id)
+    log = orch.workdir.get_log(investigation_id, tail=20)
+
+    return {
+        **inv,
+        "files": files,
+        "recent_log": log,
+    }
+
+
+@router.get(
+    "/investigations/{investigation_id}/files/{filename:path}",
+    dependencies=_AREA_READ,
+)
+def get_investigation_file(investigation_id: str, filename: str):
+    """Read a file from an investigation's working directory."""
+    _require_readable(investigation_id)
+    orch = _get_orchestrator()
+    if not orch:
+        raise HTTPException(status_code=404, detail="Orchestrator not available")
+
+    content = orch.workdir.read_file(investigation_id, filename)
+    if not content and not orch.workdir.exists(investigation_id):
+        raise HTTPException(
+            status_code=404, detail=f"Investigation not found: {investigation_id}"
+        )
+
+    is_json = filename.endswith(".json") or filename.endswith(".jsonl")
+
+    return {
+        "filename": filename,
+        "investigation_id": investigation_id,
+        "content": content,
+        "content_type": "application/json" if is_json else "text/plain",
+    }
+
+
+def _person(user: User, sid: Optional[str] = None) -> Dict[str, str]:
+    """Who a Human Ask runs as: a name for the row, a signed token for the tools."""
+    return {
+        "started_by": user.username,
+        "principal": tool_principal.mint(
+            user.username,
+            person_id=getattr(user, "principal_id", None)
+            or getattr(user, "user_id", None),
+            origin="person",
+            ttl=tool_principal.RUN_TTL,
+            sid=sid,
+        ),
+    }
+
+
+@router.post("/investigations/{investigation_id}/wake", dependencies=_RUN_AGENTS)
+def wake_investigation(
+    investigation_id: str,
+    http_request: Request,
+    user: User = Depends(get_current_user),
+):
+    """Restart a finished investigation by queueing a new one on the same case.
+
+    A run's id is derived from its investigation id and its ledger is terminal
+    once finished, so the same investigation cannot run twice. The failure stays
+    on record; the restart is a fresh Human Ask over the same workflow and findings.
+    A daily gaps run restarts as a gaps run: no Case, the same gap proposals. An
+    Emulate restarts as an Emulate, with no Case.
+    """
+    _require_readable(investigation_id)
+    orch = _get_orchestrator()
+    if not orch:
+        raise HTTPException(status_code=404, detail="Orchestrator not available")
+
+    inv = orch.get_investigation(investigation_id)
+    if not inv:
+        raise HTTPException(
+            status_code=404, detail=f"Investigation not found: {investigation_id}"
+        )
+
+    if inv.get("status") not in FINISHED_INVESTIGATION_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot restart investigation in status '{inv.get('status')}'",
+        )
+
+    from core.storage.intake_queue import insert_intake_trigger
+    from services.daemon.orchestrator import caseless_run_of
+
+    case_id = inv.get("case_id")
+    payload = {
+        "workflow_id": inv["workflow_id"],
+        "case_id": case_id,
+        "finding_ids": inv.get("trigger_ids") or [],
+        "hypothesis": orch.workdir.read_file(investigation_id, "hypotheses.txt")
+        or None,
+        **_person(user, tool_principal.sid_of(http_request)),
+    }
+    # A Human Ask with no case_id gets a Case. A gaps run reruns as a schedule
+    # intake with its gap proposals, an Emulate as a Human Ask; neither opens one.
+    caseless = None if case_id else caseless_run_of(investigation_id)
+    kind = "human_ask"
+    if caseless is not None:
+        kind = caseless.pop("kind")
+        payload.update(caseless)
+        if kind == "schedule":
+            payload["trigger_type"] = "manual"
+    insert_intake_trigger(
+        kind=kind,
+        priority=inv.get("priority") or "medium",
+        payload=payload,
+    )
+
+    return {
+        "success": True,
+        "case_id": case_id,
+        "message": (
+            f"New investigation queued on case {case_id}; "
+            f"{investigation_id} stays on record"
+            if case_id
+            else f"New investigation queued; {investigation_id} stays on record"
+        ),
+    }
+
+
+@router.post("/investigations/{investigation_id}/kill", dependencies=_KILL)
+def kill_investigation(investigation_id: str):
+    """Fail one live investigation; a finished or unknown one is left as it is."""
+    from core.storage.connection import get_db_manager
+    from core.storage.models import Investigation
+
+    _require_readable(investigation_id)
+    orch = _get_orchestrator()
+    if not orch:
+        raise HTTPException(status_code=404, detail="Orchestrator not available")
+
+    with get_db_manager().session_scope() as session:
+        killed = (
+            session.query(Investigation)
+            .filter(
+                Investigation.investigation_id == investigation_id,
+                Investigation.status.in_(LIVE_INVESTIGATION_STATUSES),
+            )
+            .update(
+                {
+                    "status": "failed",
+                    "current_activity": None,
+                    "master_review_notes": "Manually killed by user",
+                    "completed_at": utcnow(),
+                },
+                synchronize_session=False,
+            )
+        )
+        status = (
+            None
+            if killed
+            else session.query(Investigation.status)
+            .filter_by(investigation_id=investigation_id)
+            .scalar()
+        )
+
+    if not killed:
+        if status is None:
+            raise HTTPException(
+                status_code=404, detail=f"Investigation not found: {investigation_id}"
+            )
+        raise HTTPException(
+            status_code=409, detail=f"Cannot kill investigation in status '{status}'"
+        )
+
+    # The run belongs to the agent worker, so this marks the record and the
+    # run stops at its own ceiling. Reaping one mid-flight is #633.
+    state = orch.workdir.read_state(investigation_id)
+    state["status"] = "failed"
+    state["failure_reason"] = "Manually killed by user"
+    orch.workdir.write_state(investigation_id, state)
+
+    return {"success": True, "message": f"Investigation {investigation_id} killed"}
+
+
+@router.post("/investigations", dependencies=_RUN_AGENTS)
+def create_investigation(
+    request: InvestigationCreateRequest,
+    http_request: Request,
+    user: User = Depends(get_current_user),
+):
+    """Manually create a new investigation."""
+    from core.storage.intake_queue import insert_intake_trigger
+    from core.workflows.start_case import StartRefused, check_named
+
+    if request.case_id:
+        # A case the caller can't read is not found, as for any other start.
+        try:
+            check_named(request.case_id, False)
+        except StartRefused as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+    payload = {
+        "workflow_id": request.workflow_id,
+        "finding_ids": request.finding_ids,
+        "case_id": request.case_id,
+        "hypothesis": request.hypothesis,
+        "hypothesis_subjects": request.hypothesis_subjects,
+    }
+    if request.document:
+        payload["document"] = request.document
+    if request.no_case:
+        # A run opened on findings needs a Case, so no_case takes none.
+        if (
+            request.workflow_id != EMULATE_WORKFLOW
+            or request.case_id
+            or request.finding_ids
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=f"no_case is only for {EMULATE_WORKFLOW}, "
+                "with no case_id and no finding_ids",
+            )
+        payload["no_case"] = True
+    # The daemon copies these onto the run. The token is not a session, and the
+    # triage read drops it; the username is what the run row is attributed to.
+    payload.update(_person(user, tool_principal.sid_of(http_request)))
+
+    insert_intake_trigger(
+        kind="human_ask",
+        priority=request.priority or "medium",
+        payload=payload,
+    )
+
+    return {
+        "success": True,
+        "message": "Investigation queued for creation",
+        "workflow_id": request.workflow_id,
+    }
+
+
+# ---- Scan Existing Findings ----
+
+
+class ScanFindingsRequest(BaseModel):
+    severities: list = ["critical", "high"]
+
+
+@router.post("/scan-findings", dependencies=_RUN_AGENTS)
+def scan_existing_findings(request: ScanFindingsRequest):
+    """Insert detection trigger rows for matching findings not already investigated.
+
+    A scan is a rerun of Gate 1 by hand, not a Human Ask, so the row merges
+    and dedups with other detections. The intake tick ranks and launches them
+    when a slot is free.
+    """
+    from core.storage.connection import get_db_manager
+    from core.storage.models import Finding, Investigation
+
+    skipped_existing = 0
+
+    with get_db_manager().session_scope() as session:
+        already_investigated = set()
+        for inv in session.query(Investigation).all():
+            for tid in inv.trigger_ids or []:
+                already_investigated.add(tid)
+
+        findings = (
+            session.query(Finding)
+            .filter(Finding.severity.in_(request.severities))
+            .order_by(Finding.timestamp.desc())
+            .all()
+        )
+
+        to_investigate = []
+        for f in findings:
+            fid = f.finding_id
+            if fid in already_investigated:
+                skipped_existing += 1
+                continue
+            to_investigate.append({"finding_id": fid, "severity": f.severity})
+
+    from core.storage.intake_queue import insert_intake_trigger, intake_severity_band
+
+    queued = 0
+    for finding_data in to_investigate:
+        try:
+            trigger_id = insert_intake_trigger(
+                kind="detection",
+                priority=intake_severity_band(
+                    "detection",
+                    finding_severity=finding_data.get("severity"),
+                ),
+                finding_id=finding_data.get("finding_id"),
+                payload={"trigger_type": "scan"},
+            )
+            if trigger_id is not None:
+                queued += 1
+        except Exception as e:
+            logger.warning(
+                f"Failed to queue investigation for {finding_data.get('finding_id')}: {e}"
+            )
+
+    return {
+        "success": True,
+        "queued": queued,
+        "skipped_already_investigated": skipped_existing,
+        "total_matching": queued + skipped_existing,
+        "message": f"Queued {queued} findings for investigation"
+        + (f", {skipped_existing} already investigated" if skipped_existing else ""),
+    }
+
+
+# ---- Chain of Custody ----
+
+# Workdir files to include in the chain-of-custody package.
+_COC_WORKDIR_FILES = [
+    "state.json",
+    "context.md",
+    "hypotheses.txt",
+    "hypothesis_subjects.json",
+    "recall_keys.json",
+]
+
+
+def _assemble_chain_of_custody(investigation_id: str) -> Dict[str, Any]:
+    """Build the unified audit document for an investigation.
+
+    Queries the DB for investigation metadata, InvestigationLog rows,
+    LLMInteractionLog rows, and reads selected workdir files.
+    """
+    _require_readable(investigation_id)
+    from core.storage.connection import get_db_manager
+    from core.storage.models import Investigation, InvestigationLog, LLMInteractionLog
+    from core.storage.schemas import (
+        InvestigationLogSchema,
+        InvestigationSchema,
+        LLMInteractionLogSchema,
+    )
+
+    db_manager = get_db_manager()
+    result: Dict[str, Any] = {
+        "investigation": None,
+        "logs": [],
+        "llm_interactions": [],
+        "workdir_files": {},
+        "otel_trace_id": None,
+    }
+
+    with db_manager.session_scope() as session:
+        inv = (
+            session.query(Investigation)
+            .filter_by(investigation_id=investigation_id)
+            .first()
+        )
+        if inv is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Investigation not found: {investigation_id}",
+            )
+        result["investigation"] = InvestigationSchema.dump(inv)
+
+        # OTEL trace correlation: stored in workdir state if enabled
+        try:
+            orch = _get_orchestrator()
+            if orch:
+                state = orch.workdir.read_state(investigation_id)
+                tp = state.get("otel_traceparent", "")
+                if tp and "-" in tp:
+                    # traceparent format: 00-<trace_id>-<span_id>-<flags>
+                    parts = tp.split("-")
+                    if len(parts) >= 2:
+                        result["otel_trace_id"] = parts[1]
+        except Exception:
+            pass
+
+        from core.storage.connection import table_present
+
+        # Gone once python -m core.upgrade drops the old audit stores (#3310).
+        logs = (
+            session.query(InvestigationLog)
+            .filter_by(investigation_id=investigation_id)
+            .order_by(InvestigationLog.timestamp.asc())
+            .all()
+            if table_present(session, "investigation_logs")
+            else []
+        )
+        result["logs"] = InvestigationLogSchema.dump_many(logs)
+
+        llm_rows = (
+            session.query(LLMInteractionLog)
+            .filter_by(investigation_id=investigation_id)
+            .order_by(LLMInteractionLog.created_at.asc())
+            .all()
+        )
+        result["llm_interactions"] = LLMInteractionLogSchema.dump_many(llm_rows)
+
+    # Workdir files (best-effort; missing files are omitted)
+    try:
+        orch = _get_orchestrator()
+        if orch:
+            for fname in _COC_WORKDIR_FILES:
+                try:
+                    content = orch.workdir.read_file(investigation_id, fname)
+                    if content:
+                        result["workdir_files"][fname] = content
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    return result
+
+
+@router.get(
+    "/investigations/{investigation_id}/chain-of-custody", dependencies=_AREA_READ
+)
+def get_chain_of_custody(investigation_id: str):
+    """Return a unified audit document for an investigation.
+
+    Includes investigation metadata, chronological InvestigationLog rows,
+    LLM interaction traces, workdir files, and OTEL trace correlation.
+    """
+    return _assemble_chain_of_custody(investigation_id)
+
+
+@router.get("/investigations/{investigation_id}/export", dependencies=_AREA_READ)
+def export_investigation(investigation_id: str):
+    """Export the complete chain-of-custody package as a downloadable JSON file."""
+    payload = _assemble_chain_of_custody(investigation_id)
+    data = json.dumps(payload, indent=2, default=str).encode("utf-8")
+    filename = f"inv-{investigation_id}-chain-of-custody.json"
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

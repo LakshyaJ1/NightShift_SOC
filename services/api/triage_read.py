@@ -1,0 +1,1177 @@
+"""One read of the intake queue for the Triage screen.
+
+One row per alert, built from ``Finding``. Which group an alert is in is
+``alert_outcomes.alert_group``, the rule Overview reads: ``dismissed``, ``on_case``
+(``launched`` when its latest intake row launched, else ``merged``), ``excluded``,
+``queued`` or ``not_picked_up``. The latest intake row only adds detail. Ask and schedule
+rows have no alert and are all kept, with their own intake state. ``counts``
+cover all of them, as SQL aggregates. Kind, source, and state narrow only the returned rows,
+in SQL before the cap; only the rows returned are loaded and presented. Ranking
+is ``rank_intake_row``; this module does not keep a second sort key.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import date, datetime
+from typing import Optional
+
+from sqlalchemy import (
+    String,
+    and_,
+    case,
+    cast,
+    distinct,
+    exists,
+    func,
+    literal,
+    null,
+)
+from sqlalchemy.orm import aliased, noload
+
+from core.agents.projections import run_id_for
+from core.auth.permissions import case_read_clause
+from core.daemon_config import OrchestratorConfig
+from core.federation.lag import source_collection_lag
+from core.findings.alert_outcomes import _cases_for, alert_group
+from core.findings.arrival_counts import (
+    Window,
+    arrivals_today_by_source,
+    range_window,
+    utc_day_bounds,
+    window_fields,
+)
+from core.findings.source_evidence import project_finding_source_evidence_for_list
+from core.findings.source_link import resolve_source_link
+from core.storage.connection import get_db_manager
+from core.storage.models import (
+    Case,
+    Finding,
+    IntakeTrigger,
+    Investigation,
+    WorkflowRun,
+)
+from core.storage.shared_ioc_repository import CaseMatch
+from core.time import utcnow
+from services.daemon.orchestrator import _link_note, intake_rank_inputs, rank_intake_row
+
+ROW_CAP = 200
+ARRIVAL_INFO = (
+    "Arrivals count every finding stored today. The list is one row per alert."
+)
+_PICKUP_STATES = ("launched", "merged")
+# Alert states: Overview's groups spoken in Triage's words (see _rows). Not intake states.
+NOISE_STATE = "dismissed"
+NOT_PICKED_UP = "not_picked_up"
+EXCLUDED_STATE = "excluded"
+# An alert whose finding has no data_source counts and filters under this name.
+UNKNOWN_SOURCE = "Unknown"
+NOISE_LABEL = "Dismissed as noise"
+RESTRICTED_LABEL = "Added to a restricted case"
+# What a non-reader of a row's restricted case is not shown (#4359).
+_CASE_FIELDS = ("case_id", "merged_into", "linked_case", "merge_note", "run_id")
+
+ARRIVAL_INFO_24H = "Findings created in the last 24 hours with this data source. The list is one row per alert."
+ARRIVAL_INFO_ALL = "Arrivals count every finding stored. The list is one row per alert."
+_TRUST_FLOOR_INFO = {
+    "source": "Not recorded yet: Nightshift keeps no per-source trust score.",
+    "calculation": "The lowest score a finding needs before it is picked up automatically.",
+    "limit": "No score is computed, so no floor can be shown.",
+}
+# The ⓘ copy for each strip figure, worded from what _strip counts, per range.
+STRIP_INFO = {
+    "picked_up": {
+        "source": "Intake rows, all kinds, created today (UTC day). Alerts triage did not offer are left out.",
+        "calculation": "Rows that launched a workflow or merged into a case, divided by rows created today.",
+    },
+    "waiting": {
+        "source": "Alerts that arrived today (UTC day) and are waiting for triage.",
+        "calculation": "A count of alerts in the Waiting state right now, as Overview counts them. Noise-marked alerts, alerts on a case and alerts naming an excluded IP are left out; queued schedule and ask rows are not alerts.",
+    },
+    "cases_created_today": {
+        "source": "Intake rows launched today (UTC day) that opened a case.",
+        "calculation": "The number of distinct cases across those rows.",
+    },
+    "trust_floor": _TRUST_FLOOR_INFO,
+}
+STRIP_INFO_24H = {
+    "picked_up": {
+        "source": "Intake rows, all kinds, created in the last 24 hours. Alerts triage did not offer are left out.",
+        "calculation": "Rows that launched a workflow or merged into a case, divided by rows created in the last 24 hours.",
+    },
+    "waiting": {
+        "source": "Alerts that arrived in the last 24 hours and are waiting for triage.",
+        "calculation": STRIP_INFO["waiting"]["calculation"],
+    },
+    "cases_created_today": {
+        "source": "Intake rows launched in the last 24 hours that opened a case.",
+        "calculation": "The number of distinct cases across those rows.",
+    },
+    "trust_floor": _TRUST_FLOOR_INFO,
+}
+STRIP_INFO_ALL = {
+    "picked_up": {
+        "source": "Intake rows, all kinds, from any day. Alerts triage did not offer are left out.",
+        "calculation": "Rows that launched a workflow or merged into a case, divided by all rows.",
+    },
+    "waiting": {
+        "source": "Alerts waiting for triage, from any day.",
+        "calculation": "A count of alerts in the Waiting state right now, as Overview counts them. Noise-marked alerts, alerts on a case and alerts naming an excluded IP are left out; queued schedule and ask rows are not alerts.",
+    },
+    "cases_created_today": {
+        "source": "Intake rows from any day that launched and opened a case.",
+        "calculation": "The number of distinct cases across those rows.",
+    },
+    "trust_floor": _TRUST_FLOOR_INFO,
+}
+_ARRIVAL_INFOS = {
+    "today": ARRIVAL_INFO,
+    "24h": ARRIVAL_INFO_24H,
+    "all": ARRIVAL_INFO_ALL,
+}
+_STRIP_INFOS = {"today": STRIP_INFO, "24h": STRIP_INFO_24H, "all": STRIP_INFO_ALL}
+
+_KIND_LABELS = {
+    "detection": "Alert",
+    "schedule": "Schedule",
+    "human_ask": "Ask",
+    "case_review": "Review",
+}
+
+# One sentence each for the figures a row's breakdown does not have yet.
+BREAKDOWN_INFO = {
+    "trust": "Nightshift keeps no per-source trust score yet, so none is used in the ranking.",
+    "weight": "Nightshift keeps no per-row weight yet, so none is used in the ranking.",
+    "score": "No score is computed, so there is nothing to compare against a floor.",
+    "reason": (
+        "A case the alert joined, or why it was not picked up, read from its latest "
+        "intake row. A not-offered alert quotes triage's severity and confidence and "
+        "the review bar as they stood when triage finished."
+    ),
+}
+
+# An expiry says only that nobody looked: it is not a verdict on the alert.
+_NOT_PICKED_UP_REASONS = {
+    "ttl_expired": "Expired: no agent picked it up before its time in the queue ran out.",
+    "ttl_expired_autoops_off": (
+        "Expired while AutoOps was off: no agent could pick it up, "
+        "and nobody has looked at it."
+    ),
+    "excluded_ip": "Taken off the queue: it named an excluded IP at the time.",
+}
+
+
+def _not_picked_up_reason(row: IntakeTrigger) -> Optional[str]:
+    """What the alert's latest intake row says happened; None when it says nothing."""
+    if row.state == "not_offered":
+        return row.reason
+    return _NOT_PICKED_UP_REASONS.get(row.reason or "")
+
+
+def _iso(value: Optional[datetime]) -> Optional[str]:
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        value = value.replace(tzinfo=None)
+    return value.isoformat()
+
+
+def _naive(value: Optional[datetime]) -> Optional[datetime]:
+    if value is not None and value.tzinfo is not None:
+        return value.replace(tzinfo=None)
+    return value
+
+
+def _state_label(
+    state: str,
+    case_id: Optional[str],
+    merged_into: Optional[str],
+    case_ids: set[str],
+) -> tuple[str, Optional[str]]:
+    """Display word and the case door, when the id is still a case."""
+    if state == "queued":
+        return "Waiting for triage", None
+    if state == "launched":
+        if case_id:
+            return "Started a case", case_id
+        return "Picked up", None
+    if state == "merged":
+        # the door only when the id is still a case; never the id as the label
+        return "Added to a case", merged_into if merged_into in case_ids else None
+    if state == "expired":
+        return "Expired", None
+    if state == NOT_PICKED_UP:
+        return "Not picked up", None
+    if state == NOISE_STATE:
+        return NOISE_LABEL, None
+    if state == EXCLUDED_STATE:
+        return "Excluded", None
+    return state, None
+
+
+def _workflow(payload: dict, investigation_workflow: Optional[str]) -> str:
+    raw = payload.get("workflow_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    if investigation_workflow:
+        return investigation_workflow
+    return ""
+
+
+_DOCUMENT_KEYS = {"human_ask": "document", "schedule": "hypothesis"}
+# Payload keys a row returns (#5772): services/daemon/processor.py DISMISS_PRECEDENT_KEY.
+_PUBLIC_PAYLOAD_KEYS = ("dismiss_precedent",)
+
+
+def _document_line(kind: str, payload: dict) -> Optional[str]:
+    text = payload.get(_DOCUMENT_KEYS.get(kind))
+    if not isinstance(text, str):
+        return None
+    line = " ".join(text.split())
+    return line or None
+
+
+def _ranking(row: dict, now: datetime, config: OrchestratorConfig) -> dict:
+    ttl = config.intake_ttl_seconds
+    band, promoted, age, raised = intake_rank_inputs(
+        row,
+        now=now,
+        ttl_seconds=ttl,
+        promote_fraction=config.intake_ttl_promote_fraction,
+    )
+    return {
+        "severity_band": band,
+        "age_seconds": age,
+        "ttl_seconds": ttl,
+        "last_quarter": promoted,
+        # what launches it ahead of older rows in its band; null when nothing does
+        "raised_by": raised,
+    }
+
+
+def _sources(window: Window, now: datetime) -> list[dict]:
+    """Arrivals in ``window`` (all time when None) already keep enabled sources. Lag only annotates those."""
+    arrivals = {
+        row["data_source"]: row["count"] for row in arrivals_today_by_source(window)
+    }
+    lags = {row["source_id"]: row for row in source_collection_lag(now)}
+    sources = []
+    for name in sorted(arrivals):
+        lag = lags.get(name)
+        sources.append(
+            {
+                "data_source": name,
+                "arrivals": arrivals[name],
+                "lag_seconds": None if lag is None else lag["lag_seconds"],
+                "quiet": None if lag is None else lag["quiet"],
+            }
+        )
+    return sources
+
+
+# The source name of a row that is not an alert.
+_OTHER_SOURCES = {
+    "schedule": "Schedule",
+    "human_ask": "Ask",
+    "case_review": "Review",
+}
+
+
+def _finding_source(data_source):
+    return func.coalesce(func.nullif(data_source, ""), literal(UNKNOWN_SOURCE))
+
+
+def _other_source():
+    """The source name of a schedule, ask or case review row: it has no alert of its own."""
+    return case(
+        *(
+            (IntakeTrigger.kind == kind, literal(name))
+            for kind, name in _OTHER_SOURCES.items()
+        ),
+        else_=literal(UNKNOWN_SOURCE),
+    )
+
+
+def _rows(session, window: Window):
+    """Every alert in range as one row, plus the schedule and ask rows.
+
+    An alert's ``state`` comes from ``alert_group``. ``intake_id`` is its latest
+    intake row, null when it has none: a queued row is always the latest, since
+    only one may be queued per alert and a new row waits for the old to be decided.
+    ``arrived_at`` is when the alert arrived (an Ask or schedule row's own
+    creation); with ``window`` set only rows that arrived in it are kept.
+    """
+    newer = aliased(IntakeTrigger)
+    alert = session.query(
+        Finding.finding_id.label("finding_id"),
+        Finding.data_source.label("data_source"),
+        Finding.severity.label("severity"),
+        Finding.created_at.label("arrived_at"),
+        alert_group().label("grp"),
+    )
+    if window is not None:
+        start, end = window
+        alert = alert.filter(Finding.created_at >= start, Finding.created_at < end)
+    # OFFSET 0 keeps Postgres from inlining ``grp`` into each CASE and filter that
+    # reads it, so the group (and its exclusion scan) is computed once per alert.
+    alert = alert.offset(0).subquery("alerts")
+    alerts = (
+        session.query(
+            IntakeTrigger.id.label("intake_id"),
+            alert.c.finding_id.label("finding_id"),
+            cast(literal("detection"), String).label("kind"),
+            cast(
+                case(
+                    (alert.c.grp == "dismissed", literal(NOISE_STATE)),
+                    (
+                        alert.c.grp == "on_case",
+                        case(
+                            (IntakeTrigger.state == "launched", literal("launched")),
+                            else_=literal("merged"),
+                        ),
+                    ),
+                    (alert.c.grp == "excluded", literal(EXCLUDED_STATE)),
+                    (alert.c.grp == "scoring", literal("queued")),
+                    else_=literal(NOT_PICKED_UP),
+                ),
+                String,
+            ).label("state"),
+            _finding_source(alert.c.data_source).label("source"),
+            IntakeTrigger.priority.label("priority"),
+            alert.c.severity.label("severity"),
+            func.coalesce(IntakeTrigger.created_at, alert.c.arrived_at).label(
+                "created_at"
+            ),
+            # decided rows sort newest first by this; an undecided one by its arrival
+            func.coalesce(IntakeTrigger.decided_at, alert.c.arrived_at).label(
+                "order_at"
+            ),
+            alert.c.arrived_at.label("arrived_at"),
+        )
+        .select_from(alert)
+        .outerjoin(
+            IntakeTrigger,
+            and_(
+                IntakeTrigger.finding_id == alert.c.finding_id,
+                ~exists().where(
+                    newer.finding_id == IntakeTrigger.finding_id,
+                    newer.id > IntakeTrigger.id,
+                ),
+            ),
+        )
+    )
+    others = session.query(
+        IntakeTrigger.id,
+        IntakeTrigger.finding_id,
+        IntakeTrigger.kind,
+        IntakeTrigger.state,
+        _other_source(),
+        IntakeTrigger.priority,
+        cast(null(), String),
+        IntakeTrigger.created_at,
+        IntakeTrigger.decided_at,
+        IntakeTrigger.created_at,
+    ).filter(IntakeTrigger.kind != "detection")
+    if window is not None:
+        others = others.filter(
+            IntakeTrigger.created_at >= start, IntakeTrigger.created_at < end
+        )
+    return alerts.union_all(others).subquery("triage_rows")
+
+
+def _filtered(
+    query, rows, kind: Optional[str], source: Optional[str], state: Optional[str]
+):
+    if kind:
+        query = query.filter(rows.c.kind == kind)
+    if state:
+        query = query.filter(rows.c.state == state)
+    if source:
+        query = query.filter(rows.c.source == source)
+    return query
+
+
+# (intake_id, finding_id, state): an alert may have no intake row, and its state is the shared rule's.
+RowKey = tuple[Optional[int], Optional[str], str]
+# (kind, state, source, rows): one group of the triage rows.
+Group = tuple[str, str, str, int]
+
+
+def _page_keys(
+    session,
+    rows,
+    kind: Optional[str],
+    source: Optional[str],
+    state: Optional[str],
+    now: datetime,
+    config: OrchestratorConfig,
+    groups: list[Group],
+) -> tuple[list[RowKey], int]:
+    """``(intake_id, finding_id, state)`` of the rows shown, in order, and how many rows match."""
+    # The filters are equalities on the grouped columns, so the grouped counts
+    # already hold how many rows match; counting again would read every row.
+    matching = [
+        (row_state, n)
+        for row_kind, row_state, row_source, n in groups
+        if (not kind or row_kind == kind)
+        and (not state or row_state == state)
+        and (not source or row_source == source)
+    ]
+    matched = sum(n for _, n in matching)
+    # Every queued row, with only what rank_intake_row reads; never ORDER BY severity.
+    # Not read at all when the counts say no matching row is queued.
+    queued_rows = (
+        _filtered(
+            session.query(
+                rows.c.intake_id,
+                rows.c.kind,
+                rows.c.priority,
+                rows.c.created_at,
+                rows.c.finding_id,
+                rows.c.severity,
+            ).filter(rows.c.state == "queued"),
+            rows,
+            kind,
+            source,
+            state,
+        ).order_by(rows.c.intake_id)
+        if any(row_state == "queued" for row_state, _ in matching)
+        else ()
+    )
+    queued = []
+    for row_id, row_kind, priority, created, finding_id, severity in queued_rows:
+        row = {
+            "id": row_id,
+            "kind": row_kind,
+            "priority": priority,
+            "created_at": _naive(created),
+            "finding_id": finding_id,
+        }
+        if finding_id is not None:
+            row["_finding"] = {"severity": severity}
+        queued.append(row)
+    # The entity context the daemon's raised term reads, so both orders agree.
+    contexts = dict(
+        session.query(Finding.finding_id, Finding.entity_context).filter(
+            Finding.finding_id.in_(
+                {row["finding_id"] for row in queued if "_finding" in row}
+            )
+        )
+    )
+    for row in queued:
+        if "_finding" in row:
+            row["_finding"]["entity_context"] = contexts.get(row["finding_id"])
+    queued.sort(
+        key=lambda row: rank_intake_row(
+            row,
+            now=now,
+            ttl_seconds=config.intake_ttl_seconds,
+            promote_fraction=config.intake_ttl_promote_fraction,
+        )
+    )
+    keys: list[RowKey] = [
+        (row["id"], row["finding_id"], "queued") for row in queued[:ROW_CAP]
+    ]
+    room = ROW_CAP - len(keys)
+    if room > 0:
+        # Newest first; a decided row with no decided_at sorts last.
+        keys += [
+            (row_id, finding_id, row_state)
+            for row_id, finding_id, row_state in _filtered(
+                session.query(rows.c.intake_id, rows.c.finding_id, rows.c.state).filter(
+                    rows.c.state != "queued"
+                ),
+                rows,
+                kind,
+                source,
+                state,
+            )
+            .order_by(
+                rows.c.order_at.desc().nullslast(),
+                rows.c.intake_id.nullsfirst(),
+                rows.c.finding_id,
+            )
+            .limit(room)
+        ]
+    return keys, matched
+
+
+def _never_queued_id(finding_id: str) -> int:
+    """A stable negative id for a row with no intake id; intake ids are positive."""
+    digest = hashlib.sha256(finding_id.encode()).digest()
+    # 48 bits stay a safe integer in the browser
+    return -(int.from_bytes(digest[:6], "big") + 1)
+
+
+def _load(
+    session, keys: list[RowKey]
+) -> tuple[list[dict], dict[str, dict], dict[str, str], set[str]]:
+    """The shown rows in ``keys`` order, and only their findings, workflows, cases."""
+    if not keys:
+        return [], {}, {}, set()
+    ids = [row_id for row_id, _finding_id, _state in keys if row_id is not None]
+    by_id = {}
+    if ids:
+        by_id = {
+            row.id: row
+            for row in session.query(IntakeTrigger).filter(IntakeTrigger.id.in_(ids))
+        }
+    triggers = [by_id[row_id] for row_id in ids if row_id in by_id]
+    finding_ids = {fid for _row_id, fid, _state in keys if fid}
+    findings: dict[str, dict] = {}
+    if finding_ids:
+        # Triage never reads ``Finding.cases``; ``noload`` keeps it from loading
+        # each linked case's JSONB (#3656).
+        for finding in (
+            session.query(Finding)
+            .options(noload(Finding.cases), noload(Finding.mitre_prediction_rows))
+            .filter(Finding.finding_id.in_(finding_ids))
+        ):
+            findings[finding.finding_id] = {
+                "finding_id": finding.finding_id,
+                "severity": finding.severity,
+                "data_source": finding.data_source,
+                "external_id": finding.external_id,
+                "evidence_links": list(finding.evidence_links or []),
+                "entity_context": finding.entity_context,
+                "title": finding.title,
+                "description": finding.description,
+                "ai_enrichment": finding.ai_enrichment,
+                "created_at": finding.created_at,
+            }
+    # The case Overview counts an on-case alert under, for a row with no door of its own.
+    linked = {
+        finding_id: case.case_id
+        for finding_id, case in _cases_for(
+            session,
+            [fid for _row_id, fid, state in keys if fid and state in _PICKUP_STATES],
+        ).items()
+    }
+    inv_ids = {row.investigation_id for row in triggers if row.investigation_id}
+    workflows: dict[str, str] = {}
+    if inv_ids:
+        for inv_id, workflow_id in (
+            session.query(Investigation.investigation_id, Investigation.workflow_id)
+            .filter(Investigation.investigation_id.in_(inv_ids))
+            .all()
+        ):
+            workflows[inv_id] = workflow_id
+    # A run id is derived from the investigation, so only a recorded run earns a door.
+    derived = {inv_id: run_id_for(inv_id) for inv_id in inv_ids}
+    recorded: set[str] = set()
+    if derived:
+        recorded = {
+            run_id
+            for (run_id,) in session.query(WorkflowRun.run_id).filter(
+                WorkflowRun.run_id.in_(derived.values()),
+                WorkflowRun.deleted_at.is_(None),
+            )
+        }
+    merged = {row.merged_into for row in triggers if row.merged_into}
+    activities: dict[str, list] = {}
+    if merged:
+        activities = {
+            case_id: acts or []
+            for case_id, acts in session.query(Case.case_id, Case.activities)
+            .filter(Case.case_id.in_(merged))
+            .all()
+        }
+    case_ids = set(activities)
+    # Restricted cases the caller can't read, among every case a row names.
+    named = {
+        cid for row in triggers for cid in (row.case_id, row.merged_into) if cid
+    } | set(linked.values())
+    hidden: set[str] = set()
+    if named:
+        hidden = {
+            cid
+            for (cid,) in session.query(Case.case_id).filter(
+                Case.case_id.in_(named), ~case_read_clause()
+            )
+        }
+    rows = []
+    for row_id, finding_id, state in keys:
+        row = by_id.get(row_id) if row_id is not None else None
+        finding = findings.get(finding_id or "")
+        if row is None:
+            # an alert with no intake row
+            if finding is not None:
+                rows.append(
+                    _hide_restricted(
+                        _no_intake_row(finding, state, linked.get(finding_id or "")),
+                        hidden,
+                    )
+                )
+            continue
+        raw = row.payload if isinstance(row.payload, dict) else {}
+        # The signed tool principal is for the worker, not the queue. A reader of
+        # this row is not a holder of the internal token, and does not need it.
+        payload = {key: value for key, value in raw.items() if key != "principal"}
+        rows.append(
+            _hide_restricted(
+                {
+                    "id": row.id,
+                    "kind": row.kind,
+                    "state": state,
+                    "source": (
+                        _finding_name(finding)
+                        if row.kind == "detection"
+                        else _OTHER_SOURCES.get(row.kind, UNKNOWN_SOURCE)
+                    ),
+                    "priority": row.priority,
+                    "finding_id": row.finding_id,
+                    "payload": payload,
+                    "investigation_id": row.investigation_id,
+                    "run_id": (
+                        derived[row.investigation_id]
+                        if derived.get(row.investigation_id) in recorded
+                        else None
+                    ),
+                    "case_id": row.case_id,
+                    "merged_into": row.merged_into,
+                    "linked_case": linked.get(row.finding_id or ""),
+                    "merge_note": (
+                        _merge_note(row, activities.get(row.merged_into or "", []))
+                        if state == "merged"
+                        else None
+                    ),
+                    "reason": (
+                        _not_picked_up_reason(row) if state == NOT_PICKED_UP else None
+                    ),
+                    "created_at": _naive(row.created_at),
+                    "decided_at": _naive(row.decided_at),
+                },
+                hidden,
+            )
+        )
+    return rows, findings, workflows, case_ids
+
+
+def _hide_restricted(row: dict, hidden: set[str]) -> dict:
+    """A row on a case the caller can't read names no case, run or note."""
+    if hidden and any(row.get(f) in hidden for f in _CASE_FIELDS[:3]):
+        row.update(dict.fromkeys(_CASE_FIELDS), restricted=True)
+    return row
+
+
+def _finding_name(finding: Optional[dict]) -> str:
+    data_source = (finding or {}).get("data_source")
+    return (
+        data_source if isinstance(data_source, str) and data_source else UNKNOWN_SOURCE
+    )
+
+
+def _no_intake_row(finding: dict, state: str, linked_case: Optional[str]) -> dict:
+    """An alert no intake row ever named: not picked up, dismissed, or on a case."""
+    return {
+        "id": _never_queued_id(finding["finding_id"]),
+        "kind": "detection",
+        "state": state,
+        "source": _finding_name(finding),
+        "priority": None,
+        "finding_id": finding["finding_id"],
+        "payload": {},
+        "investigation_id": None,
+        "case_id": None,
+        "merged_into": None,
+        "linked_case": linked_case,
+        "merge_note": None,
+        "reason": None,
+        "created_at": _naive(finding.get("created_at")),
+        "decided_at": None,
+    }
+
+
+def _merge_note(row, case_activities: list) -> Optional[str]:
+    """What a merged row matched, from the Case's ``alert_added`` activity; None when unknown."""
+    if row.state != "merged":
+        return None
+    if row.reason == "finding_on_open_case":
+        return "already on this case"
+    if row.reason == "storm":
+        return f"joined storm case {row.merged_into}"
+    if row.reason != "entity_on_open_case":
+        return None
+    for activity in case_activities:
+        details = activity.get("details") if isinstance(activity, dict) else None
+        if (
+            isinstance(details, dict)
+            and activity.get("activity_type") == "alert_added"
+            and details.get("finding_id") == row.finding_id
+            and details.get("matched_key")
+        ):
+            return _link_note(
+                CaseMatch(
+                    row.merged_into,
+                    details["matched_key"],
+                    bool(details.get("same_alert")),
+                )
+            )
+    return None
+
+
+def _evidence(finding: Optional[dict]) -> Optional[dict]:
+    if not finding:
+        return None
+    projected = project_finding_source_evidence_for_list(
+        {"entity_context": finding.get("entity_context")}
+    )
+    context = projected.get("entity_context")
+    if not isinstance(context, dict):
+        return None
+    evidence = context.get("source_evidence")
+    return evidence if isinstance(evidence, dict) else None
+
+
+_VERDICT_SEVERITIES = ("critical", "high", "medium", "low")
+
+
+def _triage(finding: Optional[dict]) -> dict:
+    """What the daemon's triage saved for this alert, read as stored.
+
+    ``done`` carries the saved severity, category, confidence and reasoning; a
+    field triage did not give, or gave out of range, is null rather than a
+    default. ``failed`` is a recorded error with no saved result. ``skipped`` is
+    a storm member the daemon left untriaged for its storm case. ``none`` is no
+    result at all: not triaged yet, or it arrived while triage was off.
+    """
+    enrichment = (finding or {}).get("ai_enrichment")
+    enrichment = enrichment if isinstance(enrichment, dict) else {}
+    stored = enrichment.get("ai_triage")
+    result = stored.get("result") if isinstance(stored, dict) else None
+    if isinstance(result, dict) and result:
+        severity = result.get("severity")
+        category = result.get("category")
+        confidence = result.get("confidence")
+        reasoning = result.get("reasoning")
+        when = stored.get("timestamp")
+        return {
+            "state": "done",
+            "severity": severity if severity in _VERDICT_SEVERITIES else None,
+            "category": category if isinstance(category, str) and category else None,
+            "confidence": (
+                float(confidence)
+                if isinstance(confidence, (int, float))
+                and not isinstance(confidence, bool)
+                and 0.0 <= confidence <= 1.0
+                else None
+            ),
+            "reasoning": (
+                reasoning if isinstance(reasoning, str) and reasoning else None
+            ),
+            "triaged_at": when if isinstance(when, str) else None,
+        }
+    error = enrichment.get("ai_triage_error")
+    if isinstance(error, str) and error:
+        return {"state": "failed", "error": error}
+    if enrichment.get("ai_triage_skipped") == "storm":
+        when = enrichment.get("ai_triage_skipped_at")
+        return {
+            "state": "skipped",
+            "reason": "storm",
+            "skipped_at": when if isinstance(when, str) else None,
+        }
+    return {"state": "none"}
+
+
+_TI_OUTCOMES = ("hit", "no_hit", "nothing_to_check", "could_not_check")
+
+
+def _threat_intel_check(finding: Optional[dict]) -> Optional[dict]:
+    """The daemon's threat-intel outcome as stored; None when none was recorded."""
+    enrichment = ((finding or {}).get("ai_enrichment") or {}).get("enrichment")
+    check = (enrichment or {}).get("threat_intel_check")
+    if not isinstance(check, dict) or check.get("outcome") not in _TI_OUTCOMES:
+        return None
+    detail = check.get("detail")
+    return {
+        "outcome": check["outcome"],
+        "detail": detail if isinstance(detail, str) and detail else None,
+    }
+
+
+def _present(
+    row: dict,
+    finding: Optional[dict],
+    workflow: str,
+    case_ids: set[str],
+    now: datetime,
+    config: OrchestratorConfig,
+    link_configs: dict,
+) -> dict:
+    label, door = _state_label(
+        row["state"], row.get("case_id"), row.get("merged_into"), case_ids
+    )
+    if row.get("restricted") and row["state"] in _PICKUP_STATES:
+        label = RESTRICTED_LABEL
+    # On a case but no door of its own (a queued or expired row, or none): Overview's case.
+    elif door is None and row["state"] in _PICKUP_STATES:
+        door = row.get("linked_case")
+    dismissed = row["state"] == NOISE_STATE
+    ranking = _ranking(row, now, config)
+    created = row.get("created_at")
+    decided = row.get("decided_at")
+    pickup = None
+    if (
+        row["state"] in _PICKUP_STATES
+        and isinstance(created, datetime)
+        and isinstance(decided, datetime)
+    ):
+        pickup = (decided - created).total_seconds()
+    kind = row["kind"]
+    return {
+        "id": row["id"],
+        "kind": kind,
+        "kind_label": _KIND_LABELS.get(kind, kind),
+        "state": row["state"],
+        "state_label": label,
+        # the pill takes the noise tone
+        "dismissed": dismissed,
+        "source": row["source"],
+        **ranking,
+        "pickup_seconds": pickup,
+        "workflow_id": workflow,
+        "case_door": door,
+        "run_id": row.get("run_id"),
+        "merge_note": row.get("merge_note"),
+        "reason": row.get("reason"),
+        # Only what the Triage breakdown reads: the precedent a dismissal was weighed on.
+        "payload": {
+            k: v for k, v in row["payload"].items() if k in _PUBLIC_PAYLOAD_KEYS
+        },
+        "document": _document_line(kind, row["payload"]),
+        "source_link": (
+            resolve_source_link(finding, configs=link_configs)
+            if kind == "detection"
+            else None
+        ),
+        "source_evidence": _evidence(finding) if kind == "detection" else None,
+        "title": finding.get("title") if finding else None,
+        "description": finding.get("description") if finding else None,
+        "triage": _triage(finding) if kind == "detection" else None,
+        "threat_intel_check": (
+            _threat_intel_check(finding) if kind == "detection" else None
+        ),
+        "finding_id": row.get("finding_id"),
+        "created_at": _iso(created if isinstance(created, datetime) else None),
+        "decided_at": _iso(decided if isinstance(decided, datetime) else None),
+    }
+
+
+def _groups(session, rows) -> list[Group]:
+    """Row counts by kind, state, and source: the one read every count comes from."""
+    return [
+        (kind, state, name, n)
+        for kind, state, name, n in session.query(
+            rows.c.kind, rows.c.state, rows.c.source, func.count()
+        ).group_by(rows.c.kind, rows.c.state, rows.c.source)
+    ]
+
+
+def _counts(groups: list[Group]) -> dict:
+    """Every row by kind, source, and state, before filters and the cap."""
+    kinds: dict[str, int] = {}
+    sources: dict[str, int] = {}
+    states: dict[str, int] = {}
+    total = 0
+    for kind, state, name, n in groups:
+        total += n
+        kinds[kind] = kinds.get(kind, 0) + n
+        states[state] = states.get(state, 0) + n
+        sources[name] = sources.get(name, 0) + n
+    return {"total": total, "kind": kinds, "source": sources, "state": states}
+
+
+def _strip(session, groups: list[Group], counts: dict, window: Window) -> dict:
+    """The strip for ``window``, or every row when it is None."""
+    # A row the gate wrote down and never offered is not an offer it could pick up.
+    picked = session.query(
+        func.count(IntakeTrigger.id),
+        func.count(IntakeTrigger.id).filter(IntakeTrigger.state.in_(_PICKUP_STATES)),
+    ).filter(IntakeTrigger.state != "not_offered")
+    cases = session.query(func.count(distinct(IntakeTrigger.case_id))).filter(
+        IntakeTrigger.state == "launched",
+        IntakeTrigger.case_id.isnot(None),
+        IntakeTrigger.case_id != "",
+    )
+    if window is not None:
+        start, end = window
+        picked = picked.filter(
+            IntakeTrigger.created_at >= start, IntakeTrigger.created_at < end
+        )
+        cases = cases.filter(
+            IntakeTrigger.decided_at >= start, IntakeTrigger.decided_at < end
+        )
+    denominator, numerator = picked.one()
+    cases = cases.scalar()
+    # Alerts only, as Overview counts them; queued schedule and ask rows go in the sub-line.
+    waiting = sum(
+        n for kind, state, _, n in groups if kind == "detection" and state == "queued"
+    )
+    return {
+        "picked_up": {
+            "launched_or_merged": numerator,
+            "created_today": denominator,
+            "share": None if denominator == 0 else numerator / denominator,
+        },
+        "waiting": waiting,
+        "waiting_other": counts["state"].get("queued", 0) - waiting,
+        "cases_created_today": cases,
+    }
+
+
+def _finding_view(finding: dict) -> dict:
+    data_source = finding.get("data_source")
+    title = finding.get("title")
+    description = finding.get("description")
+    return {
+        "finding_id": finding.get("finding_id"),
+        "severity": finding.get("severity"),
+        "data_source": data_source if isinstance(data_source, str) else "",
+        "external_id": finding.get("external_id"),
+        "evidence_links": list(finding.get("evidence_links") or []),
+        "entity_context": finding.get("entity_context"),
+        "title": title if isinstance(title, str) else None,
+        "description": description if isinstance(description, str) else None,
+        "ai_enrichment": finding.get("ai_enrichment"),
+    }
+
+
+def _demo_triage(
+    findings: list[dict],
+    cases: list[dict],
+    *,
+    kind: Optional[str],
+    source: Optional[str],
+    state: Optional[str],
+    range: str,
+    window: Window,
+    now: datetime,
+) -> dict:
+    """One detection row per demo finding, in Overview's groups: dismissed, a linked case counts as launched, else not picked up.
+
+    With ``window`` set only findings that arrived in it are rows.
+    """
+    from core.findings.demo_reads import (
+        _noise,
+        _ord,
+        _when,
+        best_case_by_finding,
+        in_window,
+        parse_utc,
+    )
+    from services.daemon.orchestrator import rank_intake_row
+
+    linked = best_case_by_finding(cases)
+    case_ids = {
+        case_id
+        for case in cases
+        if isinstance((case_id := case.get("case_id")), str) and case_id
+    }
+    config = OrchestratorConfig()
+    built: list[dict] = []
+    for index, finding in enumerate(
+        sorted(findings, key=lambda row: row.get("finding_id") or ""), start=1
+    ):
+        finding_id = finding.get("finding_id")
+        if not isinstance(finding_id, str):
+            continue
+        case = linked.get(finding_id)
+        created = _when(finding)
+        if window is not None and not in_window(created, window):
+            continue
+        decided = parse_utc(case.get("created_at")) if case else None
+        view = _finding_view(finding)
+        view["noise_marked_at"] = _noise(finding)
+        case_id = case.get("case_id") if case else None
+        built.append(
+            {
+                "id": index,
+                "kind": "detection",
+                "state": (
+                    NOISE_STATE
+                    if view["noise_marked_at"]
+                    else "launched" if case else NOT_PICKED_UP
+                ),
+                "source": view["data_source"] or UNKNOWN_SOURCE,
+                "priority": None,
+                "finding_id": finding_id,
+                "payload": {},
+                "investigation_id": None,
+                "case_id": case_id if isinstance(case_id, str) else None,
+                "merged_into": None,
+                "created_at": created,
+                "decided_at": decided,
+                "_finding": view,
+            }
+        )
+
+    counts_kind: dict[str, int] = {}
+    counts_source: dict[str, int] = {}
+    counts_state: dict[str, int] = {}
+    for row in built:
+        row_kind = str(row["kind"])
+        row_state = str(row["state"])
+        counts_kind[row_kind] = counts_kind.get(row_kind, 0) + 1
+        counts_state[row_state] = counts_state.get(row_state, 0) + 1
+        counts_source[row["source"]] = counts_source.get(row["source"], 0) + 1
+
+    def _at(row: dict, field: str) -> Optional[datetime]:
+        value = row.get(field)
+        return value if isinstance(value, datetime) else None
+
+    # rows are already in range; a case also counts only when opened in the window
+    launched_today = sum(1 for row in built if row["state"] in _PICKUP_STATES)
+    cases_today = {
+        row["case_id"]
+        for row in built
+        if row["state"] == "launched"
+        and isinstance(row["case_id"], str)
+        and (window is None or in_window(_at(row, "decided_at"), window))
+    }
+    arrivals: dict[str, int] = {}
+    for row in built:
+        arrivals[row["source"]] = arrivals.get(row["source"], 0) + 1
+
+    selected = [
+        row
+        for row in built
+        if (not kind or row["kind"] == kind)
+        and (not state or row["state"] == state)
+        and (not source or row["source"] == source)
+    ]
+    queued = [row for row in selected if row["state"] == "queued"]
+    queued.sort(
+        key=lambda row: rank_intake_row(
+            row,
+            now=now,
+            ttl_seconds=config.intake_ttl_seconds,
+            promote_fraction=config.intake_ttl_promote_fraction,
+        )
+    )
+    decided_rows = [row for row in selected if row["state"] != "queued"]
+    # a not-picked-up row has no decision, so it sorts by its arrival, as live
+    decided_rows.sort(
+        key=lambda row: (
+            -_ord(_at(row, "decided_at") or _at(row, "created_at")),
+            row["id"],
+        )
+    )
+    shown = (queued + decided_rows)[:ROW_CAP]
+    link_configs: dict[str, dict[str, str]] = {}
+    presented = [
+        _present(row, row["_finding"], "", case_ids, now, config, link_configs)
+        for row in shown
+    ]
+    denominator = len(built)
+    return {
+        "rows": presented,
+        "matched": len(selected),
+        "strip": {
+            "picked_up": {
+                "launched_or_merged": launched_today,
+                "created_today": denominator,
+                "share": None if denominator == 0 else launched_today / denominator,
+            },
+            "waiting": 0,
+            "waiting_other": 0,
+            "cases_created_today": len(cases_today),
+        },
+        "counts": {
+            "total": len(built),
+            "kind": counts_kind,
+            "source": counts_source,
+            "state": counts_state,
+        },
+        "sources": [
+            {
+                "data_source": name,
+                "arrivals": arrivals[name],
+                "lag_seconds": None,
+                "quiet": None,
+            }
+            for name in sorted(arrivals)
+        ],
+        "range": range,
+        **window_fields(range, window),
+        "arrival_info": _ARRIVAL_INFOS[range],
+        "strip_info": _STRIP_INFOS[range],
+        "breakdown_info": BREAKDOWN_INFO,
+    }
+
+
+def triage_payload(
+    *,
+    kind: Optional[str] = None,
+    source: Optional[str] = None,
+    state: Optional[str] = None,
+    day: Optional[date] = None,
+    now: Optional[datetime] = None,
+    range: str = "today",
+) -> dict:
+    """Queued rows by ``rank_intake_row``, then decided rows newest first.
+
+    ``range="today"`` keeps rows that arrived on ``day`` (the UTC day by
+    default), ``"24h"`` rows from the 24 hours before ``now``, and ``"all"``
+    every row. One window bounds every count.
+    """
+    if now is None:
+        now = utcnow()
+    if now.tzinfo is not None:
+        now = now.replace(tzinfo=None)
+    if day is None:
+        day = now.date()
+    window = utc_day_bounds(day) if range == "today" else range_window(range, now)
+    from core.config import is_demo_mode
+
+    if is_demo_mode():
+        from core.findings.demo_reads import load_demo
+
+        findings, cases = load_demo()
+        return _demo_triage(
+            findings,
+            cases,
+            kind=kind,
+            source=source,
+            state=state,
+            range=range,
+            window=window,
+            now=now,
+        )
+    config = OrchestratorConfig()
+    with get_db_manager().session_scope() as session:
+        # One snapshot for every read: a row claimed between the queued and
+        # decided queries would otherwise be listed twice.
+        session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        rows = _rows(session, window)
+        groups = _groups(session, rows)
+        counts = _counts(groups)
+        strip = _strip(session, groups, counts, window)
+        keys, matched = _page_keys(
+            session, rows, kind, source, state, now, config, groups
+        )
+        shown, findings, workflows, case_ids = _load(session, keys)
+    link_configs: dict[str, dict[str, str]] = {}
+    presented = []
+    for row in shown:
+        finding = findings.get(row["finding_id"]) if row.get("finding_id") else None
+        if finding is not None:
+            row["_finding"] = finding
+        workflow = _workflow(
+            row["payload"], workflows.get(row.get("investigation_id") or "")
+        )
+        presented.append(
+            _present(row, finding, workflow, case_ids, now, config, link_configs)
+        )
+    return {
+        "rows": presented,
+        "matched": matched,
+        "strip": strip,
+        "counts": counts,
+        "sources": _sources(window, now),
+        "range": range,
+        **window_fields(range, window),
+        "arrival_info": _ARRIVAL_INFOS[range],
+        "strip_info": _STRIP_INFOS[range],
+        "breakdown_info": BREAKDOWN_INFO,
+    }

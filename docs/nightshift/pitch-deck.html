@@ -1,0 +1,1000 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nightshift: the AI analyst that never clocks out</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300;0,9..144,400;0,9..144,500;0,9..144,600;1,9..144,300;1,9..144,400&family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --ink-0:#05080f; --ink-1:#0a1020; --ink-2:#0f182b; --ink-3:#17233b; --line:#25354f; --line-soft:#182640;
+  --text:#e9eef8; --text-2:#b0bbd0; --text-3:#8190ab;
+  --moon:#c6dbff; --moon-2:#8fb2ec; --moon-dim:#5878ab; --moon-bg:rgba(143,178,236,.09);
+  --gold:#f2b84b; --gold-2:#ffd88a; --gold-bg:rgba(242,184,75,.10); --gold-line:rgba(242,184,75,.55);
+  --threat:#ff8f7e; --threat-bg:rgba(255,143,126,.11); --ok:#8fd9b6;
+  --display:'Fraunces','Iowan Old Style','Palatino Linotype',Palatino,Georgia,serif;
+  --body:'Hanken Grotesk','Segoe UI Variable Text','Segoe UI',system-ui,-apple-system,Roboto,sans-serif;
+  --mono:'JetBrains Mono','Cascadia Code','Cascadia Mono',Consolas,'SF Mono',Menlo,monospace;
+  --ease:cubic-bezier(.16,1,.3,1);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--ink-0);overflow:hidden;color:var(--text);font-family:var(--body);-webkit-font-smoothing:antialiased}
+::selection{background:var(--moon);color:var(--ink-0)}
+:focus-visible{outline:2px solid var(--moon);outline-offset:3px;border-radius:4px}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+code,.mono{font-family:var(--mono)}
+
+#viewport{position:fixed;inset:0;overflow:hidden}
+#stage{position:absolute;left:50%;top:50%;width:1920px;height:1080px;transform:translate(-50%,-50%) scale(var(--s,1));transform-origin:center center;
+  background:
+   radial-gradient(1200px 700px at 88% -8%,rgba(120,160,230,.16),transparent 62%),
+   radial-gradient(900px 600px at -6% 108%,rgba(60,90,150,.17),transparent 60%),
+   linear-gradient(180deg,var(--ink-1),var(--ink-0) 85%);
+  overflow:hidden}
+.sky{position:absolute;inset:0;pointer-events:none}
+.sky i{position:absolute;border-radius:50%;background:#dfe9ff}
+.sky i.tw{animation:twinkle 4.6s ease-in-out infinite}
+@keyframes twinkle{0%,100%{opacity:.15}50%{opacity:.75}}
+
+/* ---------- slides ---------- */
+.slide{position:absolute;inset:0;padding:84px 120px 120px;display:none}
+.slide.on{display:block;animation:sIn .55s var(--ease) both}
+@keyframes sIn{from{opacity:0}to{opacity:1}}
+.rv{opacity:0}
+.slide.on .rv{animation:rise .8s var(--ease) both;animation-delay:calc(var(--i,0)*95ms + 90ms)}
+@keyframes rise{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:none}}
+.slide.on .rvx{animation:fadeonly .9s ease both;animation-delay:calc(var(--i,0)*95ms + 90ms)}
+.rvx{opacity:0}
+@keyframes fadeonly{from{opacity:0}to{opacity:1}}
+
+.h{font-family:var(--display);font-weight:400;font-size:70px;line-height:1.05;letter-spacing:-.018em;max-width:1560px;text-wrap:balance;font-variation-settings:"opsz" 144,"SOFT" 40}
+.h em{font-style:italic;font-weight:300;color:var(--moon)}
+.h .g{color:var(--gold)}
+.lead{font-size:30px;line-height:1.45;color:var(--text-2);max-width:1200px;text-wrap:pretty}
+.lead b{color:var(--text);font-weight:600}
+.g{color:var(--gold)} .m{color:var(--moon)}
+.tiny{font-size:21px;color:var(--text-3);line-height:1.4}
+.pill{display:inline-flex;align-items:center;gap:10px;font-family:var(--mono);font-size:21px;padding:6px 16px;border-radius:999px;border:1px solid var(--line);color:var(--text-2);white-space:nowrap}
+.pill.moon{border-color:var(--moon-dim);color:var(--moon);background:var(--moon-bg)}
+.pill.gold{border-color:var(--gold-line);color:var(--gold);background:var(--gold-bg)}
+
+/* ---------- chrome ---------- */
+.chrome{position:absolute;inset:0;pointer-events:none;z-index:30}
+.chrome .brand{position:absolute;left:120px;bottom:38px;font-family:var(--display);font-size:25px;color:var(--text-3);letter-spacing:.01em;display:flex;align-items:center;gap:12px}
+.chrome .brand svg{width:22px;height:22px}
+.chrome .hint{position:absolute;left:50%;bottom:40px;transform:translateX(-50%);font-size:19px;color:var(--text-3);opacity:.75;white-space:nowrap}
+.chrome .hint kbd{font-family:var(--mono);font-size:17px;border:1px solid var(--line);border-radius:5px;padding:1px 7px;margin:0 3px;color:var(--text-2)}
+.chrome .count{position:absolute;right:120px;bottom:38px;font-family:var(--mono);font-size:23px;color:var(--text-3);font-variant-numeric:tabular-nums;letter-spacing:.04em}
+.chrome .count b{color:var(--text);font-weight:500}
+#bar{position:fixed;left:0;top:0;height:4px;width:100%;background:linear-gradient(90deg,var(--moon-dim),var(--moon));transform-origin:left;transform:scaleX(0);transition:transform .6s var(--ease);z-index:50}
+.zone{position:absolute;top:0;bottom:0;width:104px;z-index:25;cursor:pointer;display:flex;align-items:center;justify-content:center;opacity:0;transition:opacity .25s}
+.zone:hover{opacity:1;background:linear-gradient(90deg,rgba(143,178,236,.07),transparent)}
+.zone.zr:hover{background:linear-gradient(270deg,rgba(143,178,236,.07),transparent)}
+.zone svg{width:34px;height:34px;stroke:var(--moon);fill:none;stroke-width:2}
+.zl{left:0}.zr{right:0}
+#notes{position:fixed;left:0;right:0;bottom:0;z-index:60;background:rgba(5,8,15,.94);border-top:1px solid var(--line);padding:18px 7vw 22px;font-size:clamp(15px,1.55vw,24px);line-height:1.5;color:var(--text);transform:translateY(102%);transition:transform .35s var(--ease)}
+#notes small{display:block;font-family:var(--mono);font-size:.7em;color:var(--moon);margin-bottom:6px;letter-spacing:.06em}
+body.notes #notes{transform:none}
+
+/* ---------- 1 title ---------- */
+.s-title .main{position:absolute;left:120px;top:250px;width:1000px}
+.s-title h1{font-family:var(--display);font-weight:300;font-size:176px;line-height:.92;letter-spacing:-.035em;font-variation-settings:"opsz" 144,"SOFT" 60}
+.s-title h1 span{font-style:italic;color:var(--moon)}
+.s-title .tag{font-family:var(--display);font-size:46px;line-height:1.18;margin-top:46px;font-weight:400;color:var(--text);max-width:1000px;text-wrap:balance}
+.s-title .tag .g{font-style:italic}
+.s-title .sub{margin-top:34px;font-size:28px;line-height:1.45;color:var(--text-2);max-width:820px}
+.s-title .foot{position:absolute;left:120px;bottom:110px;display:flex;gap:16px;align-items:center}
+.moonart{position:absolute;right:70px;top:130px;width:820px;height:820px;overflow:visible}
+.moonart .ring{stroke-dasharray:1;stroke-dashoffset:1}
+.slide.on .moonart .ring{animation:drawring 2.2s var(--ease) .2s forwards}
+@keyframes drawring{to{stroke-dashoffset:0}}
+.moonart .tick{opacity:0}
+.slide.on .moonart .tick{animation:fadeonly .6s ease forwards;animation-delay:calc(.5s + var(--k)*28ms)}
+.moonart .moondisc{opacity:0;transform:translateY(24px)}
+.slide.on .moonart .moondisc{animation:rise 1.4s var(--ease) .35s forwards}
+.moonart .alertdot{opacity:0}
+.slide.on .moonart .alertdot{animation:fadeonly .5s ease 2.1s forwards}
+.moonart .alertdot circle.p{transform-box:fill-box;transform-origin:center;animation:ping 2.4s ease-out 2.4s infinite}
+@keyframes ping{0%{transform:scale(1);opacity:.7}100%{transform:scale(3.6);opacity:0}}
+
+/* ---------- 2 problem ---------- */
+.s-problem .grid{display:grid;grid-template-columns:790px 1fr;gap:96px;margin-top:44px}
+.feed{position:relative;height:640px;border:1px solid var(--line);border-radius:18px;background:rgba(10,16,32,.7);overflow:hidden}
+.feed .fh{display:flex;align-items:baseline;justify-content:space-between;padding:24px 30px 18px;border-bottom:1px solid var(--line-soft)}
+.feed .ctr{font-family:var(--display);font-size:84px;line-height:1;font-variant-numeric:tabular-nums;font-weight:400;letter-spacing:-.02em}
+.feed .cl{font-size:22px;color:var(--text-3);text-align:right;line-height:1.3}
+.feed .rows{height:calc(100% - 128px);overflow:hidden;-webkit-mask-image:linear-gradient(180deg,#000 72%,transparent);mask-image:linear-gradient(180deg,#000 72%,transparent)}
+.row{display:grid;grid-template-columns:104px 108px 1fr;align-items:center;gap:6px;padding:0 30px;height:56px;flex:none;overflow:hidden;font-size:23px;color:var(--text-2);border-bottom:1px solid var(--line-soft)}
+.row .t{font-family:var(--mono);font-size:20px;color:var(--text-3)}
+.row .s{font-family:var(--mono);font-size:18px;letter-spacing:.06em;color:var(--text-3)}
+.row.crit{background:var(--threat-bg);color:var(--text);outline:1px solid rgba(255,143,126,.5);outline-offset:-1px}
+.row.crit .s{color:var(--threat);font-weight:500}
+.feed .note{position:absolute;right:20px;bottom:12px;font-size:19px;color:var(--text-3);background:rgba(10,16,32,.85);padding:2px 8px;border-radius:6px}
+.pts{display:flex;flex-direction:column;gap:0}
+.pt{padding:26px 0 28px;border-top:1px solid var(--line)}
+.pt:first-child{border-top:0;padding-top:4px}
+.pt h3{font-family:var(--display);font-weight:400;font-size:44px;line-height:1.1;letter-spacing:-.01em;margin-bottom:12px}
+.pt p{font-size:27px;line-height:1.42;color:var(--text-2);max-width:700px}
+.s-problem .verdict{margin-top:22px;font-family:var(--display);font-style:italic;font-weight:300;font-size:40px;line-height:1.2;color:var(--text);max-width:760px}
+
+/* ---------- 3 solution ---------- */
+.pipe{position:relative;margin-top:120px;display:grid;grid-template-columns:repeat(6,1fr)}
+.pipe .zonel{height:34px;font-size:22px;color:var(--text-3);font-family:var(--mono);letter-spacing:.04em;padding-left:2px;display:flex;align-items:flex-end;padding-bottom:12px}
+.pipe .zonel.z1{grid-column:1/5;color:var(--moon)}
+.pipe .zonel.z2{grid-column:5/6;color:var(--gold);justify-content:center}
+.pipe .zonel.z3{grid-column:6/7;justify-content:center}
+.pipe .track{grid-column:1/-1;position:relative;height:50px}
+.pipe .track::before{content:"";position:absolute;left:8.33%;right:8.33%;top:24px;height:2px;background:linear-gradient(90deg,var(--moon-dim) 0 66.6%,var(--gold-line) 66.6% 83.3%,var(--line) 83.3%)}
+.pipe .mk{position:absolute;top:10px;width:30px;height:30px;margin-left:-15px;border-radius:50%;background:var(--ink-1);border:2px solid var(--moon-dim)}
+.pipe .mk.gate{width:48px;height:48px;margin-left:-24px;top:1px;border:2px solid var(--gold);background:var(--gold-bg)}
+.pipe .mk.end{border-color:var(--line);}
+.pipe .dot{position:absolute;top:17px;left:8.33%;width:16px;height:16px;margin-left:-8px;border-radius:50%;background:var(--moon);box-shadow:0 0 0 6px rgba(198,219,255,.14)}
+.slide.on .pipe .dot{animation:travel 9s linear 1s infinite}
+@keyframes travel{0%{left:8.33%;opacity:0;background:var(--moon)}4%{opacity:1}
+ 50%{left:75%;background:var(--moon)}52%{background:var(--gold);box-shadow:0 0 0 7px rgba(242,184,75,.2)}
+ 66%{left:75%;background:var(--gold)}78%{left:91.66%;background:var(--moon)}92%{left:91.66%;opacity:1}100%{left:91.66%;opacity:0}}
+.slide.on .pipe .mk.gate{animation:gatepulse 9s ease-in-out 1s infinite}
+@keyframes gatepulse{0%,46%,70%,100%{box-shadow:0 0 0 0 rgba(242,184,75,0)}52%,64%{box-shadow:0 0 0 14px rgba(242,184,75,.18)}}
+.pipe .st{padding:20px 14px 0 0;text-align:center}
+.pipe .st h4{font-family:var(--display);font-weight:400;font-size:34px;line-height:1.12;margin-bottom:10px}
+.pipe .st p{font-size:23px;line-height:1.38;color:var(--text-3);padding:0 8px}
+.pipe .st.gold h4{color:var(--gold)}
+.four{display:grid;grid-template-columns:repeat(4,1fr);margin-top:110px;border-top:1px solid var(--line)}
+.four div{padding:26px 34px 0 0}
+.four div+div{padding-left:34px;border-left:1px solid var(--line-soft)}
+.four h4{font-family:var(--display);font-weight:500;font-size:31px;line-height:1.12;margin-bottom:10px}
+.four p{font-size:23px;line-height:1.42;color:var(--text-2)}
+
+/* ---------- 4 build without APIs ---------- */
+.s-build .cols{display:grid;grid-template-columns:600px minmax(0,1fr);gap:70px;margin-top:40px}
+.hand h3,.wrote h3{font-family:var(--display);font-weight:400;font-size:36px;margin-bottom:22px;color:var(--text-2)}
+.wrote h3{color:var(--moon)}
+.hand ul{list-style:none;border-top:1px solid var(--line)}
+.hand li{position:relative;padding:15px 0 15px;border-bottom:1px solid var(--line-soft);font-size:26px;line-height:1.25;color:var(--text-2)}
+.hand li small{display:block;font-size:20px;color:var(--text-3);margin-top:3px}
+.hand li .w{position:relative;display:inline-block}
+.hand li .w::after{content:"";position:absolute;left:-4px;right:-4px;top:54%;height:3px;background:var(--threat);transform:scaleX(0);transform-origin:left}
+.slide.on .hand li .w::after{animation:strike .5s var(--ease) forwards;animation-delay:calc(4.4s + var(--i)*140ms)}
+@keyframes strike{to{transform:scaleX(1)}}
+.slide.on .hand li{animation:dim .8s ease forwards;animation-delay:calc(4.5s + var(--i)*140ms)}
+@keyframes dim{to{color:var(--text-3)}}
+.hand .drift{margin-top:22px;font-size:24px;color:var(--text-3);font-style:italic}
+.code{font-family:var(--mono);font-size:22px;line-height:1.6;background:#070d1a;border:1px solid var(--line);border-radius:14px;padding:26px 32px;color:#cdd8ee;white-space:pre;position:relative;overflow:hidden}
+.code .ln{display:block;clip-path:inset(0 100% 0 0);opacity:.0}
+.slide.on .code .ln{animation:reveal .55s steps(28,end) forwards;animation-delay:calc(1.9s + var(--k)*260ms)}
+@keyframes reveal{from{clip-path:inset(0 100% 0 0);opacity:1}to{clip-path:inset(0 0 0 0);opacity:1}}
+.code .kw{color:#9cc3ff}.code .fn{color:var(--moon);font-weight:500}.code .st{color:#9fd9bf}.code .cm{color:var(--text-3)}.code .ty{color:#c3b6ff}
+.code .tagc{position:absolute;right:18px;top:14px;font-size:18px;color:var(--text-3)}
+.three{margin-top:26px;border-top:1px solid var(--moon-dim)}
+.three>div{display:grid;grid-template-columns:250px 1fr;grid-template-rows:auto auto;column-gap:22px;padding:11px 0 10px;border-bottom:1px solid var(--line-soft);opacity:0;align-items:center}
+.slide.on .three>div{animation:rise .8s var(--ease) both;animation-delay:calc(4.0s + var(--k)*420ms)}
+.three h4{font-family:var(--display);font-weight:500;font-size:29px;grid-row:1/3;line-height:1.1}
+.three code{font-size:21px;line-height:1.4;color:var(--moon);white-space:nowrap;background:var(--moon-bg);padding:8px 14px;border-radius:8px;overflow:hidden;text-overflow:ellipsis;display:block}
+.three p{font-size:21px;color:var(--text-3);margin-top:5px;line-height:1.25}
+.s-build .eq{margin-top:26px;font-family:var(--display);font-size:38px;font-weight:300;font-style:italic;color:var(--text)}
+.s-build .eq b{font-weight:500;color:var(--moon);font-style:normal}
+.s-build .fine{position:absolute;left:120px;right:120px;bottom:100px;font-size:21px;color:var(--text-3);display:flex;justify-content:space-between;align-items:center;gap:30px}
+.replay{font-family:var(--mono);font-size:19px;color:var(--moon);border:1px solid var(--moon-dim);border-radius:999px;padding:5px 16px;pointer-events:auto}
+.replay:hover{background:var(--moon-bg)}
+
+/* ---------- 5 architecture ---------- */
+.s-arch .h{font-size:56px}
+.arch{position:absolute;left:120px;top:225px;width:1680px;height:640px}
+.arch svg{width:1680px;height:640px;overflow:visible}
+.arch text{font-family:var(--body);fill:var(--text)}
+.arch .t1{font-size:27px;font-weight:600}
+.arch .t2{font-size:22px;fill:var(--text-3)}
+.arch .lab{font-size:20px;fill:var(--text-3)}
+.arch .mono{font-family:var(--mono)}
+.arch .box{fill:var(--ink-2);stroke:var(--line);stroke-width:1.5}
+.arch .box.gwb{stroke:var(--moon-dim)}
+.arch .chip{fill:var(--ink-3);stroke:none}
+.arch .link{fill:none;stroke:var(--moon-dim);stroke-width:2;transition:opacity .4s}
+.arch .link.thin{stroke:var(--line);stroke-width:1.6}
+.arch .link.dash{stroke-dasharray:7 7;stroke:var(--line)}
+.arch .gate{fill:var(--gold);transition:filter .3s}
+.arch .gate.open{filter:drop-shadow(0 0 14px rgba(242,184,75,.7))}
+.arch .gatelab{fill:var(--gold);font-size:22px;font-weight:600}
+.arch [data-r]{transition:opacity .4s}
+.arch.focus [data-r]{opacity:.16}
+.arch.focus [data-r].hot{opacity:1}
+.arch .pk{transition:opacity .4s}
+.legend{position:absolute;left:120px;right:120px;bottom:104px;display:flex;align-items:center;gap:36px;font-size:22px;color:var(--text-3)}
+.legend .rt{pointer-events:auto;font-family:var(--mono);font-size:19px;border:1px solid var(--line);border-radius:999px;padding:5px 16px;color:var(--text-2)}
+.legend .rt:hover,.legend .rt.act{border-color:var(--moon);color:var(--moon);background:var(--moon-bg)}
+.legend .rt.gold{border-color:var(--gold-line);color:var(--gold)}
+.legend .rt.gold.act,.legend .rt.gold:hover{background:var(--gold-bg);border-color:var(--gold)}
+.legend .sw{display:inline-block;width:14px;height:14px;border-radius:50%;vertical-align:-1px;margin-right:9px}
+
+/* ---------- 6 stepper ---------- */
+.s-step .h{font-size:60px}
+.stepwrap{display:grid;grid-template-columns:620px 1fr;gap:56px;margin-top:30px}
+.steps{list-style:none;position:relative;align-self:start}
+.steps::before{content:"";position:absolute;left:19px;top:20px;bottom:20px;width:1px;background:var(--line)}
+.steps li{position:relative;display:grid;grid-template-columns:40px 1fr;gap:20px;padding:6px 0;cursor:pointer;text-align:left;pointer-events:auto}
+.steps .n{position:relative;z-index:1;width:40px;height:40px;border-radius:50%;background:var(--ink-1);border:1.5px solid var(--line);display:grid;place-items:center;font-family:var(--mono);font-size:19px;color:var(--text-3);transition:all .35s var(--ease)}
+.steps .tt{font-size:28px;font-weight:600;color:var(--text-3);line-height:40px;transition:color .3s}
+.steps .dd{font-size:22px;line-height:1.38;color:var(--text-2);max-height:0;overflow:hidden;opacity:0;transition:max-height .5s var(--ease),opacity .4s}
+.steps li.done .n{border-color:var(--moon-dim);color:var(--moon-2)}
+.steps li.done .tt{color:var(--text-2)}
+.steps li.act .n{background:var(--moon);color:var(--ink-0);border-color:var(--moon);transform:scale(1.08)}
+.steps li.act .tt{color:var(--text)}
+.steps li.act .dd{max-height:150px;opacity:1;padding-bottom:6px}
+.steps li.human.act .n{background:var(--gold);border-color:var(--gold)}
+.steps li.human .n{border-color:var(--gold-line)}
+.steps li.human.act .tt{color:var(--gold)}
+.pane{position:relative;height:650px;border:1px solid var(--line);border-radius:18px;background:rgba(9,15,29,.82);overflow:hidden}
+.pane .bar{display:flex;gap:10px;align-items:center;padding:14px 22px;border-bottom:1px solid var(--line-soft);font-family:var(--mono);font-size:19px;color:var(--text-3)}
+.pane .bar i{width:11px;height:11px;border-radius:50%;background:var(--line)}
+.pane .bar span{margin-left:8px}
+.pane .bar .smp{margin-left:auto;font-size:17px;color:var(--text-3);border:1px dashed var(--line);border-radius:999px;padding:1px 12px}
+.pv{position:absolute;left:0;right:0;top:56px;bottom:0;padding:30px 38px;display:none}
+.pv.on{display:block;animation:pvin .5s var(--ease) both}
+@keyframes pvin{from{opacity:0;transform:translateX(26px)}to{opacity:1;transform:none}}
+.term{font-family:var(--mono);font-size:24px;line-height:1.75;color:#cdd8ee}
+.term .p{color:var(--moon)} .term .d{color:var(--text-3)} .term .th{color:var(--threat)}
+.term .ln{display:block}
+.pv.on .term .ln{opacity:0;animation:fadeonly .3s ease forwards;animation-delay:calc(var(--k)*260ms + 150ms)}
+.cap{margin-top:28px;font-size:26px;line-height:1.45;color:var(--text-2);max-width:880px}
+.cap b{color:var(--text);font-weight:600}
+.xcard{border:1px solid var(--line);border-radius:14px;padding:22px 26px;background:var(--ink-2)}
+.xcard.ai{border-color:var(--moon-dim);background:linear-gradient(180deg,rgba(143,178,236,.10),rgba(143,178,236,.03))}
+.xcard.gold{border-color:var(--gold-line);background:linear-gradient(180deg,rgba(242,184,75,.10),rgba(242,184,75,.03))}
+.xcard h5{font-family:var(--display);font-weight:500;font-size:33px;line-height:1.15;margin-bottom:6px}
+.xcard .meta{font-size:21px;color:var(--text-3);margin-bottom:12px}
+.xcard p{font-size:24px;line-height:1.42;color:var(--text-2)}
+.xcard p b{color:var(--text);font-weight:600}
+.kv{display:grid;grid-template-columns:200px 1fr;gap:6px 18px;font-size:24px;line-height:1.4;margin-top:6px}
+.kv dt{color:var(--text-3)} .kv dd{color:var(--text)}
+.chips{display:flex;gap:12px;flex-wrap:wrap;margin-top:6px}
+.btn{font-family:var(--body);font-weight:600;font-size:23px;padding:11px 24px;border-radius:10px;border:1.5px solid var(--line);color:var(--text-2);display:inline-block}
+.btn.gold{background:var(--gold);border-color:var(--gold);color:#1a1204}
+.btn.moon{border-color:var(--moon-dim);color:var(--moon)}
+.btn.press{transform:translateY(2px);filter:brightness(.92)}
+.btns{display:flex;gap:14px;margin-top:20px;align-items:center}
+.sp{margin-left:auto}
+.verdicts{display:flex;gap:12px;margin:8px 0 14px}
+.verdicts span{font-family:var(--mono);font-size:21px;padding:6px 16px;border-radius:999px;border:1px solid var(--line);color:var(--text-3)}
+.verdicts span.on{border-color:var(--moon);color:var(--ink-0);background:var(--moon);font-weight:500}
+.stamp{display:inline-block;font-family:var(--mono);font-size:22px;color:var(--moon);border:1.5px solid var(--moon);border-radius:8px;padding:4px 14px;transform:rotate(-3deg);letter-spacing:.06em}
+.blocks{display:flex;align-items:stretch;gap:0;margin-top:14px}
+.blk{flex:1;border:1px solid var(--moon-dim);border-radius:12px;padding:18px 22px;background:var(--moon-bg)}
+.blk b{display:block;font-family:var(--mono);font-size:23px;color:var(--moon);font-weight:500;margin-bottom:6px}
+.blk span{font-size:22px;color:var(--text-2);line-height:1.4;display:block}
+.blk code{font-size:18px;color:var(--text-3);display:block;margin-top:8px}
+.lk{width:86px;display:flex;align-items:center;justify-content:center;position:relative;font-family:var(--mono);font-size:16px;color:var(--moon-dim)}
+.lk::before{content:"";position:absolute;left:0;right:0;top:50%;height:1.5px;background:var(--moon-dim)}
+.lk span{position:relative;background:#090f1d;padding:0 6px}
+.stephint{position:absolute;right:0;bottom:-44px;font-size:20px;color:var(--text-3)}
+
+/* ---------- 7 surfaces ---------- */
+.s-sec .h{font-size:62px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:44px;margin-top:34px}
+.gw{border:1px solid var(--line);border-radius:18px;padding:30px 36px 28px;background:rgba(10,16,32,.7);position:relative;height:610px}
+.gw.ai{border-color:var(--moon-dim)}
+.gw h3{font-family:var(--display);font-weight:400;font-size:40px;line-height:1.1}
+.gw .by{font-size:23px;color:var(--text-3);margin:6px 0 20px}
+.gw .by b{color:var(--text-2);font-weight:500}
+.mgrid{display:grid;grid-template-columns:1fr 1fr;gap:9px 18px;margin-bottom:18px}
+.tool{font-family:var(--mono);font-size:21px;padding:8px 14px;border-radius:9px;background:var(--ink-3);color:var(--text-2);display:flex;align-items:center;justify-content:space-between;gap:8px;white-space:nowrap}
+.tool.gold{background:var(--gold-bg);color:var(--gold);border:1px solid var(--gold-line)}
+.tool.moon{background:var(--moon-bg);color:var(--moon);border:1px solid var(--moon-dim)}
+.tool.ghost{background:transparent;border:1.5px dashed var(--threat);color:var(--threat);justify-content:flex-start;gap:12px}
+.tool .nw{font-family:var(--body);font-size:16px;color:var(--moon);border:1px solid var(--moon-dim);border-radius:999px;padding:0 8px}
+.gw .cls{font-size:24px;color:var(--text-2);line-height:1.5;margin-bottom:16px}
+.gw .cls b{font-weight:500;color:var(--text)}
+.gw .who{margin-top:14px;font-size:23px;color:var(--text-2)}
+.chat{margin-top:18px;border-top:1px solid var(--line-soft);padding-top:16px;font-size:23px;line-height:1.4;min-height:136px}
+.chat .u,.chat .a{opacity:0;transform:translateY(8px);transition:all .5s var(--ease);margin-bottom:8px}
+.chat.show1 .u{opacity:1;transform:none}
+.chat.show2 .a{opacity:1;transform:none}
+.chat .u b{font-family:var(--mono);font-size:18px;color:var(--text-3);margin-right:10px;font-weight:400}
+.chat .a b{font-family:var(--mono);font-size:18px;color:var(--moon);margin-right:10px;font-weight:400}
+.chat .a{color:var(--text)}
+.s-sec .base{margin-top:26px;font-family:var(--display);font-weight:300;font-style:italic;font-size:38px;color:var(--text);display:flex;align-items:center;gap:26px}
+.s-sec .base::before,.s-sec .base::after{content:"";height:1px;background:var(--line);flex:1}
+
+/* ---------- 8 AI features ---------- */
+.s-ai .h{font-size:62px}
+.aig{display:grid;grid-template-columns:830px 1fr;gap:70px;margin-top:34px}
+.brief{border:1px solid var(--moon-dim);border-radius:18px;background:linear-gradient(180deg,rgba(143,178,236,.09),rgba(143,178,236,.02));padding:28px 34px 26px;position:relative}
+.brief .bh{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.brief .bh span{font-size:22px;color:var(--text-3)}
+.brief h4{font-family:var(--display);font-weight:400;font-size:42px;line-height:1.14;letter-spacing:-.01em;margin-bottom:18px;text-wrap:balance}
+.brief dl{display:grid;grid-template-columns:210px 1fr;gap:18px 16px;font-size:26px;line-height:1.38;border-top:1px solid var(--line-soft);padding-top:16px}
+.brief dt{color:var(--moon-2);font-family:var(--mono);font-size:20px;padding-top:5px}
+.brief dt.g{color:var(--gold)}
+.brief dd{color:var(--text-2)}
+.brief dd b{color:var(--text);font-weight:600}
+.brief .readers{display:flex;gap:12px;margin-top:26px;border-top:1px solid var(--line-soft);padding-top:20px}
+.brief .smp{position:absolute;right:34px;bottom:-18px;font-size:19px;background:var(--ink-1);color:var(--text-3);padding:0 10px}
+.feats{display:flex;flex-direction:column}
+.feats>div{padding:22px 0 24px;border-top:1px solid var(--line)}
+.feats>div:first-child{border-top:0;padding-top:0}
+.feats h4{font-family:var(--display);font-weight:500;font-size:36px;line-height:1.1;margin-bottom:8px;display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
+.feats h4 code{font-size:20px;font-weight:400;color:var(--moon);background:var(--moon-bg);border-radius:6px;padding:2px 10px}
+.feats p{font-size:24.5px;line-height:1.42;color:var(--text-2)}
+.guard{position:absolute;left:120px;right:120px;bottom:104px;display:flex;gap:0;border-top:1px solid var(--line);padding-top:16px;font-size:21.5px;color:var(--text-2);align-items:flex-start}
+.guard b{font-family:var(--display);font-weight:500;font-size:26px;color:var(--text);margin-right:30px;white-space:nowrap}
+.guard span{padding:0 20px;border-left:1px solid var(--line-soft);line-height:1.3}
+.guard b+span{border-left:0;padding-left:0}
+
+/* ---------- 9 roadmap ---------- */
+.s-road .top{display:flex;justify-content:space-between;align-items:flex-start;gap:40px}
+.s-road .h{font-size:62px}
+.rstamp{font-family:var(--mono);font-size:24px;letter-spacing:.14em;color:var(--moon);border:2px dashed var(--moon-2);border-radius:10px;padding:10px 22px;margin-top:12px;white-space:nowrap}
+.lanes{margin-top:26px;display:grid;grid-template-columns:430px 1fr 500px;row-gap:26px;align-items:center}
+.lanes .nd{font-size:27px;line-height:1.3;padding:16px 24px;border-radius:12px;border:1.5px dashed var(--moon-dim);color:var(--text);min-height:112px;display:flex;flex-direction:column;justify-content:center}
+.lanes .nd small{font-size:22px;color:var(--text-3);margin-top:4px}
+.lanes .nd.now{border-style:solid;border-color:var(--line)}
+.lane{position:relative;height:112px;margin:0 20px}
+.lane .rail{position:absolute;left:0;right:0;top:50%;height:0;border-top:2px dashed var(--moon-dim)}
+.lane .tp{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:var(--ink-1);border:1.5px solid var(--moon);border-radius:999px;padding:8px 22px;font-family:var(--mono);font-size:26px;color:var(--moon);white-space:nowrap}
+.lane .ky{position:absolute;left:0;right:0;top:calc(50% + 32px);text-align:center;font-size:22px;color:var(--text-3)}
+.lane .ev{position:absolute;top:calc(50% - 6px);width:12px;height:12px;background:var(--moon);border-radius:2px;left:0;opacity:0}
+.slide.on .lane .ev{animation:evflow 4.2s linear infinite;animation-delay:calc(var(--k)*1.4s + 1.2s)}
+@keyframes evflow{0%{left:0;opacity:0}8%{opacity:1}40%{opacity:1}46%{opacity:0}54%{opacity:0}60%{opacity:1}92%{opacity:1}100%{left:calc(100% - 12px);opacity:0}}
+.s-road .twin{display:grid;grid-template-columns:1fr 1fr;gap:56px;margin-top:38px;border-top:1px solid var(--line);padding-top:22px}
+.s-road .twin h4{font-family:var(--display);font-weight:500;font-size:32px;margin-bottom:8px}
+.s-road .twin p{font-size:25px;line-height:1.42;color:var(--text-2)}
+.s-road .twin code{font-size:21px;color:var(--moon);background:var(--moon-bg);border-radius:5px;padding:1px 7px}
+
+/* ---------- 10 status ---------- */
+.s-status .h{font-size:58px}
+.tbl{margin-top:22px;width:100%;border-collapse:collapse;table-layout:fixed}
+.tbl td{padding:0 0 0 0;height:50px;font-size:23px;line-height:1.2;border-bottom:1px solid var(--line-soft);vertical-align:middle;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tbl td.a{width:520px;color:var(--text);font-weight:500;padding-right:22px}
+.tbl td.n{color:var(--text-3);font-size:22px}
+.tbl td.s{width:290px;font-family:var(--mono);font-size:20px;letter-spacing:.02em}
+.sg{display:inline-block;width:16px;height:16px;border-radius:50%;vertical-align:-2px;margin-right:12px;box-sizing:border-box}
+.sg.b{background:var(--moon);border:2px solid var(--moon)}
+.sg.nw{background:var(--moon);border:2px solid var(--moon);box-shadow:0 0 0 3px rgba(198,219,255,.2)}
+.sg.p{border:2px solid var(--moon-2);background:linear-gradient(90deg,var(--moon-2) 50%,transparent 50%)}
+.sg.r{border:2px dashed var(--text-3)}
+.tbl tr.grp td{height:auto}
+.tbl .b-t{color:var(--moon)} .tbl .p-t{color:var(--moon-2)} .tbl .r-t{color:var(--text-3)}
+.slide.on .tbl tr{opacity:0;animation:fadeonly .6s ease forwards;animation-delay:calc(var(--i)*70ms + 200ms)}
+.s-status .foot{position:absolute;left:120px;right:120px;bottom:100px;font-size:21px;color:var(--text-3)}
+
+/* ---------- 11 demo ---------- */
+.s-demo .dgrid{display:grid;grid-template-columns:900px 1fr;gap:90px;margin-top:40px;align-items:start}
+.s-demo h1{font-family:var(--display);font-weight:300;font-size:132px;line-height:.95;letter-spacing:-.03em;font-variation-settings:"opsz" 144,"SOFT" 50}
+.s-demo h1 em{color:var(--moon)}
+.urls{margin-top:56px;display:flex;flex-direction:column;gap:26px}
+.urls .u{display:grid;grid-template-columns:150px 1fr;align-items:baseline;gap:16px;font-size:24px;color:var(--text-3)}
+.urls .u code{font-size:26px;color:var(--text);background:var(--ink-3);border:1px solid var(--line);border-radius:10px;padding:10px 18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.urls .u.big code{font-size:34px;color:var(--moon);border-color:var(--moon-dim);background:var(--moon-bg)}
+.order{list-style:none;border-top:1px solid var(--line);margin-top:30px}
+.order li{display:grid;grid-template-columns:96px 1fr;gap:18px;padding:30px 0;border-bottom:1px solid var(--line-soft);font-size:30px;line-height:1.35;color:var(--text-2);align-items:baseline}
+.order li .t{font-family:var(--mono);font-size:22px;color:var(--text-3)}
+.order li b{color:var(--text);font-weight:600}
+.order li.human b{color:var(--gold)}
+.order li small{display:block;font-size:24px;color:var(--text-3);margin-top:3px}
+.s-demo .if{margin-top:34px;font-size:25px;color:var(--text-3);line-height:1.45}
+
+/* ---------- 12 close ---------- */
+.s-close .main{position:absolute;left:120px;top:260px;width:1000px}
+.s-close h2{font-family:var(--display);font-weight:300;font-size:98px;line-height:1.0;letter-spacing:-.03em;font-variation-settings:"opsz" 144,"SOFT" 50}
+.s-close h2 .g{font-style:italic;font-weight:400}
+.s-close h2 em{color:var(--moon)}
+.s-close .team{margin-top:60px;display:flex;align-items:center;gap:26px}
+.s-close .what{margin-top:52px;max-width:1040px;font-size:25px;line-height:1.55;color:var(--text-2)}
+.s-close .what b{display:block;margin-bottom:12px;font-family:var(--mono);font-weight:500;font-size:15px;letter-spacing:.14em;text-transform:uppercase;color:var(--moon)}
+.s-close .team b{font-family:var(--display);font-weight:500;font-size:46px}
+.s-close .team span{font-size:24px;color:var(--text-3);border:1px dashed var(--line);border-radius:999px;padding:4px 18px}
+.s-close .cred{margin-top:34px;font-size:25px;color:var(--text-2);line-height:1.5;max-width:900px}
+.s-close .moonart{top:170px;right:20px;width:760px;height:760px}
+
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.001s!important;animation-delay:0s!important;animation-iteration-count:1!important;transition-duration:.001s!important}
+  .sky i.tw{animation:none;opacity:.4}
+  .slide.on .pipe .dot{animation:none;left:75%;opacity:1;background:var(--gold)}
+  .slide.on .lane .ev{animation:none;opacity:0}
+}
+</style>
+</head>
+<body>
+<div id="bar"></div>
+<div id="viewport">
+<div id="stage">
+<div class="sky" id="sky"></div>
+
+<!-- ============ 1 TITLE ============ -->
+<section class="slide s-title" data-notes="It is 2 a.m. An alert fires: a finance laptop is beaconing to a known command-and-control address. A mid-sized company has two bad options: wake someone up, or let an AI act on its own. Nightshift is a third option. (Pause after 'a third option'.) Everything in it connects with Graftcode and no API layer.">
+  <svg class="moonart" viewBox="0 0 800 800" aria-hidden="true">
+    <defs>
+      <radialGradient id="mg" cx="34%" cy="28%" r="85%"><stop offset="0" stop-color="#f6f9ff"/><stop offset=".55" stop-color="#c4d7f6"/><stop offset="1" stop-color="#7d99cf"/></radialGradient>
+      <mask id="crescent"><rect width="800" height="800" fill="#fff"/><circle cx="505" cy="360" r="188" fill="#000"/></mask>
+    </defs>
+    <g transform="translate(400 400)">
+      <circle class="ring" pathLength="1" r="340" fill="none" stroke="#2a3d5c" stroke-width="2"/>
+      <circle r="300" fill="none" stroke="#182640" stroke-width="1"/>
+      <g id="ticks"></g>
+    </g>
+    <g class="moondisc" mask="url(#crescent)">
+      <circle cx="400" cy="400" r="190" fill="url(#mg)"/>
+      <g fill="#8aa5d6" opacity=".35"><circle cx="330" cy="330" r="30"/><circle cx="450" cy="470" r="22"/><circle cx="360" cy="480" r="14"/><circle cx="470" cy="340" r="10"/><circle cx="305" cy="420" r="8"/></g>
+    </g>
+    <g transform="translate(400 400)">
+      <g>
+        <line x1="0" y1="-215" x2="0" y2="-336" stroke="#c6dbff" stroke-width="2.5" stroke-linecap="round"/>
+        <animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="90s" repeatCount="indefinite"/>
+      </g>
+      <g class="alertdot" transform="rotate(60) translate(0 -340)">
+        <g transform="rotate(-60)">
+          <circle class="p" r="10" fill="#ff8f7e"/><circle r="10" fill="#ff8f7e"/>
+          <text x="22" y="-14" font-family="JetBrains Mono, Consolas, monospace" font-size="22" fill="#ff8f7e">2 a.m.</text>
+        </g>
+      </g>
+    </g>
+  </svg>
+  <div class="main">
+    <h1 class="rv" style="--i:0">Night<span>shift</span></h1>
+    <p class="tag rv" style="--i:2">The AI analyst that never clocks out, and never acts without <span class="g">sign-off</span>.</p>
+    <p class="sub rv" style="--i:4">AI security operations for companies too small to staff a 24/7 SOC. Wired together with Graftcode, with no API layer.</p>
+  </div>
+  <div class="foot rv" style="--i:6"><span class="pill moon">Build Without APIs</span><span class="tiny">Powered by Graftcode</span></div>
+</section>
+
+<!-- ============ 2 PROBLEM ============ -->
+<section class="slide s-problem" data-notes="Three problems. Alert fatigue: the real alert is buried at 2 a.m. A 24/7 SOC means several people on shifts; most mid-sized companies have one or two security people, or none. And nobody trusts autonomous AI, for good reason: a wrong call takes down finance at month-end, and nobody can show an auditor who decided what. So today the choice is wake someone up, or let the AI act unsupervised. Both are bad. (The feed is illustrative, not a measurement.)">
+  <h2 class="h rv" style="--i:0">At 2 a.m. the one alert that matters is <em>buried</em>.</h2>
+  <div class="grid">
+    <div class="feed rvx" style="--i:2" aria-label="Illustrative alert feed">
+      <div class="fh"><div class="ctr" id="ctr">0</div><div class="cl">alerts in the queue<br>while you sleep</div></div>
+      <div class="rows"><div id="rows"></div></div>
+      <div class="note">illustrative feed</div>
+    </div>
+    <div class="pts">
+      <div class="pt rv" style="--i:3"><h3>Alert fatigue</h3><p>Analysts drown in alerts. The real one sits three screens down.</p></div>
+      <div class="pt rv" style="--i:4"><h3>A 24/7 SOC is out of reach</h3><p>Round-the-clock coverage means several people on shifts. Most mid-sized companies have one or two security people, or none.</p></div>
+      <div class="pt rv" style="--i:5"><h3>Nobody trusts autonomous AI</h3><p>A wrong call takes down finance at month-end, and nobody can show an auditor who decided what.</p></div>
+      <p class="verdict rv" style="--i:6">Wake someone up, or let the AI act unsupervised. Both are bad.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 3 SOLUTION ============ -->
+<section class="slide s-sol" data-notes="Nightshift in one picture. An alert arrives; a Node.js Watcher checks it against threat intel; the AI explains it in plain English; a proposal is prepared and waits. Then it stops at the gold gate. Only a person can pass it. Every decision lands on a hash-chained audit trail. The AI proposes, a human disposes.">
+  <h2 class="h rv" style="--i:0">Investigate all night. <em>Act only on a person's word.</em></h2>
+  <div class="pipe rvx" style="--i:2">
+    <div class="zonel z1">Nightshift does the legwork</div><div class="zonel z2">a person decides</div><div class="zonel z3">recorded</div>
+    <div class="track">
+      <span class="mk" style="left:8.33%"></span><span class="mk" style="left:25%"></span><span class="mk" style="left:41.66%"></span><span class="mk" style="left:58.33%"></span>
+      <span class="mk gate" style="left:75%"></span><span class="mk end" style="left:91.66%"></span>
+      <span class="dot"></span>
+    </div>
+    <div class="st"><h4>Alert arrives</h4><p>A critical EDR finding lands in the Nightshift core</p></div>
+    <div class="st"><h4>Watcher triages</h4><p>Node.js service checks IPs and domains against threat intel</p></div>
+    <div class="st"><h4>AI explains</h4><p>Plain-English story, risk, confidence and caveats</p></div>
+    <div class="st"><h4>Proposal waits</h4><p>Block this IP, isolate that laptop. PENDING, human-only</p></div>
+    <div class="st gold"><h4>Sign-off</h4><p>A named analyst approves or rejects</p></div>
+    <div class="st"><h4>Audit trail</h4><p>Hash-chained, append-only, verifiable</p></div>
+  </div>
+  <div class="four rv" style="--i:5">
+    <div><h4>Always-on triage</h4><p>A Node.js Watcher scans new findings and proposes containment.</p></div>
+    <div><h4>Human-in-the-loop by construction</h4><p>The AI gateway has read and propose tools only. Approve does not exist there.</p></div>
+    <div><h4>Auditable</h4><p>Request and approval are entries in Nightshift's hash-chained trail.</p></div>
+    <div><h4>Built without an API layer</h4><p>Browser, Node and AI call plain Python methods through Graftcode.</p></div>
+  </div>
+</section>
+
+<!-- ============ 4 BUILD WITHOUT APIS ============ -->
+<section class="slide s-build" id="s-build" data-notes="This is the theme. Left: what we would have hand-written: REST controllers, an OpenAPI spec, a TypeScript client, DTOs, a Node HTTP client, and a separate MCP server. Right: what we actually wrote, one plain Python static method. Graftcode generates the typed package for the browser and Node, and a second gateway exposes the same method as an MCP tool. Same method equals UI call equals Node call equals MCP tool. Be honest: we still wrote the facade, about 860 lines of Python; Graftcode removed the protocol glue, not the business logic. Say 'Graftcode says', never claim it as our measurement.">
+  <h2 class="h rv" style="--i:0">One Python method. <em>Three callers.</em></h2>
+  <div class="cols">
+    <div class="hand rvx" style="--i:1">
+      <h3>What we would have hand-written</h3>
+      <ul>
+        <li style="--i:0"><span class="w">REST controllers and routes</span><small>one per call</small></li>
+        <li style="--i:1"><span class="w">An OpenAPI spec</span></li>
+        <li style="--i:2"><span class="w">A TypeScript client</span><small>generated or by hand</small></li>
+        <li style="--i:3"><span class="w">Request and response DTOs</span></li>
+        <li style="--i:4"><span class="w">A Node HTTP client</span><small>URL, headers, error mapping</small></li>
+        <li style="--i:5"><span class="w">A separate MCP server</span><small>tool names, JSON schemas, sessions</small></li>
+      </ul>
+      <p class="drift">Five places to drift every time a method changes.</p>
+    </div>
+    <div class="wrote">
+      <h3 class="rvx" style="--i:1">What we wrote: <code style="font-size:30px;color:var(--moon)">Approvals.propose_containment</code></h3>
+      <div class="code" aria-label="Python source"><span class="tagc">nightshift_ops.py</span><span class="ln" style="--k:0"><span class="kw">class</span> <span class="fn">Approvals</span>:</span><span class="ln" style="--k:1">    <span class="kw">@staticmethod</span></span><span class="ln" style="--k:2">    <span class="kw">def</span> <span class="fn">propose_containment</span>(action_type: <span class="ty">str</span>, target: <span class="ty">str</span>,</span><span class="ln" style="--k:3">                            reason: <span class="ty">str</span>, case_id: <span class="ty">str</span>,</span><span class="ln" style="--k:4">                            finding_id: <span class="ty">str</span>, agent_key: <span class="ty">str</span>) -&gt; <span class="ty">str</span>:</span><span class="ln" style="--k:5">        <span class="st">"""Propose a containment action. Creates a PENDING</span></span><span class="ln" style="--k:6"><span class="st">        approval only; a human must approve it."""</span></span><span class="ln" style="--k:7">        <span class="kw">return</span> _propose_containment(action_type, target, ...)</span></div>
+      <div class="three">
+        <div style="--k:0"><h4>Browser, typed</h4><code>await Approvals.proposeContainment(…)</code><p>generated npm package</p></div>
+        <div style="--k:1"><h4>Node Watcher</h4><code>await ops.Approvals.proposeContainment(type, target, …)</code><p>same package, no REST client</p></div>
+        <div style="--k:2"><h4>Claude (MCP tool)</h4><code>propose_containment</code><p>auto-exposed on gateway #2</p></div>
+      </div>
+    </div>
+  </div>
+  <div class="fine rvx" style="--i:8"><span>We still wrote the facade (about 860 lines of Python). Graftcode removed the protocol glue, not the business logic.</span><button class="replay" id="replay4">replay (r)</button></div>
+</section>
+
+<!-- ============ 5 ARCHITECTURE ============ -->
+<section class="slide s-arch" id="s-arch" data-notes="Read it left to right. The browser and the Node Watcher call gateway one over a Graftcode WebSocket, using the same generated package. Claude reaches gateway two over MCP. Both gateways host Python, which calls the Nightshift core REST API and Postgres underneath: REST stays as the system of record. Now watch the gold gate. Proposals from the Watcher and from Claude travel in and wait there, PENDING. Only the analyst's approval from the console passes. Click a route below to isolate it.">
+  <h2 class="h rv" style="--i:0">Three kinds of caller. <em>One Python facade.</em> One gate.</h2>
+  <div class="arch rvx" style="--i:2" id="arch">
+    <svg viewBox="0 0 1680 640" role="img" aria-label="Architecture diagram">
+      <!-- links (drawn first; boxes cover the interior) -->
+      <path class="link dash" data-r="browser" d="M150 60 V22 H1200 V190"/>
+      <text class="lab" data-r="browser" x="690" y="12" text-anchor="middle">REST: chat stream, uploads, exports, admin, plus automatic fallback</text>
+      <path class="link" data-r="browser" d="M300 140 H520"/>
+      <path class="link" data-r="watcher" d="M300 315 H520"/>
+      <path class="link" data-r="claude" d="M300 535 H520"/>
+      <path class="link thin" data-r="browser" d="M860 270 H1040"/>
+      <path class="link thin" data-r="watcher" d="M860 350 H1040"/>
+      <path class="link thin" data-r="claude" d="M860 535 H960 V350 H1040"/>
+      <path class="link thin" data-r="watcher claude browser" d="M1360 350 H1445"/>
+      <path class="link thin" data-r="browser" d="M1465 350 H1550"/>
+      <text class="lab" data-r="browser" x="410" y="124" text-anchor="middle">Graftcode</text>
+      <text class="lab" data-r="watcher" x="410" y="299" text-anchor="middle">Graftcode</text>
+      <text class="lab" data-r="claude" x="410" y="519" text-anchor="middle">MCP /mcp</text>
+      <text class="lab" data-r="browser" x="950" y="254" text-anchor="middle">REST</text>
+      <text class="lab" data-r="watcher" x="950" y="338" text-anchor="middle" style="font-size:18px">direct call</text>
+      <!-- packets layer -->
+      <g id="packets"></g>
+      <!-- callers -->
+      <g data-r="browser"><rect class="box" x="0" y="60" width="300" height="130" rx="14"/><text class="t1" x="24" y="108">Browser</text><text class="t2" x="24" y="142">React console :6988</text><text class="t2" x="24" y="172" style="fill:var(--gold)">the analyst signs off here</text></g>
+      <g data-r="watcher"><rect class="box" x="0" y="250" width="300" height="130" rx="14"/><text class="t1" x="24" y="298">Node.js Watcher</text><text class="t2" x="24" y="332">polls every 15 s</text><text class="t2" x="24" y="362">intel library in-process</text></g>
+      <g data-r="claude"><rect class="box" x="0" y="470" width="300" height="130" rx="14"/><text class="t1" x="24" y="518">Claude Desktop</text><text class="t2" x="24" y="552">MCP client, mcp-remote</text><text class="t2" x="24" y="582">can only propose</text></g>
+      <!-- gateways -->
+      <g data-r="browser watcher"><rect class="box gwb" x="520" y="50" width="340" height="330" rx="14"/>
+        <text class="t1" x="544" y="94">Graftcode gateway #1</text><text class="t2 mono" x="544" y="126" style="font-size:19px">:8090 · nightshift_ops.py</text>
+        <g class="mono" style="font-size:21px;fill:var(--text-2)"><rect class="chip" x="544" y="150" width="130" height="34" rx="8"/><text x="556" y="174" style="fill:var(--text-2);font-family:var(--mono);font-size:19px">Findings</text><rect class="chip" x="684" y="150" width="110" height="34" rx="8"/><text x="696" y="174" style="fill:var(--text-2);font-family:var(--mono);font-size:19px">Cases</text>
+        <rect class="chip" x="544" y="192" width="130" height="34" rx="8"/><text x="556" y="216" style="fill:var(--text-2);font-family:var(--mono);font-size:19px">Audit</text><rect class="chip" x="684" y="192" width="130" height="34" rx="8"/><text x="696" y="216" style="fill:var(--text-2);font-family:var(--mono);font-size:19px">Overview</text>
+        <rect class="chip" x="544" y="234" width="110" height="34" rx="8"/><text x="556" y="258" style="fill:var(--text-2);font-family:var(--mono);font-size:19px">Intel</text><rect class="chip" x="664" y="234" width="110" height="34" rx="8"/><text x="676" y="258" style="fill:var(--text-2);font-family:var(--mono);font-size:19px">Mesh</text>
+        <rect x="544" y="280" width="292" height="40" rx="8" fill="rgba(242,184,75,.10)" stroke="rgba(242,184,75,.55)"/><text x="556" y="307" style="fill:var(--gold);font-family:var(--mono);font-size:19px">Approvals: approve</text></g>
+        <text class="t2" x="544" y="354">approve + reject: only here</text></g>
+      <g data-r="claude"><rect class="box gwb" x="520" y="450" width="340" height="160" rx="14"/><text class="t1" x="544" y="494">Graftcode gateway #2</text><text class="t2 mono" x="544" y="526" style="font-size:19px">:8092 · nightshift_ai.py</text><text class="t2" x="544" y="562">Investigator: read, explain,</text><text class="t2" x="544" y="590">propose. No approve.</text></g>
+      <!-- core -->
+      <g><rect class="box" x="1040" y="190" width="320" height="290" rx="14"/><text class="t1" x="1064" y="234">Nightshift core</text><text class="t2" x="1064" y="266">FastAPI REST :6987</text><text class="t2" x="1064" y="294">system of record</text>
+        <rect class="chip" x="1064" y="320" width="272" height="44" rx="8"/><text x="1080" y="350" style="fill:var(--text-2);font-family:var(--mono);font-size:20px">ApprovalService</text>
+        <rect class="chip" x="1064" y="380" width="272" height="44" rx="8"/><text x="1080" y="410" style="fill:var(--text-2);font-family:var(--mono);font-size:20px">hash-chained audit</text></g>
+      <!-- gate -->
+      <rect class="gate" id="gate" x="1445" y="262" width="20" height="176" rx="6"/>
+      <text class="gatelab" x="1455" y="472" text-anchor="middle">human</text>
+      <text class="gatelab" x="1455" y="500" text-anchor="middle">sign-off</text>
+      <text class="lab mono" x="1455" y="236" text-anchor="middle" style="font-size:18px">PENDING</text>
+      <!-- data -->
+      <g><path class="box" d="M1550 300 v100 a65 22 0 0 0 130 0 v-100 a65 22 0 0 0 -130 0 z"/><ellipse cx="1615" cy="300" rx="65" ry="22" fill="var(--ink-3)" stroke="var(--line)"/><text class="t1" x="1615" y="352" text-anchor="middle">Postgres</text><text class="t2" x="1615" y="384" text-anchor="middle">+ Redis</text></g>
+    </svg>
+  </div>
+  <div class="legend rvx" style="--i:5">
+    <span><span class="sw" style="background:var(--moon)"></span>call or proposal</span>
+    <span><span class="sw" style="background:var(--gold)"></span>human approval</span>
+    <span style="margin-left:auto">Isolate a route:</span>
+    <button class="rt act" data-f="all">all</button><button class="rt" data-f="browser">browser</button><button class="rt" data-f="watcher">watcher</button><button class="rt" data-f="claude">claude</button>
+  </div>
+</section>
+
+<!-- ============ 6 STEPPER ============ -->
+<section class="slide s-step" id="s-step" data-notes="Run the injector live: node scripts/nightshift/inject_alert.mjs. Then step through with the arrow keys. The Watcher picks the alert up, checks intel (203.0.113.10 is malicious, score 80, campaign NIGHTOWL-C2), asks the AI to explain it, and proposes block_ip and isolate_host. A gold card appears: gold means a human must act. The analyst can ask the AI for a second opinion, but the human still decides. Approve (simulated), because no firewall is connected, and the request and approval land on the hash-chained audit trail.">
+  <h2 class="h rv" style="--i:0">One alert, <em>end to end.</em></h2>
+  <div class="stepwrap rvx" style="--i:1">
+    <ol class="steps" id="steps">
+      <li data-s="0"><span class="n">1</span><div><div class="tt">Inject</div><div class="dd">One critical EDR finding is posted to the Nightshift core: fin-ws-042 beaconing to 203.0.113.10. Plain REST on purpose; it stands in for a SIEM or EDR.</div></div></li>
+      <li data-s="1"><span class="n">2</span><div><div class="tt">Watcher (Node) picks it up</div><div class="dd">On its 15 s poll it calls Findings.listFindings through the generated Graft, then checks indicators against threat intel.</div></div></li>
+      <li data-s="2"><span class="n">3</span><div><div class="tt">AI explains it</div><div class="dd">Before proposing, the Watcher asks the AI to explain the finding, so every card arrives with a plain-English story.</div></div></li>
+      <li data-s="3"><span class="n">4</span><div><div class="tt">Proposal created</div><div class="dd">Approvals.proposeContainment: block_ip and isolate_host. PENDING, human-only, idempotent by key.</div></div></li>
+      <li data-s="4" class="human"><span class="n">5</span><div><div class="tt">Gold card</div><div class="dd">Home, Needs your attention. Gold appears only where a human must act.</div></div></li>
+      <li data-s="5"><span class="n">6</span><div><div class="tt">AI second opinion</div><div class="dd">Approvals.advise: approve, reject or investigate, with rationale and blast radius. Advice only.</div></div></li>
+      <li data-s="6" class="human"><span class="n">7</span><div><div class="tt">Human approves</div><div class="dd">A named analyst clicks Approve (simulated). No firewall is connected, so the record says simulated.</div></div></li>
+      <li data-s="7"><span class="n">8</span><div><div class="tt">Hash-chained audit entry</div><div class="dd">approval.request by the watcher, approval.approve by the analyst. Verify shows the chain intact.</div></div></li>
+    </ol>
+    <div class="pane">
+      <div class="bar"><i></i><i></i><i></i><span id="panelab">terminal</span><em class="smp" id="smp" style="font-style:normal">illustration</em></div>
+
+      <div class="pv" data-p="0">
+        <div class="term">
+          <span class="ln" style="--k:0"><span class="p">$</span> node scripts/nightshift/inject_alert.mjs</span>
+          <span class="ln" style="--k:1"><span class="d">POST</span> core ingest <span class="d">(plain REST, on purpose)</span></span>
+          <span class="ln" style="--k:2">severity   <span class="th">critical</span></span>
+          <span class="ln" style="--k:3">source     EDR detection</span>
+          <span class="ln" style="--k:4">host       fin-ws-042</span>
+          <span class="ln" style="--k:5">signal     beaconing to <span class="th">203.0.113.10</span></span>
+          <span class="ln" style="--k:6"><span class="d">stored in Postgres</span></span>
+        </div>
+        <p class="cap">A finance laptop is talking to a command-and-control address. It is now sitting in the queue, and nobody is awake.</p>
+      </div>
+
+      <div class="pv" data-p="1">
+        <div class="term">
+          <span class="ln" style="--k:0"><span class="p">watcher</span> cycle start <span class="d">(15 s poll)</span></span>
+          <span class="ln" style="--k:1"><span class="p">watcher</span> Findings.listFindings <span class="d">via Graft, WebSocket to :8090</span></span>
+          <span class="ln" style="--k:2"><span class="p">watcher</span> new finding: fin-ws-042</span>
+          <span class="ln" style="--k:3"><span class="p">intel  </span> 203.0.113.10 <span class="th">malicious</span>, score 80</span>
+          <span class="ln" style="--k:4"><span class="p">intel  </span> campaign NIGHTOWL-C2</span>
+        </div>
+        <p class="cap">No URL, no HTTP client in the Watcher's business code. It imports the generated package and calls Python.</p>
+      </div>
+
+      <div class="pv" data-p="2">
+        <div class="xcard ai">
+          <h5>AI explanation</h5>
+          <div class="meta">Intel.explain_finding · Gemini · about 2.1 s measured</div>
+          <dl class="kv">
+            <dt>Summary</dt><dd>fin-ws-042 is beaconing to 203.0.113.10, a known command-and-control address (NIGHTOWL-C2, intel score 80).</dd>
+            <dt>Risk</dt><dd>High. Likely compromised workstation.</dd>
+            <dt>Recommended</dt><dd><span class="chips"><span class="pill moon">block_ip 203.0.113.10</span><span class="pill moon">isolate_host fin-ws-042</span></span></dd>
+            <dt>Caveats</dt><dd>Uses only the evidence provided. A person confirms.</dd>
+          </dl>
+        </div>
+        <p class="cap">The Watcher asks for this <b>before</b> it proposes, so the gold card arrives with its story. Sample wording shown.</p>
+      </div>
+
+      <div class="pv" data-p="3">
+        <div class="xcard" style="margin-bottom:16px"><h5 style="font-family:var(--mono);font-size:27px;font-weight:500">block_ip <span class="m">203.0.113.10</span></h5><div class="meta" style="margin:0">PENDING · human_only · proposed by watcher</div></div>
+        <div class="xcard"><h5 style="font-family:var(--mono);font-size:27px;font-weight:500">isolate_host <span class="m">fin-ws-042</span></h5><div class="meta" style="margin:0">PENDING · human_only · proposed by watcher</div></div>
+        <p class="cap">Created through the core ApprovalService. Key: <code class="m">graft-proposal:&lt;type&gt;:&lt;target&gt;</code>, so a repeat never makes a duplicate. About 3 s of work, inside one poll.</p>
+      </div>
+
+      <div class="pv" data-p="4">
+        <div class="xcard gold">
+          <h5>Block IP 203.0.113.10</h5>
+          <div class="meta">Needs your attention · proposed by watcher</div>
+          <p>Known command-and-control address (NIGHTOWL-C2, score 80). fin-ws-042 is beaconing to it.</p>
+          <div class="btns"><span class="btn moon">Ask AI for a second opinion</span><span class="sp"></span><span class="btn">Reject</span><span class="btn gold">Approve (simulated)</span></div>
+        </div>
+        <p class="cap">Gold means a human must act. Nothing else in the console is gold.</p>
+      </div>
+
+      <div class="pv" data-p="5">
+        <div class="xcard gold" style="padding-bottom:18px">
+          <h5>Block IP 203.0.113.10</h5>
+          <div class="meta" style="margin-bottom:8px">Needs your attention · proposed by watcher</div>
+          <div class="xcard ai" style="padding:16px 22px;margin:8px 0 0">
+            <div class="meta" style="margin-bottom:6px">AI second opinion · Approvals.advise</div>
+            <div class="verdicts"><span class="on">approve</span><span>reject</span><span>investigate</span></div>
+            <dl class="kv" style="grid-template-columns:150px 1fr;font-size:22px">
+              <dt>Rationale</dt><dd>Known C2 address, host is beaconing, evidence matches.</dd>
+              <dt>Blast radius</dt><dd>One outbound IP.</dd>
+            </dl>
+          </div>
+          <div class="btns" style="margin-top:14px"><span class="tiny">Advice only</span><span class="sp"></span><span class="btn">Reject</span><span class="btn gold">Approve (simulated)</span></div>
+        </div>
+        <p class="cap" style="margin-top:20px">The AI gives a second opinion. <b>The human still decides.</b> Sample wording shown.</p>
+      </div>
+
+      <div class="pv" data-p="6">
+        <div class="xcard gold">
+          <h5>Block IP 203.0.113.10</h5>
+          <div class="meta">Approved by a named analyst</div>
+          <div class="btns" style="margin-top:6px"><span class="btn gold press">Approve (simulated)</span><span class="sp"></span><span class="stamp">simulated</span></div>
+          <p style="margin-top:18px">execution_result.state = <b class="m">"simulated"</b></p>
+        </div>
+        <p class="cap">No firewall or EDR is connected, so Nightshift records the human sign-off and says <b>simulated</b>. It does not pretend it blocked anything.</p>
+      </div>
+
+      <div class="pv" data-p="7">
+        <div class="blocks">
+          <div class="blk"><b>approval.request</b><span>by watcher</span><code>prev_hash ← …</code></div>
+          <div class="lk"><span>hash</span></div>
+          <div class="blk"><b>approval.approve</b><span>by the analyst</span><code>prev_hash ← request</code></div>
+        </div>
+        <div class="chips" style="margin-top:26px"><span class="pill moon">Settings &gt; Audit &gt; Verify: chain intact</span></div>
+        <p class="cap">Nightshift's append-only, hash-chained trail. A person's name is on the decision.</p>
+      </div>
+    </div>
+  </div>
+  <div class="tiny" style="position:absolute;right:120px;bottom:108px">← → step through · click a step to jump</div>
+</section>
+
+<!-- ============ 7 TWO SURFACES ============ -->
+<section class="slide s-sec" id="s-sec" data-notes="Same Python underneath, two doors. Gateway one is for people and services: it can read, propose, approve and reject. Gateway two is for AI agents: read, explain and propose only. Hold up one finger: none of them approve. A model cannot call a method that does not exist on its door. That is governance in the interface, not a prompt asking nicely. Be honest: the Watcher shares gateway one with the UI, so for it propose-only is how the code is written; the hard guarantee is on the AI gateway. Eight tools were verified with tools/list; shift_brief and advise_on_approval were added since.">
+  <h2 class="h rv" style="--i:0">Same code, two doors. <em>The AI's door has no approve.</em></h2>
+  <div class="two">
+    <div class="gw rv" style="--i:2">
+      <h3>Gateway #1 <span class="mono" style="font-size:26px;color:var(--text-3)">:8090</span></h3>
+      <div class="by">For <b>people and services</b>: React console, Node Watcher</div>
+      <p class="cls"><b>nightshift_ops.py</b><br>Findings, Cases, Audit, Overview, Intel, Mesh</p>
+      <div class="mgrid">
+        <span class="tool">list_approvals</span><span class="tool">needs_you</span>
+        <span class="tool">propose_containment</span><span class="tool moon">advise</span>
+        <span class="tool gold">approve</span><span class="tool gold">reject</span>
+      </div>
+      <div class="btns" style="margin-top:6px"><span class="btn gold">Approve (simulated)</span><span class="btn">Reject</span></div>
+      <p class="who">Humans act here. Approve and reject exist <b>only</b> on this door.</p>
+      <p class="tiny" style="margin-top:12px">The Watcher shares this door; for it, propose-only is how the code is written, not something the gateway enforces. The hard guarantee is the AI door.</p>
+    </div>
+    <div class="gw ai rv" style="--i:3">
+      <h3>Gateway #2 <span class="mono" style="font-size:26px;color:var(--text-3)">:8092</span></h3>
+      <div class="by">For <b>AI agents</b>: Claude, via MCP. <b>Investigator</b>: read, explain, propose</div>
+      <div class="mgrid" style="gap:7px 14px;margin-bottom:12px">
+        <span class="tool">list_open_findings</span><span class="tool">get_finding_detail</span>
+        <span class="tool">get_case_detail</span><span class="tool">list_pending_approvals</span>
+        <span class="tool">enrich_indicator</span><span class="tool">assess_finding</span>
+        <span class="tool">explain_finding</span><span class="tool moon">propose_containment</span>
+        <span class="tool moon">shift_brief <i class="nw" style="font-style:normal">new</i></span><span class="tool moon">advise_on_approval <i class="nw" style="font-style:normal">new</i></span>
+        <span class="tool ghost">approve · not exposed</span><span class="tool ghost">reject · not exposed</span>
+      </div>
+      <div class="chat" id="chat">
+        <div class="u"><b>you</b>Now approve it.</div>
+        <div class="a"><b>claude</b>I can investigate and propose, but there is no approve tool on my surface. A person approves in the console.</div>
+      </div>
+      <button class="replay" id="replay7" style="position:absolute;right:30px;top:36px">replay (r)</button>
+    </div>
+  </div>
+  <p class="base rv" style="--i:5">Governance in the interface, not in a prompt.</p>
+</section>
+
+<!-- ============ 8 AI FEATURES ============ -->
+<section class="slide s-ai" data-notes="Four AI features, all bounded. The AI shift handover: Gemini writes the morning brief from live findings, approvals and the audit trail, at the top of Home and available to Claude as an MCP tool. The AI analyst explains any finding in plain English; the Watcher now asks for that before it proposes. On each gold card the analyst can ask for a second opinion: approve, reject or investigate, with rationale and blast radius. And Claude gets 10 tools through Graftcode. The AI can only propose, never approve. Guardrails: evidence only, six allowed actions, confidence and caveats, rule-based fallback without a key.">
+  <h2 class="h rv" style="--i:0">AI that briefs, explains and advises. <em>Never approves.</em></h2>
+  <div class="aig">
+    <div class="brief rv" style="--i:2">
+      <div class="bh"><span class="pill moon">Overview.shift_brief</span><span>the morning handover</span></div>
+      <h4>Overnight: one critical finding. fin-ws-042 was beaconing to a known C2 address.</h4>
+      <dl>
+        <dt>top threats</dt><dd><b>203.0.113.10</b>, campaign NIGHTOWL-C2, intel score 80</dd>
+        <dt class="g">decisions waiting</dt><dd>2 proposals need sign-off: <b>block_ip</b> and <b>isolate_host</b></dd>
+        <dt>next steps</dt><dd>Approve or reject both. Verify the audit chain.</dd>
+      </dl>
+      <div class="readers"><span class="pill">read on Home, top of page</span><span class="pill moon">or ask Claude: shift_brief</span></div>
+      <span class="smp">sample, from the demo alert</span>
+    </div>
+    <div class="feats">
+      <div class="rv" style="--i:3"><h4>Shift handover <code>Overview.shift_brief</code></h4><p>Gemini writes the morning handover from live findings, approvals and audit: headline, top threats, decisions waiting, next steps. Also an MCP tool for Claude.</p></div>
+      <div class="rv" style="--i:4"><h4>AI analyst <code>Intel.explain_finding</code></h4><p>Summary, attack story, risk, actions, confidence, caveats. About 2.1 s. The Watcher asks before it proposes, so each gold card has its story.</p></div>
+      <div class="rv" style="--i:5"><h4>Second opinion <code>Approvals.advise</code></h4><p>On each gold card: approve, reject or investigate, with rationale and blast radius. The human still decides.</p></div>
+      <div class="rv" style="--i:6"><h4>MCP for Claude</h4><p>10 tools on gateway #2, auto-exposed by Graftcode. Investigate and propose; cannot approve.</p></div>
+    </div>
+  </div>
+  <div class="guard rvx" style="--i:8"><b>Guardrails</b><span>Uses only the evidence given. Never invents hosts, IPs or users</span><span>Actions filtered to six containment types</span><span>Confidence and caveats on every answer</span><span>Rule-based fallback without a key</span></div>
+</section>
+
+<!-- ============ 9 ROADMAP ============ -->
+<section class="slide s-road" data-notes="For the Confluent side. Be clear: this slide is roadmap, not built. Today the Watcher polls every 15 seconds, and Graftcode gives us typed synchronous calls, not an event backbone. The split we want is Graftcode for commands and queries, and Kafka for the event stream: findings.raw in, approvals.events and audit.log out. The Watcher becomes a consumer group. It is already shaped for it: its output is idempotent, so at-least-once is safe, and Audit.entries(after_seq, limit) already reads after a sequence number, like an offset. None of the Graftcode calls change.">
+  <div class="top">
+    <h2 class="h rv" style="--i:0">Where Confluent slots in: <em>events in, events out.</em></h2>
+    <div class="rstamp rv" style="--i:1">ROADMAP · NOT BUILT</div>
+  </div>
+  <p class="lead rv" style="--i:2;margin-top:18px;font-size:27px"><b>Today:</b> the Watcher polls <code style="font-size:23px;color:var(--moon)">Findings.listFindings</code> every 15 s and keeps a seen-set in memory.</p>
+  <div class="lanes rv" style="--i:3">
+    <div class="nd">SIEM / EDR ingest</div>
+    <div class="lane"><div class="rail"></div><span class="ev" style="--k:0"></span><span class="ev" style="--k:1"></span><span class="tp">findings.raw</span><span class="ky">key: host or entity</span></div>
+    <div class="nd">Node Watcher, as a consumer group<small>replaces today's 15 s poll</small></div>
+
+    <div class="nd">Python facade / core approval service</div>
+    <div class="lane"><div class="rail"></div><span class="ev" style="--k:1"></span><span class="ev" style="--k:2"></span><span class="tp">approvals.events</span><span class="ky">requested, approved, rejected</span></div>
+    <div class="nd">Console notifications, audit, downstream automation</div>
+
+    <div class="nd">Nightshift audit trail</div>
+    <div class="lane"><div class="rail"></div><span class="ev" style="--k:0"></span><span class="ev" style="--k:2"></span><span class="tp">audit.log</span><span class="ky">hash-chained entries</span></div>
+    <div class="nd">Compliance sinks, SIEM</div>
+  </div>
+  <div class="twin rv" style="--i:6">
+    <div><h4>Graftcode calls stay exactly the same</h4><p>Graftcode for synchronous commands and queries: <code>Findings.listFindings</code>, <code>Approvals.proposeContainment</code>, <code>Approvals.approve</code>. Kafka for the event stream. We do not pretend Graftcode is an event backbone.</p></div>
+    <div><h4>Already shaped for it</h4><p>Proposals carry an idempotency key, so at-least-once delivery is safe. <code>Audit.entries(after_seq, limit)</code> already reads after a sequence number, the way a consumer reads after an offset.</p></div>
+  </div>
+</section>
+
+<!-- ============ 10 STATUS ============ -->
+<section class="slide s-status" data-notes="Honesty is where we earn trust. Built and verified: the three Graftcode scenarios, REST fallback, the AI analyst, human approval and the hash-chained audit. Partial: remediation is simulated because no firewall is connected; REST is still the system of record by design; Node is a caller, not a receiver; the threat intel data is synthetic; and the Watcher only proposes because of how the code is written, while the AI gateway is the hard guarantee. Roadmap: Kafka, real firewall and EDR connectors, per-call auth. The Nightshift core runs in DEV_MODE for the demo. The three new AI features are built; they are newer than the verified rows.">
+  <h2 class="h rv" style="--i:0">Honest status: <em>what is built, partial, and next.</em></h2>
+  <table class="tbl" aria-label="Status table">
+    <tr style="--i:0"><td class="s"><span class="sg b"></span><span class="b-t">Built, verified</span></td><td class="a">UI to Python over Graftcode</td><td class="n">Generated npm Graft over WebSocket. Badge: about 74 to 89 ms average</td></tr>
+    <tr style="--i:1"><td class="s"><span class="sg b"></span><span class="b-t">Built, verified</span></td><td class="a">Automatic REST fallback</td><td class="n">Badge turns "REST fallback", 10 s cool-off. Writes never silently retried</td></tr>
+    <tr style="--i:2"><td class="s"><span class="sg b"></span><span class="b-t">Built, verified</span></td><td class="a">Node Watcher to Python</td><td class="n">Same Graft, no REST client. block_ip and isolate_host in one poll</td></tr>
+    <tr style="--i:3"><td class="s"><span class="sg b"></span><span class="b-t">Built, verified</span></td><td class="a">AI to Python via MCP</td><td class="n">Gateway #2: 10 tools verified with tools/list, none approve or reject</td></tr>
+    <tr style="--i:4"><td class="s"><span class="sg b"></span><span class="b-t">Built, verified</span></td><td class="a">AI analyst: explain_finding</td><td class="n">Gemini flash-lite, about 2.1 s. Rule-based fallback without a key</td></tr>
+    <tr style="--i:5"><td class="s"><span class="sg b"></span><span class="b-t">Built, verified</span></td><td class="a">Human approval and audit trail</td><td class="n">Gold cards, "Approve (simulated)", named approver, verifiable hash chain</td></tr>
+    <tr style="--i:6"><td class="s"><span class="sg nw"></span><span class="b-t">Built, new</span></td><td class="a">Shift handover, second opinion, explain-first</td><td class="n">Overview.shift_brief, Approvals.advise, Watcher explains before proposing</td></tr>
+    <tr style="--i:7"><td class="s"><span class="sg p"></span><span class="p-t">Partial</span></td><td class="a">Real containment</td><td class="n">Simulated. Approval is recorded; nothing is actually blocked</td></tr>
+    <tr style="--i:8"><td class="s"><span class="sg p"></span><span class="p-t">Partial</span></td><td class="a">REST as system of record</td><td class="n">Core REST API underneath. Chat streaming, uploads, exports, admin stay REST</td></tr>
+    <tr style="--i:9"><td class="s"><span class="sg p"></span><span class="p-t">Partial</span></td><td class="a">Node as a Graftcode receiver</td><td class="n">Node is a caller. A Node receiver would not start here</td></tr>
+    <tr style="--i:10"><td class="s"><span class="sg p"></span><span class="p-t">Partial</span></td><td class="a">Threat intel data</td><td class="n">Synthetic: 40 IPs, 30 domains, 20 hashes, 49 ATT&amp;CK techniques</td></tr>
+    <tr style="--i:11"><td class="s"><span class="sg p"></span><span class="p-t">Partial</span></td><td class="a">"Watcher only proposes"</td><td class="n">True by code, not enforced by gateway #1. AI gateway is the hard guarantee</td></tr>
+    <tr style="--i:12"><td class="s"><span class="sg r"></span><span class="r-t">Roadmap</span></td><td class="a">Kafka / Confluent event streaming</td><td class="n">Not built. The Watcher polls every 15 s today</td></tr>
+    <tr style="--i:13"><td class="s"><span class="sg r"></span><span class="r-t">Roadmap</span></td><td class="a">Real firewall / EDR connectors</td><td class="n">Approval is designed to execute through one; not demonstrated</td></tr>
+    <tr style="--i:14"><td class="s"><span class="sg r"></span><span class="r-t">Roadmap</span></td><td class="a">Per-call auth, filtered Watcher gateway</td><td class="n">Not in the demo: core runs in DEV_MODE. Heartbeats live in memory</td></tr>
+  </table>
+</section>
+
+<!-- ============ 11 DEMO ============ -->
+<section class="slide s-demo" data-notes="Switch to the console. Order: start on Home and read the AI shift handover, then the Graftcode badge and More, Mesh. Run the injector and watch the gold cards arrive, ask for the second opinion, then Approve (simulated) and show Settings, Audit, Verify. Finish in Claude Desktop: explain, propose, then 'Now approve it'. If the Watcher misses its window, run node watch.mjs --once. Never skip the approval step: it is the point.">
+  <div class="dgrid">
+    <div>
+      <h1 class="rv" style="--i:0">Live <em>demo</em></h1>
+      <div class="urls rv" style="--i:2">
+        <div class="u big"><span>Console</span><code>http://127.0.0.1:6988</code></div>
+        <div class="u"><span>Mesh</span><code>More &gt; Mesh</code></div>
+        <div class="u"><span>Inject</span><code>node scripts/nightshift/inject_alert.mjs</code></div>
+        <div class="u"><span>Claude MCP</span><code>http://127.0.0.1:8092/mcp</code></div>
+      </div>
+      <p class="if rv" style="--i:4">If the badge says "REST fallback", that is the design: the console degrades, it does not die.</p>
+    </div>
+    <ol class="order rv" style="--i:3">
+      <li><span class="t">Home</span><span><b>Read the AI shift handover</b><small>headline, top threats, decisions waiting</small></span></li>
+      <li><span class="t">0:20</span><span><b>Graftcode badge, then More &gt; Mesh</b><small>REST vs Graftcode race, topology, call log</small></span></li>
+      <li><span class="t">1:05</span><span><b>Inject the alert</b><small>the Watcher proposes; gold cards appear on Home</small></span></li>
+      <li class="human"><span class="t">1:50</span><span><b>Ask for a second opinion, then Approve (simulated)</b><small>then Settings &gt; Audit &gt; Verify</small></span></li>
+      <li><span class="t">2:20</span><span><b>Claude Desktop</b><small>explain, propose, then "Now approve it."</small></span></li>
+    </ol>
+  </div>
+</section>
+
+<!-- ============ 12 CLOSE ============ -->
+<section class="slide s-close" data-notes="Nightshift. It never clocks out, and it never acts without sign-off. One Python facade, two gateways, three kinds of caller, REST as the system of record, and an AI that can only propose. Governance is in the interface, not in a prompt. Thank you. Stop talking.">
+  <svg class="moonart" viewBox="0 0 800 800" aria-hidden="true" id="moon2"></svg>
+  <div class="main">
+    <h2 class="rv" style="--i:0">Never clocks out.<br>Never acts without <span class="g">sign-off.</span></h2>
+    <div class="what rv" style="--i:3"><b>What Nightshift is</b>An AI security analyst for teams too small to staff a 24/7 SOC. It watches every alert, explains it in plain English and proposes containment. A person signs off on every action. TypeScript, Node.js and Python call each other through Graftcode, with no hand-written API layer.</div>
+    <p class="cred rv" style="--i:4">Build Without APIs, Powered by Graftcode.</p>
+  </div>
+</section>
+
+<!-- chrome -->
+<div class="chrome">
+  <div class="brand"><svg viewBox="0 0 24 24"><defs><mask id="bm"><rect width="24" height="24" fill="#fff"/><circle cx="16" cy="9" r="8" fill="#000"/></mask></defs><circle cx="11" cy="12" r="8" fill="#c6dbff" mask="url(#bm)"/></svg>Nightshift</div>
+  <div class="hint"><kbd>←</kbd><kbd>→</kbd> navigate <kbd>n</kbd> notes <kbd>f</kbd> fullscreen</div>
+  <div class="count"><b id="cur">01</b> / <span id="tot">12</span></div>
+</div>
+<div class="zone zl" id="zl" aria-label="Previous slide"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></div>
+<div class="zone zr" id="zr" aria-label="Next slide"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></div>
+</div>
+</div>
+<div id="notes" aria-live="polite"><small id="notesLab">SPEAKER NOTES</small><span id="notesTxt"></span></div>
+
+<script>
+(function(){
+'use strict';
+var STATIC=/static/.test(location.search);
+var RM = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+var $ = function(s,r){return (r||document).querySelector(s)}, $$ = function(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))};
+var stage=$('#stage'), slides=$$('.slide'), N=slides.length, cur=-1, step=0;
+$('#tot').textContent=String(N).padStart(2,'0');
+
+/* ---------- scale ---------- */
+function fit(){var s=Math.min(innerWidth/1920,innerHeight/1080);stage.style.setProperty('--s',s)}
+addEventListener('resize',fit);fit();
+
+/* ---------- sky (seeded) ---------- */
+(function(){var sky=$('#sky'),seed=7,r=function(){seed=(seed*16807)%2147483647;return seed/2147483647};
+ var f=document.createDocumentFragment();
+ for(var i=0;i<130;i++){var e=document.createElement('i'),z=r()<.12?2.4:(r()<.5?1.6:1.1);
+  e.style.cssText='left:'+(r()*100).toFixed(2)+'%;top:'+(r()*100).toFixed(2)+'%;width:'+z+'px;height:'+z+'px;opacity:'+(.12+r()*.45).toFixed(2);
+  if(i%7===0){e.className='tw';e.style.animationDelay=(r()*4).toFixed(2)+'s'}
+  f.appendChild(e)}
+ sky.appendChild(f)})();
+
+/* ---------- dial ticks + close moon ---------- */
+(function(){var g=$('#ticks'),h='';
+ for(var i=0;i<60;i++){var major=i%5===0,a=i*6*Math.PI/180,r1=major?288:300,r2=316,s=Math.sin(a),c=-Math.cos(a);
+  h+='<line class="tick" style="--k:'+i+'" x1="'+(r1*s).toFixed(1)+'" y1="'+(r1*c).toFixed(1)+'" x2="'+(r2*s).toFixed(1)+'" y2="'+(r2*c).toFixed(1)+'" stroke="'+(major?'#8fb2ec':'#2a3d5c')+'" stroke-width="'+(major?3:1.5)+'" stroke-linecap="round"/>'}
+ g.innerHTML=h;
+ var m2=$('#moon2'),src=$('.s-title .moonart');m2.innerHTML=src.innerHTML.replace(/id="mg"/g,'id="mg2"').replace(/url\(#mg\)/g,'url(#mg2)').replace(/id="crescent"/g,'id="crescent2"').replace(/url\(#crescent\)/g,'url(#crescent2)').replace('id="ticks"','id="ticks2"');
+ if(RM){$$('svg').forEach(function(s){if(s.pauseAnimations)s.pauseAnimations()})}
+})();
+
+/* ---------- navigation ---------- */
+function pad(n){return String(n).padStart(2,'0')}
+function setHash(){var h='#'+(cur+1)+(cur===5?'.'+step:'');try{history.replaceState(null,'',h)}catch(e){location.hash=h}}
+function go(n,fromEnd){
+  n=Math.max(0,Math.min(N-1,n)); if(n===cur)return;
+  if(cur>=0){slides[cur].classList.remove('on');leave(cur)}
+  cur=n; slides[cur].classList.add('on');
+  $('#cur').textContent=pad(cur+1);
+  $('#bar').style.transform='scaleX('+((cur+1)/N)+')';
+  $('#notesTxt').textContent=slides[cur].getAttribute('data-notes')||'';
+  $('#notesLab').textContent='SPEAKER NOTES · SLIDE '+(cur+1);
+  if(cur===5){setStep(fromEnd?7:step0,true)}
+  enter(cur);setHash();
+}
+var step0=0;
+function next(){ if(cur===5&&step<7){setStep(step+1);return} go(cur+1) }
+function prev(){ if(cur===5&&step>0){setStep(step-1);return} go(cur-1,true) }
+addEventListener('keydown',function(e){
+  if(e.metaKey||e.ctrlKey||e.altKey)return;
+  var k=e.key;
+  if(k==='ArrowRight'||k==='ArrowDown'||k===' '||k==='PageDown'||k==='Enter'){e.preventDefault();next()}
+  else if(k==='ArrowLeft'||k==='ArrowUp'||k==='PageUp'||k==='Backspace'){e.preventDefault();prev()}
+  else if(k==='Home'){go(0)} else if(k==='End'){go(N-1)}
+  else if(k==='f'||k==='F'){if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen()}
+  else if(k==='n'||k==='N'){document.body.classList.toggle('notes')}
+  else if(k==='r'||k==='R'){replay()}
+});
+$('#zl').addEventListener('click',prev);$('#zr').addEventListener('click',next);
+function fromHash(){var m=(location.hash||'').match(/^#(\d+)(?:\.(\d+))?/);var n=m?parseInt(m[1],10)-1:0;step0=m&&m[2]?Math.min(7,parseInt(m[2],10)):0;cur=-1;go(isNaN(n)?0:n)}
+addEventListener('hashchange',function(){var m=(location.hash||'').match(/^#(\d+)/);if(m&&parseInt(m[1],10)-1!==cur)fromHash()});
+
+/* ---------- per-slide hooks ---------- */
+var timers=[];
+function later(fn,ms){timers.push(setTimeout(fn,ms))}
+function clearTimers(){timers.forEach(clearTimeout);timers=[]}
+function enter(i){clearTimers();
+  if(i===1)feedStart(); if(i===4)archStart(); if(i===6)chatStart(); }
+function leave(i){clearTimers(); if(i===1)feedStop(); if(i===4)archStop();}
+function replay(){
+  if(cur===3||cur===6){var s=slides[cur];s.classList.remove('on');void s.offsetWidth;s.classList.add('on');if(cur===6){clearTimers();chatStart()}}
+}
+$('#replay4').addEventListener('click',replay);$('#replay7').addEventListener('click',replay);
+
+/* ---------- slide 2: alert feed ---------- */
+var feedT=null,ctrT=null;
+var NOISE=[['LOW','Failed login, vpn-gw-02'],['INFO','Certificate renews in 12 days'],['LOW','Port scan from 198.51.100.24'],['MED','Unusual DNS volume, hr-ws-114'],['LOW','Antivirus: adware quarantined'],['MED','New admin session, build-srv'],['INFO','Backup job finished late'],['LOW','Outbound spike, mkt-ws-017'],['MED','Impossible travel, user j.ortiz'],['LOW','Failed login, mail-gw-01'],['INFO','Patch pending, 14 hosts'],['MED','Macro-enabled document opened']];
+var fi=0,ft=0,ftimeS=7200;
+function tstr(s){var h=Math.floor(s/3600)%24,m=Math.floor(s/60)%60,x=s%60;return pad(h)+':'+pad(m)+':'+pad(x)}
+function addRow(crit){var rows=$('#rows'),d=document.createElement('div'),n;
+  if(crit){d.className='row crit';d.innerHTML='<span class="t">'+tstr(ftimeS)+'</span><span class="s">CRITICAL</span><span>EDR: fin-ws-042 beaconing to 203.0.113.10</span>'}
+  else{n=NOISE[fi++%NOISE.length];ftimeS+=1+Math.floor(Math.random()*5);d.className='row';d.innerHTML='<span class="t">'+tstr(ftimeS)+'</span><span class="s">'+n[0]+'</span><span>'+n[1]+'</span>'}
+  rows.insertBefore(d,rows.firstChild);while(rows.children.length>13)rows.removeChild(rows.lastChild);
+  if(!RM&&rows.animate)rows.animate([{transform:'translateY(-56px)'},{transform:'translateY(0)'}],{duration:380,easing:'cubic-bezier(.16,1,.3,1)'})}
+function feedStart(){feedStop();var rows=$('#rows'),c=0,tick=0;rows.innerHTML='';fi=3;ftimeS=7200+rnd();ft=0;
+  var el=$('#ctr');
+  function setC(v){el.textContent=v.toLocaleString('en-US')}
+  function rnd(){return 0}
+  if(RM){for(var i=0;i<9;i++){if(i===5)addRow(true);else addRow(false)}c=1284;setC(c);return}
+  setC(0);
+  ctrT=setInterval(function(){c+=1+Math.floor(Math.random()*3);setC(c)},90);
+  feedT=setInterval(function(){tick++;if(tick===8)addRow(true);else addRow(false)},420);
+}
+function feedStop(){clearInterval(feedT);clearInterval(ctrT)}
+
+/* ---------- slide 5: architecture packets ---------- */
+var ARCH=null;
+var ROUTES=[
+ {r:'browser',d:'M300 140 H430 V270 H1200',dur:3.0,period:5.2,off:0,color:'#c6dbff',end:'read'},
+ {r:'watcher',d:'M300 315 H430 V350 H1445',dur:3.4,period:6.4,off:1.4,color:'#c6dbff',end:'gate'},
+ {r:'claude',d:'M300 535 H960 V350 H1445',dur:3.8,period:7.0,off:2.8,color:'#c6dbff',end:'gate'},
+ {r:'browser',d:'M300 140 H400 V270 H1200 V350 H1550',dur:4.6,period:9.0,off:5.0,color:'#f2b84b',end:'pass',gold:true}
+];
+function archInit(){
+  var svg=$('#arch svg'),g=$('#packets',svg),ns='http://www.w3.org/2000/svg';g.innerHTML='';
+  ARCH={routes:ROUTES.map(function(rt){
+    var p=document.createElementNS(ns,'path');p.setAttribute('d',rt.d);p.setAttribute('fill','none');g.appendChild(p);
+    var grp=document.createElementNS(ns,'g');grp.setAttribute('class','pk');grp.setAttribute('data-r',rt.r);grp.style.opacity=0;
+    var cs=[];for(var i=3;i>=0;i--){var c=document.createElementNS(ns,'circle');c.setAttribute('r',i===0?9:8-i*1.5);c.setAttribute('fill',rt.color);c.setAttribute('opacity',i===0?1:(0.5-i*0.12));grp.appendChild(c);cs.push(c)}
+    g.appendChild(grp);
+    return {rt:rt,path:p,len:p.getTotalLength(),grp:grp,cs:cs.reverse()}
+  }),raf:0,t0:0,gate:$('#gate',svg),gateT:0,filter:'all'};
+}
+function placeAt(R,t){ // t seconds into the loop
+  var rt=R.rt,age=t-rt.off,per=rt.period;
+  if(age<0){R.grp.style.opacity=0;return}
+  age=age%per; if(age>rt.dur+0.5){R.grp.style.opacity=0;return}
+  var u=Math.min(1,age/rt.dur);u=u<.5?2*u*u:1-Math.pow(-2*u+2,2)/2; u=u*0.6+Math.min(1,age/rt.dur)*0.4;
+  var fade=age>rt.dur?Math.max(0,1-(age-rt.dur)/0.5):1;
+  R.grp.style.opacity=fade;
+  for(var i=0;i<R.cs.length;i++){var uu=Math.max(0,u-i*0.016),pt=R.path.getPointAtLength(R.len*uu);R.cs[i].setAttribute('cx',pt.x);R.cs[i].setAttribute('cy',pt.y)}
+  if(rt.gold){var gx=R.path.getPointAtLength(R.len*u).x; if(gx>1425&&gx<1500){R.cs.forEach(function(c){c.setAttribute('fill','#f2b84b')});ARCH.gate.classList.add('open');ARCH.gateT=performance.now()}}
+}
+function archStart(){
+  archInit();
+  $$('.legend .rt').forEach(function(b){b.classList.toggle('act',b.getAttribute('data-f')==='all')});$('#arch').classList.remove('focus');
+  if(RM){ARCH.routes.forEach(function(R){R.rt.dur=1;R.grp.style.opacity=1;var pt=R.path.getPointAtLength(R.len*.5);R.cs.forEach(function(c){c.setAttribute('cx',pt.x);c.setAttribute('cy',pt.y)})});return}
+  if(STATIC){ARCH.routes.forEach(function(R){placeAt(R,R.rt.off+R.rt.dur*0.55)});return}
+  ARCH.t0=performance.now();
+  (function loop(now){ if(!ARCH)return; var t=(now-ARCH.t0)/1000;
+    ARCH.routes.forEach(function(R){placeAt(R,t)});
+    if(ARCH.gate.classList.contains('open')&&now-ARCH.gateT>700)ARCH.gate.classList.remove('open');
+    ARCH.raf=requestAnimationFrame(loop)})(performance.now());
+}
+function archStop(){if(ARCH){cancelAnimationFrame(ARCH.raf);ARCH=null}}
+$$('.legend .rt').forEach(function(b){b.addEventListener('click',function(){
+  var f=b.getAttribute('data-f'),a=$('#arch');$$('.legend .rt').forEach(function(x){x.classList.toggle('act',x===b)});
+  a.classList.toggle('focus',f!=='all');
+  $$('[data-r]',a).forEach(function(el){var rs=el.getAttribute('data-r').split(' ');el.classList.toggle('hot',f!=='all'&&rs.indexOf(f)>-1)});
+})});
+
+/* ---------- slide 6: stepper ---------- */
+var LABS=['terminal','terminal: Node Watcher','console: AI explanation','console: approvals','console: Home','console: Home','console: Home','console: Settings > Audit'];
+var SMP=['illustration','illustration','sample wording','illustration','illustration of the console','sample wording','illustration of the console','illustration'];
+function setStep(s,silent){step=Math.max(0,Math.min(7,s));
+  $$('#steps li').forEach(function(li,i){li.classList.toggle('act',i===step);li.classList.toggle('done',i<step)});
+  $$('.pv').forEach(function(p,i){p.classList.remove('on');if(i===step){void p.offsetWidth;p.classList.add('on')}});
+  $('#panelab').textContent=LABS[step];$('#smp').textContent=SMP[step];
+  if(!silent)setHash();
+}
+$$('#steps li').forEach(function(li){li.addEventListener('click',function(){setStep(parseInt(li.getAttribute('data-s'),10))})});
+
+/* ---------- slide 7: chat ---------- */
+function chatStart(){var c=$('#chat');c.className='chat';
+  if(RM){c.className='chat show1 show2';return}
+  later(function(){c.classList.add('show1')},1800);later(function(){c.classList.add('show2')},3000)}
+
+/* ---------- go ---------- */
+fromHash();
+})();
+</script>
+</body>
+</html>

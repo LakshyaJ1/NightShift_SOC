@@ -1,0 +1,3266 @@
+/* Shell chrome. Screen bodies keep the ramp from styles.css.
+   Font files are Plus Jakarta Sans and Roboto Mono (OFL), self-hosted. */
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url('./fonts/plus-jakarta-sans.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Roboto Mono';
+  font-style: normal;
+  font-weight: 100 700;
+  font-display: swap;
+  src: url('./fonts/roboto-mono.woff2') format('woff2');
+}
+
+/* The console root is position:fixed to the viewport. The shell takes the
+   window's width and wide tables scroll inside their own cards; overflow-x
+   only kicks in here if a screen overflows anyway. */
+.soc-console.vg-dark,
+.soc-console.vg-light {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.soc-console .vg-shell {
+  flex-direction: column;
+  height: 100%;
+  /* clip, not .shell's hidden: hidden would make the shell the scroll
+     container, and the sticky header and nav below would never stick. */
+  overflow: clip;
+}
+
+/* The header and nav keep the window's width and stay put while the screen
+   below scrolls sideways, so a narrow window folds nav screens into More
+   instead of pushing the status chip and account menu off screen. */
+.soc-console .vg-shell > .vg-header,
+.soc-console .vg-shell > .vg-nav {
+  position: sticky;
+  left: 0;
+  max-width: 100vw;
+  box-sizing: border-box;
+}
+
+.soc-console .vg-shell > .main {
+  flex: 1;
+  min-height: 0;
+}
+
+/* Where fixed panels start: below the header and the top bar (52 + 46), or the
+   header alone when the nav runs down the left. */
+.soc-console {
+  --vg-top: 98px;
+}
+
+.soc-console.vg-vertical {
+  --vg-top: 52px;
+}
+
+/* Dialogs and side drawers mount here (OverlayPortal); it adds no box of its own. */
+.vg-overlay-host {
+  display: contents;
+}
+
+/* Vertical layout: the header keeps the full width; the nav and the page sit side by side below it. */
+.soc-console.vg-vertical .vg-shell {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.soc-console.vg-vertical .vg-shell > .vg-header {
+  grid-column: 1 / -1;
+}
+
+/* A short window (720px at 200% zoom) can't spare ~100px for a pinned header
+   and nav: the shell becomes the page's one scroller and they scroll away with
+   it (their sticky left only holds them still sideways). The screen grows to
+   its content instead of scrolling inside .view, and the side bar's foot follows
+   its screens rather than the page's far end. */
+@media (max-height: 500px) {
+  .soc-console .vg-shell {
+    overflow: auto;
+  }
+
+  .soc-console .vg-shell > .main {
+    flex: none;
+    min-height: calc(100dvh - var(--vg-top));
+  }
+
+  /* not a scroll container either, so sticky table heads stick to the page;
+     !important as SocConsole sets its overflow inline */
+  .soc-console .vg-shell > .main > .view {
+    flex: none;
+    overflow-x: clip !important;
+    overflow-y: visible !important;
+  }
+
+  /* an auto row stretches to the window on its own; an explicit min-height
+     would cap the row at it and leave the screen overflowing the page */
+  .soc-console.vg-vertical .vg-shell {
+    grid-template-rows: auto auto;
+  }
+
+  .soc-console.vg-vertical .vg-shell > .main {
+    min-height: auto;
+  }
+
+  .soc-console.vg-vertical .vg-shell > .vg-nav .vg-nav-end {
+    margin-top: 8px;
+  }
+}
+
+.soc-console .demo-banner {
+  flex: 0 0 auto;
+  padding: 8px 22px;
+  border-bottom: 1px solid var(--line);
+  background: var(--high-dim);
+  color: var(--high);
+  font-size: 12.5px;
+}
+
+/* The dock is position:fixed from the viewport top. Drop it below the header
+   and nav so it neither covers the chip and avatar nor sits under the nav bar. */
+.soc-console .chat {
+  top: var(--vg-top);
+  /* Above the case drawer scrim, so Open in Vigil and /ask stay reachable. */
+  z-index: 46;
+  transition: transform .26s cubic-bezier(.4, 0, .2, 1), width .26s cubic-bezier(.4, 0, .2, 1);
+}
+
+.soc-console .chat.full {
+  width: 100vw;
+}
+
+/* beside the vertical bar, which the open dock holds collapsed */
+.soc-console.vg-vertical .chat.full {
+  width: calc(100vw - 64px);
+}
+
+/* A drag follows the pointer; the slide and the page's margin would trail it. */
+.soc-console.chat-resizing .chat,
+.soc-console.chat-resizing .main {
+  transition: none;
+}
+
+/* The dock's left edge, dragged to widen it. */
+.chat .chat-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 6px;
+  z-index: 1;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.chat .chat-grip:hover,
+.chat .chat-grip:focus-visible {
+  outline: none;
+  background: var(--ac);
+  opacity: .5;
+}
+
+/* Ask Vigil dock (PulseChat / ChatHistory boards). Everything is scoped under
+   .chat: the case composer shares .msg and .chat-foot and must not change. */
+.chat .chat-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 52px;
+  flex: 0 0 52px;
+  padding: 0 10px 0 14px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--ln0);
+  container: chathead / inline-size;
+}
+
+.chat .chat-head .ch-ico {
+  display: grid;
+  flex: 0 0 auto;
+  color: var(--tx0);
+}
+
+.chat .chat-head .ch-ico svg {
+  width: 18px;
+  height: 18px;
+}
+
+.chat .chat-head .ch-title {
+  flex: 0 0 auto;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--tx0);
+  white-space: nowrap;
+}
+
+/* the agent the conversation runs under: a label, not a control. A narrow header
+   gives the agent the room the conversation title would leave a sliver of. */
+.chat .chat-head .ch-agent {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  height: 22px;
+  line-height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill-sm);
+  background: var(--ac-bg);
+  color: var(--ac);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container chathead (max-width: 560px) {
+  .chat .chat-head .ch-agent {
+    max-width: none;
+    margin-right: auto;
+  }
+
+  .chat .chat-head .ch-agent + .ch-convo {
+    display: none;
+  }
+}
+
+.chat .chat-head .ch-convo {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--tx2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat .chat-head .hbtns {
+  display: flex;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.chat .chat-head .hbtns button {
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--tx1);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.chat .chat-head .hbtns button:hover:not(:disabled),
+.chat .chat-head .hbtns button[aria-pressed='true'] {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+.chat .chat-head .hbtns button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.chat .chat-head .hbtns svg {
+  width: 16px;
+  height: 16px;
+}
+
+.chat .chat-ctx {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--ln0);
+}
+
+.chat .cx-label {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tx2);
+}
+
+.chat .cx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--ac-bg);
+  color: var(--ac);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.chat .cx-pill svg {
+  flex: 0 0 auto;
+}
+
+.chat .cx-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* transcript */
+.chat .chat-body {
+  padding: 16px 14px;
+  gap: 14px;
+}
+
+.chat .chat-empty.dock {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 6px 2px;
+  text-align: left;
+}
+
+.chat .chat-empty.dock .ce-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--tx0);
+}
+
+.chat .chat-empty.dock .ce-mark {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+}
+
+.chat .chat-empty.dock p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--tx2);
+}
+
+.chat .msg {
+  font-size: 13px;
+}
+
+.chat .msg.user {
+  align-self: flex-end;
+  max-width: 82%;
+}
+
+.chat .msg.user .body {
+  padding: 9px 12px;
+  border: none;
+  border-radius: 14px 14px 4px 14px;
+  background: var(--bg3);
+  color: var(--tx0);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.chat .msg.vigil {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.chat .msg-av {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--bg3);
+  color: var(--tx0);
+  display: grid;
+  place-items: center;
+}
+
+.chat .msg-av svg {
+  width: 16px;
+  height: 16px;
+}
+
+.chat .msg-main,
+.chat .msg.vigil > .body {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat .msg.vigil .body {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--tx0);
+  overflow-wrap: anywhere;
+}
+
+.chat .msg.vigil.err {
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat .msg.vigil.err .body {
+  color: var(--crit);
+}
+
+.chat .msg-retry {
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.chat .msg-actions {
+  margin-top: 6px;
+}
+
+.chat .msg-actions:focus-within {
+  opacity: 1;
+}
+
+.chat .msg-actions button {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  color: var(--tx2);
+}
+
+.chat .msg-actions button:hover {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+/* The model's reasoning, folded above the answer (dock and case composer). */
+.msg-think {
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+.msg-think summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.msg-think-body {
+  max-height: 220px;
+  overflow-y: auto;
+  margin-top: 4px;
+  padding-left: 10px;
+  border-left: 2px solid var(--ln1);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat .msg.vigil .vigil-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tx1);
+}
+
+.chat .vigil-status .vs-spark {
+  flex: 0 0 auto;
+  color: var(--ac);
+  animation: vg-breathe 1.6s ease-in-out infinite;
+}
+
+@keyframes vg-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat .vigil-status .vs-spark {
+    animation: none;
+  }
+}
+
+/* composer */
+.chat .chat-foot {
+  padding: 10px 14px 12px;
+}
+
+.chat .chat-input {
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--ln2);
+  border-radius: 16px;
+  background: var(--bg2);
+}
+
+.chat .chat-input:focus-within {
+  border-color: var(--ac-ln);
+}
+
+.chat .chat-input.dragging {
+  border-color: var(--ac);
+  border-style: dashed;
+}
+
+.chat .chat-input textarea {
+  font-size: 13px;
+  line-height: 1.45;
+  min-height: 20px;
+  color: var(--tx0);
+}
+
+.chat .chat-input textarea::placeholder {
+  color: var(--tx3);
+}
+
+.chat .chat-case {
+  align-self: flex-start;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 4px 0 9px;
+  border: none;
+  border-radius: 999px;
+  background: var(--ac-bg);
+  color: var(--ac);
+  font-size: 12px;
+  font-weight: 650;
+  box-sizing: border-box;
+}
+
+.chat .chat-case button {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--ac);
+  display: grid;
+  place-items: center;
+}
+
+.chat .chat-case button:hover {
+  background: var(--ac-ln);
+}
+
+/* A refused file wraps, so its reason is read in full. */
+.chat .chat-file[role='alert'] {
+  height: auto;
+  padding: 4px 4px 4px 9px;
+  border-radius: 12px;
+  color: var(--crit);
+}
+
+.chat .chat-file[role='alert'] > span {
+  white-space: normal;
+}
+
+.chat .ci-at {
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--ln1);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tx1);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.chat .ci-at:hover {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+.chat .ci-send {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--ac);
+  color: var(--ac-tx);
+}
+
+.chat .ci-send:hover:not(:disabled) {
+  background: var(--ac);
+  filter: brightness(1.1);
+}
+
+.chat .ci-send.busy,
+.chat .ci-send.busy:hover {
+  background: var(--tx0);
+  color: var(--bg0);
+}
+
+.chat .ci-stop {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--bg0);
+}
+
+.chat .chat-hint {
+  margin-top: 8px;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--tx3);
+}
+
+.chat .chat-mention {
+  position: absolute;
+  z-index: 5;
+  overflow-y: auto;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  max-height: 260px;
+  padding: 6px;
+  border: 1px solid var(--ln2);
+  border-radius: 14px;
+  background: var(--bg2);
+  box-shadow: 0 18px 40px var(--shadow);
+  box-sizing: border-box;
+}
+
+.chat .chat-mention .cm-head {
+  display: block;
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tx2);
+}
+
+.chat .chat-mention button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--tx0);
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat .chat-mention button:hover,
+.chat .chat-mention button.on {
+  background: var(--bg3);
+}
+
+.chat .cm-tile {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--bg3);
+  color: var(--tx1);
+  display: grid;
+  place-items: center;
+}
+
+.chat .cm-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.chat .cm-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tx0);
+}
+
+.chat .cm-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--tx2);
+}
+
+.chat .cm-title,
+.chat .cm-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat .chat-mention .cm-empty {
+  padding: 7px 8px;
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+/* history view, in place of the conversation */
+.chat .chist-top {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--ln0);
+}
+
+.chat .chist-privacy {
+  margin: 0;
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+.chat .chist-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border: 1px solid var(--ln1);
+  border-radius: 10px;
+  background: var(--bg2);
+  color: var(--tx2);
+}
+
+.chat .chist-search:focus-within {
+  border-color: var(--ac-ln);
+}
+
+.chat .chist-search svg {
+  flex: 0 0 auto;
+}
+
+.chat .chist-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: none;
+  color: var(--tx0);
+  font: inherit;
+  font-size: 13px;
+}
+
+.chat .chist-search input::placeholder {
+  color: var(--tx3);
+}
+
+.chat .chist-archtoggle {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--tx2);
+  cursor: pointer;
+}
+
+.chat .chist-note {
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+.chat .chist-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 10px 14px;
+}
+
+.chat .chist-day {
+  padding: 6px 6px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tx2);
+}
+
+.chat .chist-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 10px;
+}
+
+.chat .chist-row:hover,
+.chat .chist-row:focus-within,
+.chat .chist-row.current {
+  background: var(--bg3);
+}
+
+.chat .chist-row.archived {
+  opacity: 0.55;
+}
+
+.chat .chist-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 9px 10px;
+  border: none;
+  border-radius: 10px;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat .chist-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tx0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat .chist-meta {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--tx2);
+  white-space: nowrap;
+}
+
+.chat .chist-ctx {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ac);
+}
+
+/* beside the title, shown on hover or focus; the title gives up the room */
+.chat .chist-actions {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+}
+
+.chat .chist-row.renaming .chist-actions {
+  display: none;
+}
+
+.chat .chist-row:hover .chist-actions,
+.chat .chist-row:focus-within .chist-actions {
+  opacity: 1;
+}
+
+.chat .chist-row:hover .chist-title,
+.chat .chist-row:focus-within .chist-title {
+  padding-right: 80px;
+}
+
+.chat .chist-act {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tx2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.chat .chist-act:hover:not(:disabled) {
+  background: var(--bg4);
+  color: var(--tx0);
+}
+
+.chat .chist-act.chist-del:hover:not(:disabled) {
+  color: var(--poor);
+}
+
+.chat .chist-act:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.chat .chist-rename {
+  flex: 1;
+  min-width: 0;
+  margin: 4px 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--ac-ln);
+  border-radius: 8px;
+  outline: none;
+  background: var(--bg2);
+  color: var(--tx0);
+  font-size: 13px;
+}
+
+.chat .chist-empty {
+  padding: 20px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+.vg-header {
+  height: 52px;
+  flex: 0 0 52px;
+  display: grid;
+  grid-template-columns: minmax(200px, auto) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  padding: 0 16px 0 20px;
+  background: var(--bg1);
+  border-bottom: 1px solid var(--ln0);
+  color: var(--tx0);
+  font-family: var(--font-ui);
+  position: relative;
+  z-index: 50;
+}
+
+.vg-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.vg-logo {
+  display: block;
+  height: 24px;
+  width: auto;
+}
+
+.vg-header .dev-mode-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vg-header .dev-mode-warning .tip {
+  display: none;
+}
+
+.vg-header-center {
+  min-width: 0;
+  display: flex;
+  justify-content: center;
+}
+
+.vg-command-holder {
+  width: 100%;
+  min-width: 0;
+}
+
+.vg-header-center .vg-command-holder {
+  display: flex;
+  justify-content: center;
+}
+
+.vg-command-slot {
+  position: relative;
+  width: 100%;
+  max-width: 760px;
+  justify-self: center;
+}
+
+/* Home hero (MainP2): the column's full width, taller than the header's --size-search bar. */
+.vg-command-slot.is-hero {
+  max-width: none;
+  z-index: 25;
+}
+
+.vg-command-slot.is-hero .vg-command-bar {
+  height: 58px;
+  padding: 0 14px 0 18px;
+}
+
+.vg-command-slot.is-hero .vg-command-bar input {
+  font-size: 17px;
+}
+
+.vg-command-slot.is-hero .vg-command-ask {
+  height: 34px;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.vg-command-bar {
+  height: var(--size-search);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px 0 12px;
+  border: 1px solid var(--ln1);
+  border-radius: var(--radius-round);
+  background: var(--bg2);
+}
+
+.vg-command-bar.is-open {
+  border-color: var(--ac-ln);
+}
+
+.vg-command-bar.dragging {
+  border-style: dashed;
+  border-color: var(--ac-ln);
+  background: var(--ac-bg);
+}
+
+/* Search/MainP2's hero paperclip: 32px round hit area at the input's left. The header's 26px is this PR's own. */
+.vg-command-clip-wrap {
+  flex: 0 0 auto;
+  display: inline-flex;
+}
+
+.vg-command-clip {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--tx1);
+  cursor: pointer;
+}
+
+.vg-command-clip:hover {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+.vg-command-clip.is-on {
+  color: var(--ac);
+}
+
+.vg-command-clip:disabled,
+.vg-command-clip:disabled:hover {
+  background: transparent;
+  color: var(--tx3);
+  cursor: not-allowed;
+}
+
+.vg-command-slot.is-hero .vg-command-clip {
+  width: 32px;
+  height: 32px;
+}
+
+.vg-command-bar input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--tx0);
+  font-family: inherit;
+  font-size: 13px;
+  padding: 0;
+  outline: none;
+}
+
+.vg-command-bar input::placeholder {
+  color: var(--tx3);
+}
+
+.vg-command-clear {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-round);
+  background: transparent;
+  color: var(--tx2);
+}
+
+.vg-command-kbd {
+  flex: 0 0 auto;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--ln2);
+  border-radius: 6px;
+  background: var(--bg2);
+  color: var(--tx2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+/* The narrow header's search button face; hidden until the bar folds to a button. */
+.vg-command-search {
+  display: none;
+}
+
+/* A phone has no ⌘K; its room goes to the input beside the paperclip. In the
+   header the bar folds to a search button and, once focused, opens across the
+   whole header with its menu spanning the window (360px wide at 400% zoom). */
+@media (max-width: 600px) {
+  .vg-command-kbd {
+    display: none;
+  }
+
+  .vg-header-center,
+  .vg-header .vg-command-slot {
+    position: static;
+  }
+
+  .vg-header .vg-command-bar {
+    position: relative;
+    width: var(--size-search);
+    box-sizing: border-box;
+    padding: 0;
+    gap: 0;
+  }
+
+  .vg-header .vg-command-bar:not(.is-open):not(:focus-within) > :not(input) {
+    display: none;
+  }
+
+  .vg-header .vg-command-bar:not(.is-open):not(:focus-within) > .vg-command-search {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--tx1);
+    pointer-events: none;
+  }
+
+  .vg-header .vg-command-bar:not(.is-open):not(:focus-within) input {
+    cursor: pointer;
+  }
+
+  .vg-header .vg-command-bar:not(.is-open):not(:focus-within) input,
+  .vg-header .vg-command-bar:not(.is-open):not(:focus-within) input::placeholder {
+    color: transparent;
+  }
+
+  .vg-header .vg-command-bar:not(.is-open):not(:focus-within):hover {
+    background: var(--bg3);
+  }
+
+  .vg-header .vg-command-bar.is-open,
+  .vg-header .vg-command-bar:focus-within {
+    position: absolute;
+    top: calc((52px - var(--size-search)) / 2);
+    left: 12px;
+    right: 12px;
+    width: auto;
+    z-index: 71;
+    gap: 8px;
+    padding: 0 6px 0 8px;
+  }
+
+  .vg-header .vg-command-menu {
+    left: 12px;
+    right: 12px;
+    min-width: 0;
+  }
+
+  /* Home's menu fits the bar it opens under, as the header's does */
+  .vg-command-slot.is-hero .vg-command-menu {
+    min-width: 0;
+  }
+
+  /* a row keeps its command's name, in the header and on Home; the argument hint gives way */
+  .vg-header .vg-command-hint,
+  .vg-command-slot.is-hero .vg-command-hint {
+    display: none;
+  }
+
+  /* the description gives way long before the name, which still ends in … */
+  .vg-header .vg-command-desc,
+  .vg-command-slot.is-hero .vg-command-desc {
+    flex-shrink: 100;
+  }
+}
+
+/* The header's menu stays inside a short window and scrolls within it. */
+.vg-header .vg-command-menu {
+  max-height: calc(100dvh - 64px);
+  overflow-y: auto;
+}
+
+.vg-command-ask {
+  flex: 0 0 auto;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 12px 0 9px;
+  border: 0;
+  border-radius: var(--radius-round);
+  background: var(--bg3);
+  color: var(--tx0);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vg-command-ask:hover {
+  background: var(--bg4);
+}
+
+.vg-command-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  min-width: 460px;
+  overflow: hidden;
+  background: var(--bg2);
+  border: 1px solid var(--ln2);
+  border-radius: var(--radius-card);
+  box-shadow: 0 24px 60px var(--shadow);
+  z-index: 70;
+}
+
+.vg-command-scroll {
+  max-height: 440px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 6px;
+}
+
+.vg-command-section {
+  padding: 8px 10px 4px;
+  color: var(--tx2);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.vg-command-empty {
+  padding: 10px 12px;
+  color: var(--tx3);
+  font-size: 13px;
+}
+
+.vg-command-item {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: 9px;
+}
+
+.vg-command-item.is-on {
+  background: var(--bg3);
+}
+
+.vg-command-later {
+  display: block;
+  flex: 1;
+  min-width: 0;
+}
+
+.vg-command-row {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--tx0);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+}
+
+.vg-command-row:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.vg-command-icon {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  background: var(--bg3);
+  color: var(--tx2);
+}
+
+.vg-command-item.is-on .vg-command-icon {
+  color: var(--ac);
+}
+
+.vg-command-label {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vg-command-hint {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tx3);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.vg-command-desc {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 40%;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tx2);
+  font-size: 12px;
+}
+
+.vg-command-dest {
+  flex: 0 0 auto;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--bg3);
+  color: var(--tx2);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.vg-command-item.is-on .vg-command-dest {
+  background: var(--ac-bg);
+  color: var(--ac);
+}
+
+.vg-command-enter {
+  margin-left: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.vg-command-remove {
+  flex: 0 0 var(--size-button-sm);
+  width: var(--size-button-sm);
+  height: var(--size-button-sm);
+  margin-right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--tx3);
+}
+
+.vg-command-remove:hover {
+  background: var(--bg3);
+  color: var(--tx1);
+}
+
+.vg-command-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border-top: 1px solid var(--ln0);
+}
+
+.vg-command-preview p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  color: var(--tx1);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+/* /hunt's note and its "Open its case" under the argument. */
+
+.vg-command-attach {
+  flex: 0 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The board's secondary button: 28px, radius 10. */
+.vg-command-attach .btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid var(--ln2);
+  color: var(--tx0);
+}
+
+.vg-command-attach .btn:hover {
+  background: var(--bg3);
+  border-color: var(--ln2);
+  color: var(--tx0);
+}
+
+/* Disabled reads as placeholder text on a quiet fill (tx3), never as a live outlined button. */
+.vg-command-attach .btn:disabled,
+.vg-command-attach .btn:disabled:hover {
+  background: var(--bg3);
+  border-color: var(--ln1);
+  color: var(--tx3);
+  cursor: not-allowed;
+}
+
+/* The attached file, under the input whatever the command. */
+.vg-command-files {
+  display: flex;
+  padding: 10px 10px 0;
+}
+
+.vg-command-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--ln1);
+  border-radius: var(--radius-round);
+  background: var(--bg3);
+  font-size: 12px;
+  color: var(--tx1);
+}
+
+.vg-command-file.is-refused {
+  border-color: var(--crit);
+}
+
+.vg-command-file > svg {
+  flex: 0 0 auto;
+  color: var(--tx2);
+}
+
+.vg-command-file-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vg-command-file button {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-round);
+  background: transparent;
+  color: var(--tx2);
+}
+
+.vg-command-file button:hover {
+  background: var(--bg4);
+  color: var(--tx0);
+}
+
+.vg-command-file-name {
+  flex: 0 1 auto;
+  min-width: 40px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vg-command-file-meta,
+.vg-command-note {
+  color: var(--tx2);
+  font-size: 12px;
+}
+
+.vg-command-note {
+  flex: 0 0 100%;
+}
+
+.vg-command-foot {
+  position: sticky;
+  bottom: -6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin: 6px 0 -6px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--ln0);
+  background: var(--bg1);
+  color: var(--tx2);
+  font-size: 11px;
+}
+
+.vg-command-foot span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vg-command-foot kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--ln2);
+  border-radius: 6px;
+  background: var(--bg2);
+  color: var(--tx2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.vg-drawer-scrim {
+  position: fixed;
+  top: var(--vg-top); /* below the header and nav, as the dock and the side drawers are */
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 45;
+  display: flex;
+  justify-content: flex-end;
+  background: color-mix(in srgb, var(--bg0) 35%, transparent);
+}
+
+/* With Ask Vigil open the case sits beside the dock, not under it. */
+.chat-active .vg-drawer-scrim {
+  right: var(--chat-w);
+}
+
+.vg-case-drawer {
+  width: 75%;
+  height: 100%;
+  container-type: size; /* the case composer caps its thread at 40cqh */
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg);
+  box-shadow: -16px 0 40px var(--shadow);
+}
+
+/* Right-hand drawers (skill, agent) */
+.vg-side-scrim {
+  position: fixed;
+  top: var(--vg-top); /* below the header and nav, as the board's drawer sits under the nav */
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 45;
+  display: flex;
+  justify-content: flex-end;
+  overflow: hidden; /* keep the drawer's shadow off the nav */
+  background: var(--scrim);
+}
+
+.vg-side-panel {
+  box-sizing: border-box;
+  width: 620px;
+  max-width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 22px;
+  background: var(--bg1);
+  border-left: 1px solid var(--ln1);
+  box-shadow: -24px 0 60px var(--shadow);
+  animation: vg-side-slide .16s ease-out;
+}
+
+.vg-side-panel p {
+  margin: 0;
+}
+
+@keyframes vg-side-slide {
+  from { transform: translateX(24px); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+
+.vg-side-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vg-side-label {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--tx2);
+}
+
+.vg-side-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--tx2);
+}
+
+.vg-side-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 10px 12px;
+  background: var(--bg2);
+  border: 1px solid var(--ln1);
+  border-radius: 10px;
+  color: var(--tx0);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  outline: none;
+  resize: vertical;
+}
+
+.vg-side-input:focus {
+  border-color: var(--ac);
+}
+
+.vg-side-input:disabled {
+  opacity: 0.6;
+}
+
+.vg-side-input.mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+input.vg-side-input {
+  height: 36px;
+  padding: 0 12px;
+}
+
+.vg-skill-files-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tx0);
+}
+
+.vg-side-panel .vg-skill-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--bg2);
+  border: 1px solid transparent;
+  border-radius: 10px;
+  color: var(--tx0);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vg-side-panel .vg-skill-file:hover {
+  background: var(--bg3);
+}
+
+.vg-side-panel .vg-skill-file[aria-current='true'] {
+  border-color: var(--ln1);
+}
+
+.vg-side-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--tx1);
+  cursor: pointer;
+}
+
+.vg-side-close:hover {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+.vg-side-foot {
+  display: flex;
+  flex-wrap: wrap; /* a full skill footer is wider than the panel */
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ln0);
+}
+
+.vg-skill-foot-end {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.vg-side-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 13px;
+  box-sizing: border-box;
+  background: transparent;
+  color: var(--tx1);
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.vg-side-btn:hover {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+.vg-side-btn.primary {
+  background: var(--ac);
+  color: var(--ac-tx);
+  border-color: var(--ac);
+}
+
+.vg-side-btn.primary:hover {
+  filter: brightness(1.08);
+}
+
+.vg-side-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* same disabled treatment as .btn.primary: placeholder text on a quiet fill, not a dimmed accent */
+.vg-side-btn.primary:disabled {
+  background: var(--bg3);
+  border-color: var(--ln1);
+  color: var(--tx3);
+  opacity: 1;
+  cursor: not-allowed;
+  filter: none;
+}
+
+.vg-side-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+select.vg-side-input {
+  height: 36px;
+  padding: 0 12px;
+  cursor: pointer;
+}
+
+.vg-side-title {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--tx0);
+}
+
+.vg-side-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--bg2);
+  border: 1px solid var(--ln0);
+}
+
+.vg-side-card .vg-side-input {
+  background: var(--bg1);
+}
+
+.vg-side-assist {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg2);
+  font-size: 12px;
+  color: var(--tx1);
+}
+
+.vg-side-assist-text {
+  flex: 1 1 calc(100% - 28px);
+  min-width: 0;
+}
+
+.vg-side-assist input {
+  flex: 1 1 0;
+  min-width: 200px;
+  height: 28px;
+  padding: 0 10px;
+  background: var(--bg1);
+  border: 1px solid var(--ln1);
+  border-radius: 8px;
+  color: var(--tx0);
+  font: inherit;
+  outline: none;
+}
+
+.vg-side-assist input:focus {
+  border-color: var(--ac);
+}
+
+.vg-side-btn.small {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.vg-side-btn.line {
+  border-color: var(--ln2);
+  color: var(--tx0);
+}
+
+.vg-side-link {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--ac);
+  font: inherit;
+  cursor: pointer;
+}
+
+.vg-side-link:hover {
+  text-decoration: underline;
+}
+
+.vg-side-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--tx1);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vg-side-pre {
+  max-height: 40vh;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  background: var(--bg2);
+  border-radius: 10px;
+  color: var(--tx1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.vg-side-tool {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 10px;
+  border-radius: 10px;
+  background: var(--bg2);
+  font-size: 12px;
+}
+
+.vg-side-tool-name {
+  flex: 1;
+  min-width: 0;
+  color: var(--tx0);
+  font-family: var(--font-mono);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.vg-side-mark {
+  flex-shrink: 0;
+  font-weight: 700;
+  text-align: right;
+}
+
+.vg-side-mark.read_only,
+.vg-side-mark.on_its_own { color: var(--good); }
+.vg-side-mark.asks_first { color: var(--fair); }
+.vg-side-mark.none { color: var(--tx3); }
+.vg-side-mark .poor { color: var(--poor); }
+
+.vg-side-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+  color: var(--tx2);
+  cursor: pointer;
+}
+
+.vg-side-x:hover {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+/* Finding a tool to add: not on the AgentEditor board, built from the field and tool-row styles. */
+.vg-side-finder {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vg-side-finder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--ln1);
+  border-radius: 10px;
+}
+
+.vg-side-finder-list > .vg-side-hint {
+  padding: 6px 8px;
+}
+
+.vg-side-finder-group,
+.vg-side-finder-tool {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  color: var(--tx1);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vg-side-finder-group {
+  font-weight: 650;
+}
+
+.vg-side-finder-group:hover,
+.vg-side-finder-tool:hover {
+  background: var(--bg3);
+}
+
+.vg-side-finder-n {
+  color: var(--tx3);
+  font-weight: 500;
+}
+
+.vg-side-finder-tool {
+  padding-left: 28px;
+}
+
+.vg-side-finder-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+.vg-side-finder-desc {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--tx2);
+}
+
+.vg-side-err {
+  font-size: 12.5px;
+  color: var(--crit);
+}
+
+/* a sentence the check or a save returned, shown as it is */
+.vg-side-note {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--tx1);
+  overflow-wrap: anywhere;
+}
+
+/* Try it on a case: kind, id and Try on one line, the id taking what is left */
+.vg-side-try {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.vg-side-try .vg-side-input {
+  height: 36px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.vg-side-try select.vg-side-input {
+  width: auto;
+}
+
+.vg-side-try input.vg-side-input {
+  flex: 1 1 100px;
+  min-width: 0;
+}
+
+/* Test results: not on the SkillEditor board, built from the field and file-row styles. */
+.vg-skill-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vg-skill-spin {
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  border: 2px solid var(--ln1);
+  border-top-color: var(--ac);
+  border-radius: 50%;
+  animation: soc-spin 0.7s linear infinite;
+}
+
+.vg-skill-result {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--bg2);
+  border-radius: 10px;
+  font-size: 13px;
+  color: var(--tx0);
+}
+
+.vg-skill-result-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.vg-skill-result-mark {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ok);
+}
+
+.vg-skill-result[data-passed='false'] .vg-skill-result-mark {
+  color: var(--crit);
+}
+
+.vg-skill-missing {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--tx2);
+  overflow-wrap: anywhere;
+}
+
+.vg-header-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vg-autonomy {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  box-sizing: border-box;
+  padding: 0 6px 0 11px;
+  border: 1px solid var(--ln1);
+  border-radius: 999px;
+  color: var(--tx1);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.vg-autonomy:hover {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+.vg-autonomy-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.vg-autonomy-label {
+  color: var(--tx3);
+  font-weight: 500;
+}
+
+/* A narrow header (640px at 200% zoom) holds logo, search, mode and avatar; the
+   brand's floor and the chip's words give way so search never runs under the chip */
+@media (max-width: 860px) {
+  .vg-header {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+
+  .vg-autonomy-label,
+  .vg-autonomy-detail {
+    display: none;
+  }
+}
+
+/* A phone's header is too narrow for the ⓘ's 280px tip beside the chip: it
+   drops from the header's own edges instead, its hover bridge spanning the gap. */
+@media (max-width: 600px) {
+  .vg-header .vg-autonomy,
+  .vg-header .vg-autonomy .info-tip {
+    position: static;
+  }
+
+  .vg-header .vg-autonomy .info-tip-pop {
+    top: calc(100% + 4px);
+    left: 12px;
+    right: 12px;
+    width: auto;
+  }
+
+  /* a column under the ⓘ alone (avatar 34 + gaps and padding to its right),
+     so it takes no clicks meant for the chip, search or avatar */
+  .vg-header .vg-autonomy .info-tip:has(> .info-tip-pop)::after {
+    top: 37px;
+    height: 20px;
+    left: auto;
+    right: 60px;
+    width: 30px;
+  }
+}
+
+.vg-autonomy-link:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+.vg-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--ac-ln);
+  background: var(--ac-bg);
+  color: var(--ac);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.vg-avatar.active {
+  border-color: var(--ac);
+}
+
+.vg-nav {
+  height: 46px;
+  flex: 0 0 46px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px 0 14px;
+  background: var(--bg1);
+  border-bottom: 1px solid var(--ln0);
+  font-family: var(--font-ui);
+  position: relative;
+  /* Above the dock (46) and the drawer scrims (45), so the More menu opens over them. */
+  z-index: 47;
+}
+
+.vg-nav-list {
+  display: contents;
+}
+
+.vg-nav-btn {
+  height: 32px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 9px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  color: var(--tx1);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.vg-nav-btn:hover {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+.vg-nav-btn.active,
+.vg-nav-btn.active:hover {
+  background: var(--ac-bg);
+  border-color: var(--ac-ln);
+  color: var(--ac);
+}
+
+.vg-nav-sep {
+  width: 1px;
+  height: 20px;
+  margin: 0 2px;
+  flex-shrink: 0;
+  background: var(--ln1);
+}
+
+.vg-nav-count {
+  min-width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--poor);
+  color: var(--ac-tx);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.vg-nav-count.quiet {
+  background: var(--bg4);
+  color: var(--tx1);
+}
+
+.vg-more {
+  position: relative;
+  display: flex;
+}
+
+.vg-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 300px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - var(--vg-top) - 12px);
+  overflow-y: auto;
+  padding: 6px;
+  background: var(--bg2);
+  border: 1px solid var(--ln1);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px var(--shadow);
+  display: flex;
+  flex-direction: column;
+  z-index: 60;
+}
+
+/* menu rows keep the row style, not the pill */
+.vg-more-menu .vg-nav-btn {
+  height: 36px;
+  width: 100%;
+  border-radius: 8px;
+  border-color: transparent;
+}
+
+.vg-more-menu .vg-nav-btn.active,
+.vg-more-menu .vg-nav-btn.active:hover {
+  background: var(--bg3);
+  border-color: transparent;
+  color: var(--tx0);
+}
+
+/* a More row: the page's label over its one-line description */
+.vg-more-menu .vg-nav-btn.has-desc {
+  height: auto;
+  min-height: 36px;
+  align-items: flex-start;
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+
+.vg-more-menu .vg-nav-btn.has-desc > .vg-nav-ico {
+  margin-top: 2px;
+}
+
+.vg-nav-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  text-align: left;
+}
+
+.vg-nav-desc {
+  color: var(--tx2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: normal;
+}
+
+.vg-more-note {
+  margin: 4px 9px 6px;
+  color: var(--tx2);
+  font-size: 12px;
+}
+
+.vg-more-menu .vg-more-customize {
+  margin-top: 4px;
+  border-top: 1px solid var(--ln0);
+  border-radius: 0 0 8px 8px;
+  color: var(--tx2);
+}
+
+.vg-nav-ico {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+/* Icons only: Home's needs-you count as a dot on its icon */
+.vg-nav-dot {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-round);
+  background: var(--poor);
+  box-shadow: 0 0 0 2px var(--bg1);
+}
+
+/* Icons only on the top bar: square tabs, smaller than the labelled ones */
+.vg-nav.icons-only:not(.vertical) > .vg-nav-list > .vg-nav-btn,
+.vg-nav.icons-only:not(.vertical) > .vg-more > .vg-nav-btn {
+  width: var(--size-button-sm);
+  height: var(--size-button-sm);
+  padding: 0;
+  justify-content: center;
+}
+
+.vg-nav-end {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 4px;
+  margin-left: auto;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.vg-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  box-sizing: border-box;
+  /* whole, or its dot (.is-dot) before nav screens fold into More; never cut mid-word */
+  flex-shrink: 0;
+  padding: 0 10px;
+  border: 1px solid var(--ln1);
+  border-radius: 999px;
+  color: var(--tx1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vg-status-chip.is-poor {
+  border-color: var(--poor-ln);
+  color: var(--poor);
+}
+
+.vg-status-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--good);
+}
+
+.vg-status-chip[data-level='fair'] .vg-status-dot {
+  background: var(--fair);
+}
+
+.vg-status-chip[data-level='poor'] .vg-status-dot {
+  background: var(--poor);
+}
+
+.vg-status-text {
+  white-space: nowrap;
+}
+
+.vg-setup-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 5px 0 9px;
+  border: 1px solid var(--ac-ln);
+  border-radius: 999px;
+  background: var(--ac-bg);
+  color: var(--tx0);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.vg-setup-chip:hover {
+  filter: brightness(1.15);
+}
+
+.vg-setup-count {
+  min-width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--ac);
+  color: var(--ac-tx);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+/* Replaces the old title bar; scrolls with the screen. Home draws its own. */
+.vg-page-head {
+  padding: 20px 22px 0;
+}
+
+/* Profile menu */
+.soc-console .user-pop {
+  box-sizing: border-box;
+  width: 300px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 60px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  background: var(--bg2);
+  border: 1px solid var(--ln2);
+  border-radius: 14px;
+  box-shadow: 0 24px 60px var(--shadow);
+  font-family: var(--font-ui);
+}
+
+/* capped by a short window, the rows keep their height and the menu scrolls */
+.soc-console .user-pop > * {
+  flex-shrink: 0;
+}
+
+.user-pop-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+}
+
+.user-pop-initials {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--ac-bg);
+  color: var(--ac);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.user-pop-who {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.user-pop-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tx0);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.user-pop-sub {
+  color: var(--tx2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.user-pop-role {
+  text-transform: capitalize;
+}
+
+.user-pop-sep {
+  height: 1px;
+  margin: 6px 0;
+  background: var(--ln0);
+}
+
+.soc-console .user-pop button,
+.soc-console .user-pop a {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px;
+  background: none;
+  border: 0;
+  border-radius: 9px;
+  color: var(--tx0);
+  font-size: 13px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.soc-console .user-pop button:hover,
+.soc-console .user-pop a:hover {
+  background: var(--bg3);
+}
+
+.soc-console .user-pop svg {
+  flex-shrink: 0;
+  color: var(--tx2);
+}
+
+.soc-console .user-pop .signout {
+  color: var(--tx1);
+}
+
+.user-pop-note {
+  margin-left: auto;
+  color: var(--tx2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.console-tour {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  pointer-events: none;
+}
+
+.console-tour-ring {
+  position: fixed;
+  border-radius: var(--radius-button);
+  box-shadow: 0 0 0 3px var(--ac), 0 0 0 9999px var(--spot);
+  pointer-events: none;
+}
+
+/* the command-bar Ask Vigil button is a pill; the ring follows its shape */
+.console-tour-ring[data-stop="ask"] {
+  border-radius: var(--radius-round);
+}
+
+/* 16px radius is the board's; the token scale stops at 14px. */
+.console-tour-card {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  width: 330px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  padding: 16px;
+  background: var(--bg2);
+  border: 1px solid var(--ac-ln);
+  border-radius: 16px;
+  box-shadow: 0 24px 60px var(--shadow);
+  color: var(--tx1);
+  font-family: var(--font-ui);
+  pointer-events: auto;
+}
+
+.console-tour-card h2 {
+  margin: 0;
+  color: var(--tx0);
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.console-tour-card p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.console-tour-card .console-tour-step {
+  color: var(--ac);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.console-tour-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.console-tour-skip {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--tx2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.console-tour-spacer {
+  flex: 1;
+}
+
+/* ---------- vertical nav ---------- */
+/* Widths match NAV_W / NAV_W_COLLAPSED in SocConsole.tsx. */
+.vg-nav.vertical {
+  width: 200px;
+  height: auto;
+  min-height: 0;
+  flex: none;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 10px 8px;
+  border-bottom: 0;
+  border-right: 1px solid var(--ln0);
+}
+
+.vg-nav.vertical.collapsed {
+  width: 64px;
+  padding: 10px 4px;
+}
+
+.vg-nav.vertical > .vg-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.vg-nav.vertical .vg-nav-sep {
+  width: auto;
+  height: 1px;
+  margin: 4px 6px;
+}
+
+.vg-nav.vertical > .vg-nav-list > .vg-nav-btn,
+.vg-nav.vertical > .vg-more > .vg-nav-btn {
+  width: 100%;
+  height: 36px;
+  gap: 10px;
+  padding: 0 10px;
+}
+
+.vg-nav.vertical .vg-nav-label {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+
+.vg-nav.vertical .vg-more {
+  flex-shrink: 0;
+}
+
+/* beside the bar, rising from the More button, so it stays on screen */
+.vg-nav.vertical .vg-more-menu {
+  top: auto;
+  bottom: 0;
+  left: calc(100% + 8px);
+  max-height: calc(100vh - 16px);
+}
+
+/* Collapsed: an icon tile with its label under it, the count on the icon's corner. */
+.vg-nav.vertical.collapsed > .vg-nav-list > .vg-nav-btn,
+.vg-nav.vertical.collapsed > .vg-more > .vg-nav-btn {
+  position: relative;
+  height: auto;
+  min-height: 50px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px 0;
+}
+
+.vg-nav.vertical.collapsed > .vg-nav-list > .vg-nav-btn > .vg-nav-label,
+.vg-nav.vertical.collapsed > .vg-more > .vg-nav-btn > .vg-nav-label {
+  flex: none;
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 11px;
+  line-height: 13px;
+  text-align: center;
+  white-space: normal;
+}
+
+.vg-nav.vertical.collapsed > .vg-nav-list > .vg-nav-btn > .vg-nav-count {
+  position: absolute;
+  top: 2px;
+  left: calc(50% + 4px);
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+}
+
+.vg-nav.vertical .vg-nav-end {
+  flex-direction: column;
+  align-items: stretch;
+  flex-shrink: 0;
+  margin: auto 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--ln0);
+}
+
+/* the side bar's width is fixed, so a long status wraps rather than cuts off */
+.vg-nav.vertical .vg-status-chip {
+  height: auto;
+  min-height: 28px;
+  padding: 5px 10px;
+  border-radius: 14px;
+}
+
+.vg-nav.vertical .vg-status-text {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.vg-nav.vertical .vg-setup-text {
+  flex: 1;
+}
+
+.vg-nav.vertical.collapsed .vg-nav-end {
+  align-items: center;
+}
+
+/* the status as its dot alone; Finish setup as its icon and count */
+.vg-nav.vertical.collapsed .vg-status-chip,
+.vg-status-chip.is-dot {
+  width: 28px;
+  height: 28px;
+  min-height: 0;
+  justify-content: center;
+  padding: 0;
+  border-radius: 999px;
+}
+
+/* hidden to the eye only: the chip is a live region, so a new sentence is still announced */
+.vg-status-chip.is-dot .vg-status-text,
+.vg-nav.vertical.collapsed .vg-status-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.vg-nav.vertical.collapsed .vg-setup-text,
+.vg-nav.vertical.collapsed .vg-setup-left {
+  display: none;
+}
+
+/* A phone's top bar (320px at 400% zoom) has no room for Finish setup's words */
+@media (max-width: 600px) {
+  .vg-nav:not(.vertical) .vg-setup-text,
+  .vg-nav:not(.vertical) .vg-setup-left {
+    display: none;
+  }
+}
+
+.vg-nav-toggle {
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-button);
+  color: var(--tx2);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vg-nav-toggle:hover {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+.vg-nav.vertical.collapsed .vg-nav-toggle {
+  width: 100%;
+  justify-content: center;
+  padding: 0;
+}
+
+/* Icons only in the vertical bar: icon rows, and in collapsed no short label under the tile */
+.vg-nav.vertical.icons-only > .vg-nav-list > .vg-nav-btn,
+.vg-nav.vertical.icons-only > .vg-more > .vg-nav-btn {
+  height: var(--size-button);
+  min-height: 0;
+}
+
+.vg-nav.vertical.collapsed.icons-only > .vg-nav-list > .vg-nav-btn,
+.vg-nav.vertical.collapsed.icons-only > .vg-more > .vg-nav-btn {
+  padding: 0;
+}
+
+/* The rule-health bell: an unread count, and a panel of flags under it. */
+.rh-bell {
+  position: relative;
+  display: inline-flex;
+}
+
+.vg-bell {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--ln1);
+  background: transparent;
+  color: var(--tx1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.vg-bell:hover,
+.vg-bell.active {
+  background: var(--bg3);
+  color: var(--tx0);
+}
+
+.vg-bell.active {
+  border-color: var(--ac);
+}
+
+.vg-bell-badge {
+  position: absolute;
+  top: -5px;
+  right: -7px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border-radius: 9px;
+  border: 2px solid var(--bg1);
+  background: var(--poor);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.soc-console .rh-pop {
+  box-sizing: border-box;
+  width: 380px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 70px);
+  overflow-y: auto;
+  padding: 6px 0;
+  background: var(--bg2);
+  border: 1px solid var(--ln2);
+  border-radius: 14px;
+  box-shadow: 0 24px 60px var(--shadow);
+  font-family: var(--font-ui);
+  color: var(--tx0);
+}
+
+.rh-pop .poor { --t: var(--poor); }
+.rh-pop .fair { --t: var(--fair); }
+.rh-pop .high { --t: var(--sev-high); }
+.rh-pop .ac { --t: var(--ac); }
+
+.rh-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px 10px;
+  border-bottom: 1px solid var(--ln1);
+}
+
+.rh-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rh-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.rh-sub {
+  font-size: 11.5px;
+  color: var(--tx2);
+}
+
+.rh-why {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--tx1);
+  /* Notices append a mail outcome on its own line. */
+  white-space: pre-line;
+}
+
+.rh-count {
+  font-weight: 500;
+  color: var(--tx2);
+}
+
+.rh-link {
+  border: 0;
+  background: none;
+  padding: 0;
+  min-height: 24px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--ac);
+  cursor: pointer;
+}
+
+.rh-link.strong {
+  font-weight: 600;
+}
+
+.rh-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.rh-link:disabled {
+  color: var(--tx3);
+  cursor: default;
+}
+
+.rh-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rh-item {
+  display: flex;
+  gap: 10px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--ln0);
+}
+
+.rh-item:last-child {
+  border-bottom: 0;
+}
+
+.rh-item.unread {
+  background: color-mix(in srgb, var(--ac) 6%, transparent);
+}
+
+.rh-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--t);
+}
+
+.rh-item:not(.unread) .rh-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--ln2);
+}
+
+.rh-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.rh-kind {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--t, var(--tx0));
+}
+
+.rh-item:not(.unread) .rh-kind {
+  color: var(--tx2);
+}
+
+.rh-summary .rh-kind {
+  color: var(--tx0);
+  font-size: 13.5px;
+}
+
+.rh-rule {
+  display: block;
+  max-width: 100%;
+  margin-top: 2px;
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--tx0);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.rh-rule:hover {
+  color: var(--ac);
+  text-decoration: underline;
+}
+
+.rh-break {
+  margin-top: 3px;
+  font-size: 12.5px;
+  color: var(--tx1);
+}
+
+.rh-meta {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+.rh-meta .rh-link {
+  margin-left: auto;
+}
+
+.rh-siem {
+  padding: 0 7px;
+  border-radius: 5px;
+  background: var(--bg3);
+  color: var(--tx1);
+  font-size: 11.5px;
+}
+
+.rh-acts {
+  margin-top: 8px;
+  display: flex;
+  gap: 16px;
+}
+
+.rh-empty,
+.rh-error,
+.rh-foot {
+  margin: 0;
+  padding: 14px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--tx2);
+}
+
+.rh-error {
+  color: var(--poor);
+}
+
+.rh-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--ln1);
+}
+
+.rh-earlier {
+  border-top: 1px solid var(--ln0);
+}
+
+.rh-earlier-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tx2);
+  text-align: left;
+  cursor: pointer;
+}
+
+.rh-earlier-toggle:hover {
+  color: var(--tx0);
+}
+
+.rh-earlier-toggle svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.rh-earlier-toggle svg.open {
+  transform: rotate(90deg);
+}
+
+.rh-more {
+  padding: 8px 14px 12px;
+  font-size: 12px;
+  color: var(--tx2);
+}
+
+.rh-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* Revert to shadow, asked in the notification. */
+.rh-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.rh-ask input { flex: 1; min-width: 0; height: 30px; box-sizing: border-box; padding: 0 9px; border: 1px solid var(--ln2); border-radius: 7px; background: var(--bg0); color: var(--tx0); font: inherit; font-size: 12.5px; outline: none; }
+.rh-ask input:focus { border-color: var(--ac-ln); }
+.rh-ask-go { height: 30px; padding: 0 12px; border: 0; border-radius: 7px; background: var(--ac); color: var(--ac-tx); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.rh-ask-go:disabled { opacity: .6; cursor: default; }
+.rh-ask .rh-error { flex-basis: 100%; margin: 0; }
+
+
+.rh-section {
+  padding: 10px 14px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--tx2);
+}
+
+/* The run on the dock's case (ChatRun.tsx): Watch run's parts, one column. */
+.chat .chat-run-steer .modal-section {
+  margin-top: 0;
+}
+/* Steer's heading reads as the block's other headings */
+.chat .chat-run-steer .modal-section > h4 {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--tx2);
+  margin: 0 0 6px;
+}
+.chat .chat-hint.is-command {
+  color: var(--tx1);
+}

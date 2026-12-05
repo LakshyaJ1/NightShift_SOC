@@ -1,0 +1,232 @@
+# Entity facts
+
+When triage looks at a finding, Vigil asks the identity provider, the EDR and any system of record bound to answer who its users, hosts and addresses are: name, title, groups, manager, account state, the host's platform and containment, and, from a CMDB such as NetBox, a host's role, tenant and site and the subnet an address sits in. The answers are kept for a short time so the next finding about the same user or host does not ask again. This page says what is fetched, from where, how long it is kept, what you can see of it, and what outlives it.
+
+Facts inform triage. Nothing branches on them: they go into the triage prompt and its stored result, never into a gate, a ceiling or a verdict.
+
+## Seeing what is held
+
+| Where | What |
+|---|---|
+| **Settings › Entity facts** | Per source: rows held, oldest and newest fetch, hit rate and last failure. The limits in force. The newest 100 rows, with their age. |
+| `GET /api/v1/entity-facts?limit=100` | The same, as JSON. `limit` is 1 to 500. |
+| `get_entity_facts` on `/mcp` | The same payload, read only. |
+
+All three need `findings.read`, and none of them changes anything. A row tied to a case is shown, and counted, only if you may read that case under the restricted-case rule. A reader of open cases alone sees no row from a restricted case and no count that includes one.
+
+The **hit rate** is the lookups triage served from a held row, out of every lookup it made, over the last time-to-live window (24 hours by default). The window is in the response as `window_hours`. It and the **last failure** come from the `entity_facts.read` entries on the audit trail, one per triage read. A failure shows its kind only (`timeout`, `connect_failed`, `not_enabled`, …): the trail never keeps the source's own error text, so neither does this view. A source that is paused after a failure shows `skipped`. A source that is not set up or turned off is asked on every read too: it counts as unanswered and shows `not_configured` or `not_enabled` as its last failure.
+
+There are no edit or delete controls. Limits change through system config (below). Rows leave by their time to live or when their case closes.
+
+## What is fetched, and from where
+
+A source is any tool binding that carries a **fact read**: how entity facts calls the tool and which fields it keeps. Entra, Okta, Falcon and NetBox arrive bound from shipped records in `core/integrations/bindings.yaml`. Any other connected MCP server, a declared remote source included, becomes a source when a person binds one of its tools with a fact read. No release is needed. The read takes the bindings in force each time it runs, so a source that is unbound stops being asked within 10 seconds, with no restart. Rows keep the server id (`azure-ad`, `okta`, `crowdstrike`, …) as their source, and the prompt names them by the fact read's label.
+
+The fact read's fields are the allowlist. Only those fields are stored; anything else the source returns is dropped before the row is written. An empty field is not stored, and a field keeps a value or a list of values, never a nested object.
+
+**Entra** (`azure-ad: aad_get_user`, bound as `identity_lookup`, for user and email entities), from Microsoft Graph `GET /users/{id}` and `/users/{id}/memberOf`:
+
+| Field | From |
+|---|---|
+| display name | `displayName` |
+| user principal name | `userPrincipalName`, else `mail` |
+| title | `jobTitle` |
+| user type | `userType` |
+| account | `accountEnabled`, as enabled or disabled |
+| manager | the manager's `displayName`, else `userPrincipalName` |
+| groups | the group display names |
+
+When Graph knows no user by that value, the same read asks for an application identity: `aad_get_service_principal` (also bound as `identity_lookup`) looks the value up as a service principal object id, an app id or an exact display name, from `GET /servicePrincipals`, its `owners`, `appRoleAssignments` and `oauth2PermissionGrants`, and the app registration (`GET /applications(appId=…)`). The call is optional: a refusal, for example without `Application.Read.All`, leaves these fields out and the Entra source keeps answering. A person's key never reaches it.
+
+| Field | From |
+|---|---|
+| display name | `displayName` |
+| app id | `appId` |
+| service principal type | `servicePrincipalType` (`Application`, `ManagedIdentity`, …) |
+| account | `accountEnabled`, as enabled or disabled |
+| owners | each owner's `userPrincipalName`, else `displayName` |
+| app permissions | each app role assignment as `resource: permission`, the permission read from the resource's `appRoles` |
+| delegated grants | each delegated grant as `resource: scopes (admin)`, or the consenting user in place of `admin` |
+| created | the app registration's `createdDateTime`, when this tenant holds the registration |
+| last rotated | the latest `startDateTime` of a secret or certificate on the service principal or its registration; the credentials themselves, their ids and hints are never read out |
+
+Each of owners, app permissions and delegated grants that Graph refuses is left out, as groups are for a user.
+
+**Okta** (`okta: get_okta_user`, bound as `identity_lookup`, for user and email entities), from `get_okta_user` and `list_okta_user_groups`:
+
+| Field | From |
+|---|---|
+| display name | `profile.displayName` |
+| first name, last name | `profile.firstName` and `profile.lastName`, only when there is no display name |
+| login | `profile.login` |
+| title | `profile.title` |
+| manager | `profile.manager` |
+| status | `status` |
+| groups | each group's `profile.name` (left out if the tool is missing or its call fails) |
+
+Before #5422 a profile with no display name stored its first and last name joined as the display name. They are now two fields.
+
+**Falcon** (`crowdstrike: falcon_search_hosts`, bound as `host_record`, for host entities), from `falcon_search_hosts` with the filter `hostname:'{value}'`, first match only:
+
+| Field | From |
+|---|---|
+| hostname | `hostname` |
+| platform | `platform_name` |
+| os | `os_version` |
+| containment | `status` |
+| last user | `last_login_user` |
+| tags | `tags` |
+| host group ids | `groups` |
+| last seen | `last_seen` |
+
+**NetBox** (`netbox: netbox_get_objects`, bound as `host_record`, for host and address entities), through [netbox-mcp-server](https://github.com/netboxlabs/netbox-mcp-server) 1.3.1, first match only. Paths checked against NetBox 4.7.6.
+
+For a host, the device whose name matches case-insensitively (`name__ie`), else the virtual machine of that name:
+
+| Field | From |
+|---|---|
+| role | `role.name` |
+| tenant | `tenant.name` |
+| site | `site.name` |
+| status | `status.label`, else `status.value` |
+| primary ipv4, primary ipv6 | `primary_ip4.address`, `primary_ip6.address`, as NetBox states them, mask included |
+
+For an address, the innermost prefix containing it (`contains`, ordered `-_depth`), then the IPAM address record. An address in a known prefix that IPAM does not record still gets the prefix's fields. An address in no prefix is stored as `found: false`.
+
+| Field | From |
+|---|---|
+| prefix | the prefix's `prefix` |
+| vlan, vlan id | the prefix's `vlan.name` and `vlan.vid` |
+| role | the prefix's `role.name` |
+| site | the prefix's `scope.name` (NetBox 4.2 and later: a site, location or region), else `site.name` |
+| device | the address's `assigned_object.device.name`, else `assigned_object.virtual_machine.name` (left out when IPAM has no record) |
+| tenant | the address's `tenant.name` (left out the same way) |
+
+The server's other tools are not bound; they stay reachable by name from chat.
+
+A user or host the source does not know is stored as `found: false`.
+
+### The fact read
+
+A person binds a tool, and writes or edits its fact read, on the tool's row under **Settings › Limits & autonomy**, or with `PUT /api/v1/autonomy/tools/{tool}` and a body like `{"binding": {"capability": "host_record", "facts": {…}}}`. Each change goes on the audit trail with who made it and when. On the row, a capability binding's **Fact read…** opens it as YAML text in the form below: the row's own fact read, else the shipped one, else a template. Saving it binds the tool to its capability with that fact read, and a refusal shows under the text with nothing stored. The binding note says whether the row reads facts and whose fact read it is. If a person rebinds a shipped tool to the same capability with no `facts` key, the shipped fact read stays, so rows stored earlier keep reading. To keep the capability and read no facts, send `"facts": null` (in the console, save the editor empty). To stop entity facts reading a tool and drop its capability, bind it to nothing (`{}`). Putting the shipped binding back (`"binding": null`) brings back the shipped fact read with it. Any capability can carry a fact read; a carrier or an emulator cannot.
+
+```yaml
+label: NetBox                     # how the prompt and Settings name the source
+kinds:                            # Entity Key kind -> ordered calls
+  host:
+    - args: {filters: {name__ie: "{value}"}}   # {value}: the key's value
+      rows: results               # the list the answer holds, when enveloped
+      fields:                     # label -> where it sits in the first record
+        role: role.name
+        site: [site.name, site.slug]            # fallback paths, first non-empty
+        status: {path: status.value, map: {active: active, offline: offline}}
+        tags: {path: tags, each: name}          # a path from each item of a list
+    - tool: other_tool_of_this_server           # optional; default the bound tool
+      args: {q: "name:'{value}'"}
+      while_none: true            # tried only while nothing has been found
+      fields: {role: role}
+```
+
+- **Calls** run in order. `tool` names a bare tool of the bound tool's own server, never another server's. An argument that is exactly `{value}` is passed as the key's value. Inside a longer template, `{value}` is filled with quotes and backslashes escaped, as a single-quoted query string needs.
+- **Records.** With `rows`, the records are that list when the answer's first row holds it. Otherwise they are the rows themselves. Fields read the first record. A field with `each` and no `path` collects from every record.
+- **Field forms.** `map` takes a carrier's map form (`{value: shown}`); a value not in the map is not stored. `unless: <label>` reads the field only when that earlier field was empty.
+- **Not found** is no records, or a record stating `found: false`. Once a call finds nothing, later calls are skipped except those marked `while_none`, which run only then. `optional: true` marks a call whose failure, missing tool or empty answer only leaves its fields out. A call marked both that does find a record makes the entity found and keeps its fields, as Entra's service-principal lookup does after `/users/` answers 404.
+- **Address keys** (`ip`) are asked for only where a binding answers them. Users, emails and hosts take the per-finding key limit first, and addresses fill what is left.
+- **The tool's class** is checked before every call, for each tool a read would call. A tool classed reversible or irreversible is not called: the read records the source as unavailable with that reason (`classed_reversible`, `classed_irreversible`). A shipped fact read still reads through a tool nobody has classed, as the three sources always have. A fact read a person wrote does not (`unclassified`).
+
+### The listing, for the Day 1 Report
+
+A fact read may also carry a `list` part. Entity facts does not use it. The Day 1 Report's site module does: on each run, for every binding in force that carries one, it pages through what the system of record lists. Names and addresses become Entity Keys as each page is read, the records are dropped, and the report stores only counts, each naming the source and when it was read:
+
+- records in no declared zone;
+- records that share no Entity Key, on name or address, with a host Wazuh, CrowdStrike or Defender lists. The report words this as "not matched to a host Wazuh, CrowdStrike or Defender lists", naming only the sensors it read;
+- records with nothing to match on, which are not counted as unmatched.
+
+A listed record is never a sighting for crown jewels heard from or placed. A source that could not be read, or that states it holds more than 10,000 records, reads not checked, never 0. With no sensor read, the match count reads not checked. Listing pages do not count against the calls-a-minute limit below. The tool's class is checked in the same way as for facts.
+
+```yaml
+list:
+  calls:                          # one per kind of record; tool optional, as above
+    - args: {object_type: dcim.device, filters: {}, fields: [name, primary_ip4, primary_ip6]}
+    - args: {object_type: virtualization.virtualmachine, filters: {}, fields: [name, primary_ip4, primary_ip6]}
+  page: {limit: limit, offset: offset, size: 100}   # the paging arguments and the page size
+  rows: results                   # where each page's records sit
+  total: count                    # optional: how many records the answer says it holds
+  names: name                     # paths to a record's names
+  addresses: [primary_ip4.address, primary_ip6.address]   # a mask is dropped
+```
+
+NetBox's shipped record carries this listing. netbox-mcp-server 1.3.1 serves at most 100 records a call. The `names` and `addresses` paths go through the never-stored check below.
+
+### Never stored
+
+A fact read is refused when a field's label or path names something entity facts never stores: passwords and their hashes, credentials, keys, tokens and secrets, MFA and other authentication factors, PINs, seeds and recovery codes, and HR, health or compensation data (employee records, hire and birth dates, salary, payroll, benefits, medical). The refusal names the field. It applies to shipped records, which then fail to load, and to a person's binding, which is answered 422 and not stored. A stored binding that no longer passes reads as having no fact read and logs a warning; the tool keeps its capability.
+
+**This check reads names, not meanings.** A field labelled `notes` whose path holds a password passes it. Entity facts rows go into prompts sent to whichever model provider the gateway routes to, and they are copied into triage results and run journals, which a cleanup does not reach (below). Read a fact read's paths against what the source actually answers before you bind it.
+
+### Binding a system of record
+
+NetBox ships bound. Any other CMDB or inventory is connected and bound by an operator, with no release:
+
+1. **Connect its MCP server.** A shipped integration is set up on its card under Settings › Integrations. Any other remote server is a declared source: a file `sources/<name>.md` in the declared directory whose front matter holds `url` (a literal https URL), `headers` (with `{{field}}` naming one of the file's own credentials, for example `Authorization: "Bearer {{token}}"`) and `credentials` (`[token]`). Enter the credential, and accept the source, under Settings › Integrations. `core/sources.py` states the rules.
+2. **Class its search tool read.** On the tool's row under Settings › Limits & autonomy, class it `read`. A fact read a person wrote is not called through a tool nobody has classed (`unclassified`), nor through one classed reversible or irreversible.
+3. **Bind it to `host_record`** (or `identity_lookup` for a directory) on the same row, with a fact read naming the key kinds it answers, its arguments and the fields to keep.
+
+**Criticality.** If the source states how critical a host is, keep it as a field labelled `criticality` on the `host` kind. In NetBox that is usually a custom field: rebind `netbox_get_objects` with a copy of the shipped fact read plus `criticality: custom_fields.criticality` (a person's fact read replaces the shipped one; it does not add to it). A held host row whose `criticality` reads `critical`, in any case, and that no declared crown jewel matches, is listed as a **contradicted** site question in the site proposal. That question is the only thing a stated criticality reaches. Vigil does not map it onto a scale of its own, and it never changes a rank, a verdict, a ceiling or a crown-jewel hold.
+
+**Declared** rows come from no source. When a site is declared (`site/*.md` in the declared directory), each read also carries one row for every zone, crown jewel, owner or blind spot whose selector matches a key the finding or run names, `ip:` keys included: its kind, name, mission or what is unseen, zone, owner (resolved against active teams, or `unassigned: no team named …`), selector, file, line and revision. They are read from the applied revision each time, never stored in `entity_facts`, never counted against a source or the key limit, and a key the read would otherwise leave out joins it only when a declared item matched. A hunt reads these rows only (`read_entity_facts` with `declared_only`), and asks no source.
+
+## Recommended read-only scopes
+
+Vigil only reads. Give each source a credential that can do nothing else.
+
+| Source | Grant |
+|---|---|
+| Entra | Microsoft Graph application permissions `User.Read.All` (the user and their manager) and `GroupMember.Read.All` (group names). If `memberOf` is denied, the other fields still come back. Optionally `Application.Read.All` (service principals, their owners, app role assignments and delegated grants, and app registrations); without it, an app identity's key reads as not found and a person's facts are unaffected. |
+| Okta | An API token of a **Read-only Administrator**, or, for OAuth, `okta.users.read` and `okta.groups.read`. |
+| NetBox | An API token with **Write enabled** unchecked, on a user whose permissions allow only the `view` action, on at least sites, devices, virtual machines, prefixes, IP addresses, VLANs, roles and tenants. Test lists one site. |
+| Falcon | **Hosts: Read** for host facts, and **Alerts: Read** for alert collection and the credential read. Hosts: Read is also optional for the Day 1 Report's counts of hosts CrowdStrike still lists, and it lets agents search Falcon hosts. |
+
+For Falcon, that same API client is also the CrowdStrike tool server's credential: agents can call that server's other tools (for example `falcon_search_detects`, which the hunt resolver prefers), and each tool needs its own scope in CrowdStrike and is refused without it.
+
+## How long it is kept
+
+- **Time to live: 24 hours** (`ttl_hours`). Past it a row is not served; the next read fetches it again.
+- **Cleanup.** The daemon's daily cleanup sweep deletes rows past their time to live and rows whose case has closed, and writes one `entity_facts.sweep` entry with the counts. Between sweeps an expired row can still be held; the Settings view marks it "expired, next sweep".
+- **Row cap: 10,000** (`max_rows`). Past it, the oldest rows go first.
+
+Rows written by triage carry no case. Rows tied to a case will be written by runs on that case (#4742); the view already filters them by the restricted-case rule.
+
+## The limits, and raising one
+
+| Limit | Default | Range | Means |
+|---|---|---|---|
+| `ttl_hours` | 24 | 1–720 | How long a row is served |
+| `max_rows` | 10000 | 100–1000000 | Rows held at most |
+| `max_keys` | 10 | 1–100 | Entities looked up for one finding; addresses fill what users, emails and hosts leave |
+| `calls_per_minute` | 30 | 1–1000 | Tool calls a minute, per source |
+| `budget_seconds` | 5 | 1–60 | How long triage waits for the whole read, connecting included |
+| `failure_skip_seconds` | 300 | 0–3600 | How long a failed source is not asked again |
+
+They are stored as one object under the system config key `entity_facts.limits`, read on each use. A field left out reads as its default. A value outside its range also reads as the default, and is logged as an error. To change one, set the key with your name and a reason, so the change is in config history:
+
+```bash
+docker exec deeptempo-backend python -c "
+from core.storage.config_service import get_config_service
+get_config_service('you@example.com').set_system_config(
+    'entity_facts.limits', {'max_keys': 20},
+    description='Entity facts limits', change_reason='Wide findings')
+"
+```
+
+Name every field you want changed from its default: the object replaces the stored one. Settings › Entity facts shows the new value, marked **Changed**, on the next load.
+
+## What outlives the cleanup
+
+Deleting a row from `entity_facts` does not remove every copy of what it said:
+
+- **Triage's stored result.** The facts triage was shown are kept on the finding, under `ai_triage.result.entity_facts`, so a citation of a fact stays checkable after the row expires. They live as long as the finding.
+- **A run's journal.** Once runs read entity facts (#4742), a run journals what it read in its Ledger, which is append-only and is the run's record. Facts a run journaled stay there after the row is gone.
+- **The audit trail** holds counts and reason kinds per read, and the entity keys asked for in its erasable `personal` column. It holds no fact values.
+
+A person’s erasure does not yet reach facts kept on a triage result or in a run’s journal.

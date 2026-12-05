@@ -1,0 +1,1749 @@
+# Both agent processes run the same image against the same seam, so they take
+# the same environment; only the command and the port differ. Anchored here
+# rather than duplicated, because a URL that drifts between the two is a run
+# that behaves differently depending on which process picked it up.
+x-agent-env: &agent-env
+  # No DATABASE_URL: the agent assembles the connection from these, the same way
+  # the Helm chart supplies it.
+  - POSTGRES_HOST=postgres
+  - POSTGRES_PORT=5432
+  - POSTGRES_DB=deeptempo_soc
+  # vigil_agent, not vigil_app: the agent tables and nothing else (0081_agent_role).
+  - POSTGRES_USER=vigil_agent
+  # The password is the postgres_agent_password secret, not an environment value
+  # (agent-worker and agent-serve list it). Unset or empty, the upgrade one-shot
+  # (initdb/00_apply.sh) refuses before anything logs in as vigil_agent.
+  - POSTGRES_PASSWORD_FILE=/run/secrets/postgres_agent_password
+  - REDIS_URL=redis://redis:6379/0
+  # The agent reads REDIS_PASSWORD only beside REDIS_HOST, and the password is
+  # never put in a URL, so the parts are named as the Helm chart names them.
+  - REDIS_HOST=redis
+  - REDIS_PORT=6379
+  - REDIS_DB=0
+  - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD is empty - start the stack with ./start.sh, which mints it}
+  # The four /internal endpoints. Each defaults to localhost:6987 in-process,
+  # which is the agent container itself here, so all four have to be named.
+  # VIGIL_RUNS_URL unset is the quiet one: progress stops reaching the UI and a
+  # run that needs an approval parks with nothing able to answer it.
+  - VIGIL_PLAYBOOKS_URL=http://backend:6987/internal/playbooks
+  - VIGIL_PRICING_URL=http://backend:6987/internal/pricing
+  - VIGIL_RUNS_URL=http://backend:6987/internal/runs
+  - VIGIL_TOOLS_URL=http://backend:6987/internal/tools/invoke
+  # Same secret the backend checks. Empty on both sides means every /internal
+  # call answers 503, so a run fails before its first model call.
+  - AGENT_INTERNAL_TOKEN=${AGENT_INTERNAL_TOKEN:-}
+  - BIFROST_URL=${BIFROST_URL:-http://bifrost:8080}
+  # Traces for model and tool calls, on the same switch as the Python services.
+  - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  - VIGIL_OTEL_CAPTURE_CONTENT=${VIGIL_OTEL_CAPTURE_CONTENT:-false}
+  # Pass-through, not `${BIFROST_API_KEY:-}`: the harness falls back to a
+  # placeholder only when the variable is absent, and the := form would set it
+  # to an empty string the OpenAI client then sends as a real credential.
+  - BIFROST_API_KEY
+  # Inspecting-proxy CA. Pass-through (no `:-` default): an empty SSL_CERT_FILE
+  # makes Python fail every HTTPS call. Bind-mount the operator PEM — Compose
+  # has no optional-volume syntax, so do not default the source to /dev/null.
+  #   volumes:
+  #     - ${VIGIL_CA_BUNDLE}:/etc/vigil/ca-bundle.pem:ro
+  # with SSL_CERT_FILE / REQUESTS_CA_BUNDLE / NODE_EXTRA_CA_CERTS=/etc/vigil/ca-bundle.pem
+  - SSL_CERT_FILE
+  - REQUESTS_CA_BUNDLE
+  - NODE_EXTRA_CA_CERTS
+
+# Intent knobs (INTENT_FIELDS). The Settings card runs in the API process and
+# the daemon runs in soc-daemon; one list so both see the same values.
+x-intent-env: &intent-env
+  DAEMON_AUTO_TRIAGE: ${DAEMON_AUTO_TRIAGE:-true}
+  DAEMON_AUTO_ENRICH: ${DAEMON_AUTO_ENRICH:-true}
+  DAEMON_AUTO_RESPONSE: ${DAEMON_AUTO_RESPONSE:-true}
+  DAEMON_REVIEW_THRESHOLD: ${DAEMON_REVIEW_THRESHOLD:-0.85}
+  DAEMON_MONITOR_THRESHOLD: ${DAEMON_MONITOR_THRESHOLD:-0.70}
+  DAEMON_FORCE_APPROVAL: ${DAEMON_FORCE_APPROVAL:-false}
+  DAEMON_INVESTIGATE_SEVERITIES: "${DAEMON_INVESTIGATE_SEVERITIES-critical,high,medium,low,unknown}"
+  ORCHESTRATOR_ENABLED: ${ORCHESTRATOR_ENABLED:-false}
+  ORCHESTRATOR_MAX_COST: ${ORCHESTRATOR_MAX_COST:-5.0}
+  ORCHESTRATOR_MAX_HOURLY_COST: ${ORCHESTRATOR_MAX_HOURLY_COST:-20.0}
+  ORCHESTRATOR_MAX_RUNTIME: ${ORCHESTRATOR_MAX_RUNTIME:-3600}
+  # The supervisory model: soc-daemon runs its check, the backend reports whether
+  # it is on. Both must agree. Off by default; true in .env switches it on.
+  DAEMON_SUPERVISORY_ENABLED: ${DAEMON_SUPERVISORY_ENABLED:-false}
+  DAEMON_SUPERVISORY_INTERVAL: ${DAEMON_SUPERVISORY_INTERVAL:-3600}
+  # Skill scanning, and so the hold on unscanned or flagged skills. Every process
+  # that builds a prompt (backend, soc-daemon, llm-worker) must agree on whether
+  # it is on, or one of them would hand held skills to its runs. All three use
+  # the backend image, which carries the scanner, so one path serves them; only
+  # the backend runs scans, the others just read the verdicts. Set it empty in
+  # .env to turn scanning off everywhere. llm-worker repeats this line below
+  # because it does not take this anchor.
+  VIGIL_SKILL_SCANNER: ${VIGIL_SKILL_SCANNER-/opt/skillspector/bin/skillspector}
+  # Empty = static scans. A Bifrost model id adds model-backed scanning and
+  # changes the hold's rule, so all three processes must agree on it too.
+  VIGIL_SKILL_SCANNER_MODEL: ${VIGIL_SKILL_SCANNER_MODEL:-}
+  # Hold new repo rule versions from coverage until the import check passes them
+  # or a person approves them. The backend (sync) and soc-daemon (the sweep)
+  # must agree; false in .env turns the hold off.
+  VIGIL_RULE_IMPORT_CHECK: ${VIGIL_RULE_IMPORT_CHECK:-true}
+  # Operator skills root, for every process that loads skills. Pass-through:
+  # unset stays unset (the State Directory's skills/ folder), set empty in .env
+  # turns operator skills off. A path under VIGIL_INTENT_DIR's mount makes the
+  # skills managed by that checkout: Vigil refuses every write into it (#5070).
+  # llm-worker repeats this line below.
+  VIGIL_SKILLS_PATH:
+
+# One build for the API and the backup services. A second image tag would
+# compile this Dockerfile twice on the first `up`. Only backup-pre-upgrade, which
+# backend and backup both wait on, carries it: two services building one tag race
+# to export it, and a fresh `compose build` fails with "already exists" (#2455).
+x-backend-build: &backend-build
+  context: ../..
+  dockerfile: infra/docker/Dockerfile.backend
+  args:
+    PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+
+services:
+  postgres:
+    # Stock Postgres, matching the desktop stack. The schema only
+    # needs uuid-ossp and pg_trgm; the pgvector store was LogLM's and is gone.
+    # The upgrade one-shot creates the extensions, the role and the tables.
+    # First boot must not apply infra/database/init.
+    image: ${VIGIL_POSTGRES_IMAGE:-postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d}
+    container_name: deeptempo-postgres
+    environment:
+      POSTGRES_DB: deeptempo_soc
+      POSTGRES_USER: deeptempo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is empty - run ./start.sh once, which sets it in .env}
+      # The upgrade one-shot sets vigil_app's password from this. Not the owner password.
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is empty - run ./start.sh once, which sets it in .env}
+      POSTGRES_INITDB_ARGS: "-E UTF8"
+    ports:
+      # Loopback-only. A bare "5432:5432" publishes on 0.0.0.0, which put the
+      # findings, cases and llm_provider_configs tables in reach of anything on
+      # the operator's network. Nothing off-host consumes this: sibling containers dial
+      # postgres:5432 over deeptempo-network and a host-run backend uses
+      # loopback. Widening this is a deployment decision, not a default.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deeptempo -d deeptempo_soc"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+
+  # The only schema writer. Runs after the pre-upgrade snapshot and before
+  # the API, daemon, workers and agent processes. restart "no": a non-zero
+  # exit is not retried, and those processes are not started. The owner
+  # connection is the backup service's; vigil_app cannot apply the baseline.
+  # Re-runs on every `up`. A restart of the same revision exits 0 at once.
+  upgrade:
+    # Built by backup-pre-upgrade (see x-backend-build). Same image as backup.
+    image: ${VIGIL_BACKEND_IMAGE:-vigil-backend:local}
+    pull_policy: never
+    container_name: deeptempo-upgrade
+    environment:
+      HOME: /home/vigil
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: deeptempo_soc
+      POSTGRES_USER: deeptempo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is empty - run ./start.sh once, which sets it in .env}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is empty - run ./start.sh once, which sets it in .env}
+      # Empty is refused by 00_apply.sh ("run ./start.sh once").
+      POSTGRES_AGENT_PASSWORD: ${POSTGRES_AGENT_PASSWORD:-}
+      VIGIL_UPGRADE_DIR: /var/lib/vigil-upgrade
+      VIGIL_UPGRADE_ACK_VERSION: ${VIGIL_UPGRADE_ACK_VERSION:-}
+      VIGIL_UPGRADE_ACK_REASON: ${VIGIL_UPGRADE_ACK_REASON:-}
+      # On, a published database password is accepted (00_apply.sh, core.upgrade).
+      DEV_MODE: ${DEV_MODE:-false}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+    volumes:
+      - ${VIGIL_UPGRADE_HOST_DIR:-upgrade_state}:/var/lib/vigil-upgrade
+      - ./upgrade-oneshot.sh:/upgrade-oneshot.sh:ro
+      - ./initdb/00_apply.sh:/vigil-app-password.sh:ro
+    entrypoint:
+      - /bin/sh
+      - /upgrade-oneshot.sh
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+    restart: "no"
+    networks:
+      - deeptempo-network
+
+  # Redis - Job queue backend for ARQ (LLM request queuing + session store)
+  redis:
+    image: ${VIGIL_REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+    container_name: deeptempo-redis
+    ports:
+      # Loopback-only, for the same reason as postgres above. It also requires
+      # a password (per install, minted by scripts/lib.sh ensure_redis_password),
+      # so a process that reaches the port gets NOAUTH, not the ARQ queue and
+      # the session store. An empty requirepass would mean no auth, hence `:?`.
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD is empty - start the stack with ./start.sh, which mints it}
+    # The password goes to redis-server as config on stdin (`-`), never as an
+    # argument: an expanded --requirepass would sit in redis-server's
+    # /proc/<pid>/cmdline, which every host user can read, until Redis retitles
+    # itself. printf is a shell builtin; sed only sees the escape expression.
+    command:
+      - sh
+      - -c
+      - |
+        exec redis-server - --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction <<EOF
+        requirepass "$$(printf '%s' "$$REDIS_PASSWORD" | sed 's/[\\"]/\\&/g')"
+        EOF
+    healthcheck:
+      # REDISCLI_AUTH is redis-cli's own way to take the password without argv.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+
+  # SOC Backend API
+  backend:
+    # Built by backup-pre-upgrade (see x-backend-build). Never pulled: there is
+    # no such image on a registry, and the pull's error would be noise.
+    image: ${VIGIL_BACKEND_IMAGE:-vigil-backend:local}
+    pull_policy: never
+    container_name: deeptempo-backend
+    environment:
+      <<: *intent-env
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: deeptempo_soc
+      POSTGRES_USER: vigil_app
+      # A Compose secret, not an environment value: nothing in this container's
+      # environment holds the password. The file is built from POSTGRES_APP_PASSWORD.
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_app_password
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # Pushed to Bifrost at startup (core/llm/bifrost/admin.py sync_env_provider_keys).
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      BIFROST_URL: ${BIFROST_URL:-http://bifrost:8080}
+      # Vigil's Wazuh sandbox (#4099); empty unless the wazuh-sandbox profile runs.
+      WAZUH_SANDBOX_URL: ${WAZUH_SANDBOX_URL:-}
+      WAZUH_SANDBOX_USERNAME: ${WAZUH_SANDBOX_USERNAME:-vigil}
+      WAZUH_SANDBOX_PASSWORD: ${WAZUH_SANDBOX_PASSWORD:-}
+      # Management API only. Inference does not use it.
+      BIFROST_ADMIN_PASSWORD: ${BIFROST_ADMIN_PASSWORD:-}
+      REDIS_URL: redis://redis:6379/0
+      # core/redis_client.py applies it over the password-free URL.
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is empty - start the stack with ./start.sh, which mints it}
+      # Shared secret the agent worker presents on /internal. Unset means every
+      # such call answers 503, so no workflow can run.
+      AGENT_INTERNAL_TOKEN: ${AGENT_INTERNAL_TOKEN:-}
+      # JWT signing secret. Unset means the backend refuses to start (auth is on);
+      # mint one with `openssl rand -base64 48` or reuse ~/.vigil/jwt_secret from
+      # start.sh. DEV_MODE=true is the opt-in auth bypass for a developer machine.
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      # Whole days, shorter than 12 months (365). Empty keeps 12 months.
+      KEY_ROTATION_DAYS: ${KEY_ROTATION_DAYS:-}
+      DEV_MODE: ${DEV_MODE:-false}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      # CSRF and cookies are read by the API only. Defaults equal the code's.
+      VIGIL_COOKIE_SECURE: ${VIGIL_COOKIE_SECURE:-true}
+      VIGIL_CSRF_ENABLED: ${VIGIL_CSRF_ENABLED:-true}
+      VIGIL_CSRF_REPORT_ONLY: ${VIGIL_CSRF_REPORT_ONLY:-false}
+      VIGIL_CSRF_EXEMPT_PATHS: ${VIGIL_CSRF_EXEMPT_PATHS:-}
+      # Investigate and compose runs whose start names no wall, in seconds.
+      # 60–86400; outside that the API keeps 30 minutes and logs it. Not the
+      # autonomous runtime, which stays on the intent anchor above.
+      WORKFLOW_DEFAULT_WALL_SECONDS: ${WORKFLOW_DEFAULT_WALL_SECONDS:-1800}
+      # Hunts whose start names no limits: iterations 1–40, cost USD up to 100,
+      # wall 60–86400 s. Outside that the API keeps 8 / 15.0 / 5400 and logs it.
+      HUNT_DEFAULT_ITERATIONS: ${HUNT_DEFAULT_ITERATIONS:-8}
+      HUNT_DEFAULT_COST_USD: ${HUNT_DEFAULT_COST_USD:-15.0}
+      HUNT_DEFAULT_WALL_SECONDS: ${HUNT_DEFAULT_WALL_SECONDS:-5400}
+      # Chat and run projections. core/config.py defaults this to localhost:6989,
+      # which was the agent layer's address while it shared the backend process.
+      AGENT_URL: http://agent-serve:6989
+      # The daemon's /health and /status (setup checks, Kafka page). The default,
+      # localhost, is this container. Without --profile daemon the name doesn't
+      # resolve, which the checks report as not running.
+      DAEMON_HEALTH_HOST: soc-daemon
+      # MCP servers run in mcp-runner, not here (#2303). The token comes from the
+      # file mcp-runner-token writes unless MCP_RUNNER_TOKEN is set.
+      MCP_RUNNER_URL: http://mcp-runner:6991
+      MCP_RUNNER_TOKEN: ${MCP_RUNNER_TOKEN:-}
+      MCP_RUNNER_TOKEN_FILE: /run/vigil/mcp-runner/token
+      # The case shell's socket (agent-shell). Unreachable reads as unavailable.
+      SHELL_SOCKET: /run/vigil/shell/shell.sock
+      # GET /metrics bearer. The file metrics-token writes, unless METRICS_TOKEN
+      # is set (that value wins, and the init container copies it into the file
+      # so Prometheus sends the same secret). Unset and missing file: 401.
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      METRICS_TOKEN_FILE: /run/vigil/metrics/token
+      # Metrics: GET /metrics on :6987 always serves the OTEL registry. Setting
+      # the endpoint (the collector from --profile observability, which
+      # start.sh --all sets) turns on traces and the OTLP push.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      # Medic's master switch, read here too so the console shows Off, not Down
+      # (C8). Same variable and default as the medic service: on without the
+      # Medic profile reads as down, which is loud, never as a silent off.
+      VIGIL_MEDIC_ENABLED: ${VIGIL_MEDIC_ENABLED:-false}
+      # Upgrade history the feed leader imports (the upgrade one-shot writes
+      # it), and the erasure list, which this process writes on every erasure
+      # so a restore of an older backup blanks the person again.
+      VIGIL_UPGRADE_DIR: /var/lib/vigil-upgrade
+      PYTHONUNBUFFERED: "1"
+      # Inspecting-proxy CA. Pass-through; bind-mount the PEM (see x-agent-env).
+      SSL_CERT_FILE:
+      REQUESTS_CA_BUNDLE:
+      NODE_EXTRA_CA_CERTS:
+      # Splunk's official MCP server, reached from here over HTTPS (no runner).
+      SPLUNK_MCP_URL: ${SPLUNK_MCP_URL:-}
+      SPLUNK_MCP_TOKEN: ${SPLUNK_MCP_TOKEN:-}
+      # Declared intent directory, read here for the skills API's managed state
+      # and revision only; soc-daemon is still the only applier (see there).
+      VIGIL_INTENT_DIR: ${VIGIL_INTENT_DIR:-}
+    ports:
+      - "6987:6987"
+    volumes:
+      # Must track HOME in Dockerfile.backend, or every UI-configured key dies
+      # on recreate: master.key is the only thing that decrypts secrets.enc.
+      # The image pre-creates the dir owned by 1000:1000 so a fresh named
+      # volume inherits that; a path the image does not create mounts as root.
+      # Shared with soc-daemon and llm-worker, which read it via vigil_path().
+      # Operator skills land in its skills/ folder (VIGIL_SKILLS_PATH unset).
+      - vigil_home:/home/vigil/.vigil
+      # Detection rule repositories, fetched from Settings (security-detections
+      # stays "not set up" until they are). Outside the State Directory so the
+      # backups skip a few hundred MB anyone can fetch again; shared with every
+      # service that reads detection_sources.json, since one that finds the
+      # repos missing saves them as not cloned for all.
+      - detection_rules:/home/vigil/security-detections
+      # The orchestrator and cases routers read the daemon's workdirs.
+      - vigil_investigations:/app/data/investigations
+      - mcp_runner_token:/run/vigil/mcp-runner:ro
+      - metrics_token:/run/vigil/metrics:ro
+      # Read-write: POST /api/audit/erasure appends to erased-principals.txt.
+      - ${VIGIL_UPGRADE_HOST_DIR:-upgrade_state}:/var/lib/vigil-upgrade
+      - agent_shell_socket:/run/vigil/shell
+      # Declared intent, read-only, as in soc-daemon (see there): the skills
+      # API reports its REVISION, and skills under it (VIGIL_SKILLS_PATH=
+      # /etc/vigil/intent/skills) are managed there, never written by Vigil.
+      #   - ${VIGIL_INTENT_SOURCE}:/etc/vigil/intent:ro
+    depends_on:
+      metrics-token:
+        condition: service_completed_successfully
+      mcp-runner:
+        condition: service_started
+      agent-shell:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bifrost:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+      upgrade:
+        condition: service_completed_successfully
+    secrets:
+      - postgres_app_password
+    restart: unless-stopped
+    # Host Ollama: implicit on Docker Desktop, required on native Linux Docker.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Postgres and Redis on deeptempo-network; the MCP runner on mcp-network.
+    networks:
+      - deeptempo-network
+      - mcp-network
+
+  # Schedule loop. No profile, so it is part of the default project.
+  # A missing backups.json stays in the loop; exiting would restart under
+  # unless-stopped. `start.sh backup` runs this service once, overrides the
+  # command with a one-shot create, and overrides the state/workdir/repo
+  # mounts for the host.
+  backup: &backup
+    # Built by backup-pre-upgrade (see x-backend-build). Never pulled: there is
+    # no such image on a registry, and the pull's error would be noise.
+    image: ${VIGIL_BACKEND_IMAGE:-vigil-backend:local}
+    pull_policy: never
+    environment:
+      HOME: /home/vigil
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: deeptempo_soc
+      POSTGRES_USER: deeptempo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is empty - run ./start.sh once, which sets it in .env}
+      VIGIL_BACKUP_OWNER_CONNECTION: "1"
+      RESTIC_CACHE_DIR: /tmp/restic-cache
+      # A restore empties the agent-run queue.
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is empty - start the stack with ./start.sh, which mints it}
+      # Inherited by backup-pre-upgrade. History and the no-setup repo live here.
+      VIGIL_UPGRADE_DIR: /var/lib/vigil-upgrade
+      # The only bypass: both must be set, and the version must be this image.
+      VIGIL_UPGRADE_ACK_VERSION: ${VIGIL_UPGRADE_ACK_VERSION:-}
+      VIGIL_UPGRADE_ACK_REASON: ${VIGIL_UPGRADE_ACK_REASON:-}
+      # On, a published database password is accepted. Inherited by backup-pre-upgrade.
+      DEV_MODE: ${DEV_MODE:-false}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+    volumes:
+      - ${VIGIL_BACKUP_STATE_DIR:-vigil_home}:/home/vigil/.vigil
+      - ${VIGIL_BACKUP_INVESTIGATIONS_DIR:-vigil_investigations}:/app/data/investigations
+      - bifrost_data:/var/lib/vigil/bifrost
+      - ${VIGIL_BACKUP_REPO:-backup_repo}:/backup/repo:${VIGIL_BACKUP_REPO_MODE:-rw}
+      - ${VIGIL_BACKUP_PASSPHRASE_FILE:-/etc/hostname}:/backup/passphrase:ro
+      - ${VIGIL_UPGRADE_HOST_DIR:-upgrade_state}:/var/lib/vigil-upgrade
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        exec python -m core.backup run \
+          --bifrost-data /var/lib/vigil/bifrost
+    # The image healthcheck curls the API. This process does not listen.
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # `start.sh restore` runs this service and discards the queue in redis.
+      redis:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+
+  # Runs once per `up`, before the upgrade one-shot (backend, soc-daemon,
+  # llm-worker, the agent processes, upgrade and backup all wait on it). Takes a restore
+  # point when this image would migrate or the recorded version changed;
+  # otherwise it exits 0 at once. Same definition as `backup`,
+  # so depends_on, entrypoint and restart are restated: the merged-in depends_on
+  # would make it wait on itself.
+  backup-pre-upgrade:
+    <<: *backup
+    # The one service that builds vigil-backend:local. start.sh runs it with
+    # `run --build`, and every other user of the image waits on it. The default
+    # pull policy, not the merged-in `never`.
+    build: *backend-build
+    pull_policy: missing
+    entrypoint:
+      - python
+      - -m
+      - core.backup
+      - pre-upgrade
+      - --bifrost-data
+      - /var/lib/vigil/bifrost
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # ─── Daemon layer (--profile daemon) ──────────────────────────────────────
+  # Default `up` is the investigation set: postgres, upgrade, redis, bifrost,
+  # backend, agent-worker, agent-serve, plus the backup schedule above.
+  # Incident response never touches soc-daemon or llm-worker: workflows
+  # enqueue BullMQ `agent-runs` to agent-worker and AGENT_URL is agent-serve.
+  # Those two share one profile because the daemon's processor is the ARQ
+  # producer that matters (#902).
+  #
+  # Known default-set side effect: services/api/routers/analytics.py ->
+  # AIInsightsService also enqueues to ARQ. Without
+  # `--profile daemon` the Analytics AI-insights panel stays empty/stale — the
+  # background refresh times out and logs, the endpoint still returns.
+  # `compose up -d soc-daemon` by name still works (Compose enables a named
+  # service's profiles automatically).
+
+  # SOC Daemon - Autonomous monitoring and response
+  soc-daemon:
+    profiles: [daemon]
+    image: ${VIGIL_DAEMON_IMAGE:-vigil-daemon:local}
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.daemon
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+    container_name: deeptempo-daemon
+    environment:
+      <<: *intent-env
+      # Database
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: deeptempo_soc
+      POSTGRES_USER: vigil_app
+      # A Compose secret, not an environment value: nothing in this container's
+      # environment holds the password. The file is built from POSTGRES_APP_PASSWORD.
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_app_password
+      # On, a published database password is accepted, as in backend.
+      DEV_MODE: ${DEV_MODE:-false}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      # Auth imports at start and fail closed without it, as in backend.
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      # AI
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      BIFROST_URL: ${BIFROST_URL:-http://bifrost:8080}
+      # Vigil's Wazuh sandbox (#4099); empty unless the wazuh-sandbox profile runs.
+      WAZUH_SANDBOX_URL: ${WAZUH_SANDBOX_URL:-}
+      WAZUH_SANDBOX_USERNAME: ${WAZUH_SANDBOX_USERNAME:-vigil}
+      WAZUH_SANDBOX_PASSWORD: ${WAZUH_SANDBOX_PASSWORD:-}
+      BIFROST_ADMIN_PASSWORD: ${BIFROST_ADMIN_PASSWORD:-}
+      # Redis (LLM queue)
+      REDIS_URL: redis://redis:6379/0
+      # core/redis_client.py applies it over the password-free URL.
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is empty - start the stack with ./start.sh, which mints it}
+      # Same seam as backend. localhost:6989 is the host-run default; without
+      # these, _read_fold cannot reach agent-serve and completed runs stay executing.
+      AGENT_INTERNAL_TOKEN: ${AGENT_INTERNAL_TOKEN:-}
+      AGENT_URL: http://agent-serve:6989
+      # MCP runner, as for backend.
+      MCP_RUNNER_URL: http://mcp-runner:6991
+      MCP_RUNNER_TOKEN: ${MCP_RUNNER_TOKEN:-}
+      MCP_RUNNER_TOKEN_FILE: /run/vigil/mcp-runner/token
+      # Response
+      DAEMON_DRY_RUN: ${DAEMON_DRY_RUN:-false}
+      # Notifications
+      DAEMON_SLACK_ENABLED: ${DAEMON_SLACK_ENABLED:-true}
+      DAEMON_PAGERDUTY_ENABLED: ${DAEMON_PAGERDUTY_ENABLED:-false}
+      # Scheduler
+      DAEMON_THREAT_HUNT_INTERVAL: ${DAEMON_THREAT_HUNT_INTERVAL:-86400}
+      # Ages out only the episodic read log; findings/events are kept until deleted
+      DAEMON_CLEANUP_RETENTION_DAYS: ${DAEMON_CLEANUP_RETENTION_DAYS:-90}
+      # Metrics / Health
+      DAEMON_METRICS_ENABLED: ${DAEMON_METRICS_ENABLED:-true}
+      DAEMON_HEALTH_PORT: ${DAEMON_HEALTH_PORT:-9091}
+      DAEMON_METRICS_PORT: ${DAEMON_METRICS_PORT:-9090}
+      # Observability (see backend)
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      # Webhook
+      DAEMON_WEBHOOK_ENABLED: ${DAEMON_WEBHOOK_ENABLED:-true}
+      DAEMON_WEBHOOK_PORT: ${DAEMON_WEBHOOK_PORT:-8081}
+      # Logging
+      DAEMON_LOG_LEVEL: ${DAEMON_LOG_LEVEL:-INFO}
+      PYTHONUNBUFFERED: "1"
+      # Inspecting-proxy CA. Pass-through; bind-mount the PEM (see x-agent-env).
+      SSL_CERT_FILE:
+      REQUESTS_CA_BUNDLE:
+      NODE_EXTRA_CA_CERTS:
+      # Declared intent directory (INTENT.md + REVISION). Empty is observe mode.
+      # This daemon is the only applier (see volumes below); the backend reads
+      # the same directory only to report skills under it as managed.
+      VIGIL_INTENT_DIR: ${VIGIL_INTENT_DIR:-}
+      # Integrations (loaded from core/config)
+      SPLUNK_URL: ${SPLUNK_URL}
+      SPLUNK_USERNAME: ${SPLUNK_USERNAME}
+      SPLUNK_PASSWORD: ${SPLUNK_PASSWORD}
+      # Official Splunk MCP server, as for backend.
+      SPLUNK_MCP_URL: ${SPLUNK_MCP_URL:-}
+      SPLUNK_MCP_TOKEN: ${SPLUNK_MCP_TOKEN:-}
+      CROWDSTRIKE_CLIENT_ID: ${CROWDSTRIKE_CLIENT_ID}
+      CROWDSTRIKE_CLIENT_SECRET: ${CROWDSTRIKE_CLIENT_SECRET}
+      VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY}
+      SHODAN_API_KEY: ${SHODAN_API_KEY}
+      SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN}
+      PAGERDUTY_ROUTING_KEY: ${PAGERDUTY_ROUTING_KEY}
+      # Kafka ingestion (opt-in; UI toggle at /settings?tab=kafka)
+      KAFKA_ENABLED: ${KAFKA_ENABLED:-false}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-vigil-soc}
+      KAFKA_TOPICS: ${KAFKA_TOPICS:-}
+      KAFKA_AUTO_OFFSET_RESET: ${KAFKA_AUTO_OFFSET_RESET:-latest}
+      KAFKA_SECURITY_PROTOCOL: ${KAFKA_SECURITY_PROTOCOL:-PLAINTEXT}
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:-}
+      KAFKA_SASL_USERNAME: ${KAFKA_SASL_USERNAME:-}
+      KAFKA_SASL_PASSWORD: ${KAFKA_SASL_PASSWORD:-}
+      KAFKA_SSL_CA_LOCATION: ${KAFKA_SSL_CA_LOCATION:-}
+      KAFKA_MAX_POLL_RECORDS: ${KAFKA_MAX_POLL_RECORDS:-500}
+      KAFKA_SESSION_TIMEOUT_MS: ${KAFKA_SESSION_TIMEOUT_MS:-30000}
+    ports:
+      - "8081:8081"  # Webhook ingestion
+      - "127.0.0.1:9090:9090"  # /metrics (unauthenticated; host-local only). Scraping from another host? Widen to "9090:9090"
+      - "127.0.0.1:9091:9091"  # Health /health + /status (unauthenticated; host-local only)
+    volumes:
+      # Same State Directory, workdirs and detection rules as backend (see there).
+      - vigil_home:/home/vigil/.vigil
+      - vigil_investigations:/app/data/investigations
+      - detection_rules:/home/vigil/security-detections
+      - mcp_runner_token:/run/vigil/mcp-runner:ro
+      # Declared intent: bind-mount a plain checkout of the repo holding
+      # INTENT.md and REVISION, and set VIGIL_INTENT_DIR=/etc/vigil/intent.
+      # Compose has no optional-volume syntax, so this stays commented.
+      # The first line of REVISION names the revision; a plain checkout writes
+      # it in a post-merge hook: git rev-parse HEAD > REVISION
+      # Skills kept in the checkout load when VIGIL_SKILLS_PATH points under the
+      # mount (/etc/vigil/intent/skills); backend and llm-worker mount it too.
+      # Remote MCP sources (sources/<name>.md, INTENT.md "Remote MCP sources")
+      # need no mount elsewhere: once a person accepts one in Settings, backend
+      # and daemon connect to it within ~10s, no restart. Its credentials are
+      # SOURCE_<NAME>_<FIELD>: save them in Settings (the shared State
+      # Directory), or add them to both services' environment. Vigil enforces
+      # no egress for a source; your proxy allowlist or firewall does.
+      #   - ${VIGIL_INTENT_SOURCE}:/etc/vigil/intent:ro
+    depends_on:
+      mcp-runner:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bifrost:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+      upgrade:
+        condition: service_completed_successfully
+    secrets:
+      - postgres_app_password
+    restart: unless-stopped
+    # At least the daemon's SHUTDOWN_GRACE_SECONDS (45) so a restart can drain.
+    stop_grace_period: 50s
+    # Host Ollama: implicit on Docker Desktop, required on native Linux Docker.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - deeptempo-network
+      - mcp-network
+
+  # ARQ Worker - Processes LLM requests from the queue
+  llm-worker:
+    profiles: [daemon]
+    # Built by backup-pre-upgrade (see x-backend-build), which it waits on.
+    image: ${VIGIL_BACKEND_IMAGE:-vigil-backend:local}
+    pull_policy: never
+    container_name: deeptempo-llm-worker
+    command: ["python", "-m", "services.worker"]
+    healthcheck:
+      # Replaces the backend image's HEALTHCHECK, which curls :6987; a queue
+      # worker serves no HTTP, so that would report unhealthy forever. Instead
+      # ask ARQ whether this container's health key exists: the poll loop
+      # rewrites it every 30 s and it expires 31 s later, so a wedged worker
+      # goes unhealthy. Same command and budget as the Helm probes. start_period
+      # covers on_startup (up to ~300 s) before the first key; 4 retries x 30 s
+      # tolerate ~120 s without the key.
+      test: ["CMD", "arq", "--check", "services.worker.jobs.WorkerSettings"]
+      interval: 30s
+      timeout: 10s
+      retries: 4
+      start_period: 300s
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=deeptempo_soc
+      - POSTGRES_USER=vigil_app
+      - POSTGRES_PASSWORD_FILE=/run/secrets/postgres_app_password
+      # On, a published database password is accepted, as in backend.
+      - DEV_MODE=${DEV_MODE:-false}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
+      - BIFROST_URL=${BIFROST_URL:-http://bifrost:8080}
+      - BIFROST_ADMIN_PASSWORD=${BIFROST_ADMIN_PASSWORD:-}
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD is empty - start the stack with ./start.sh, which mints it}
+      # Same value as the backend and daemon (see x-intent-env).
+      - VIGIL_SKILL_SCANNER=${VIGIL_SKILL_SCANNER-/opt/skillspector/bin/skillspector}
+      - VIGIL_SKILL_SCANNER_MODEL=${VIGIL_SKILL_SCANNER_MODEL:-}
+      - VIGIL_SKILLS_PATH
+      # No HTTP port here: worker metrics reach Prometheus through the OTLP
+      # push to the collector, scraped at otel-collector:8889.
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      - PYTHONUNBUFFERED=1
+      # Inspecting-proxy CA. Pass-through; bind-mount the PEM (see x-agent-env).
+      - SSL_CERT_FILE
+      - REQUESTS_CA_BUNDLE
+      - NODE_EXTRA_CA_CERTS
+    volumes:
+      # Same State Directory and detection rules as backend (see there).
+      - vigil_home:/home/vigil/.vigil
+      - detection_rules:/home/vigil/security-detections
+      # Declared intent, read-only, when VIGIL_SKILLS_PATH points under it
+      # (see soc-daemon).
+      #   - ${VIGIL_INTENT_SOURCE}:/etc/vigil/intent:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bifrost:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+      upgrade:
+        condition: service_completed_successfully
+    secrets:
+      - postgres_app_password
+    restart: unless-stopped
+    # Host Ollama: implicit on Docker Desktop, required on native Linux Docker.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - deeptempo-network
+
+  # ─── Agent layer (TypeScript) ─────────────────────────────────────────────
+  # One image, two commands (infra/docker/Dockerfile.agent), the same split the
+  # chart deploys: a queue consumer and an HTTP surface scale on unrelated
+  # signals, so they are separate services here too.
+  #
+  # Drains the BullMQ `agent-runs` queue that core/agents/queue.py enqueues to.
+  # Runs alongside llm-worker rather than replacing it — see
+  # infra/helm/vigil/templates/agent-worker-deployment.yaml for what has to
+  # stop using arq:llm before that one can go away.
+  agent-worker:
+    # Built by agent-shell. Never pulled, as backend.
+    image: ${VIGIL_AGENT_IMAGE:-vigil-agent:local}
+    pull_policy: never
+    container_name: deeptempo-agent-worker
+    # The image's default CMD. Named anyway, so the two services read as the
+    # pair they are rather than one command and one absence.
+    command: ["node", "dist/worker.js"]
+    environment: *agent-env
+    healthcheck:
+      # The image declares no HEALTHCHECK: the port depends on the command.
+      # 6990 is probes only here — nothing routes to a queue consumer. Node 20
+      # has global fetch, so this needs no curl in the image.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:6990/readyz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+      upgrade:
+        condition: service_completed_successfully
+    secrets:
+      - postgres_agent_password
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+
+  # Chat over SSE and the run projections a supervisor reads. The backend calls
+  # it at AGENT_URL. No `ports:` on purpose — ADR 0014 dropped the loopback
+  # check, so what keeps this off the host is the private bridge plus the bearer
+  # token, exactly as the chart relies on ClusterIP plus a NetworkPolicy.
+  agent-serve:
+    # Built by agent-shell. Never pulled, as backend.
+    image: ${VIGIL_AGENT_IMAGE:-vigil-agent:local}
+    pull_policy: never
+    container_name: deeptempo-agent-serve
+    command: ["node", "dist/serve.js"]
+    environment: *agent-env
+    healthcheck:
+      # Deliberately the traffic port: a health check on a side port cannot
+      # notice the one that serves requests wedging.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:6989/readyz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    # An SSE stream can sit on one model call for minutes; the chart's
+    # terminationGracePeriodSeconds says the same thing.
+    stop_grace_period: 120s
+    # Postgres only. Serve reads and writes the ledger and never touches the
+    # queue, which is the reason it is a separate service at all; waiting on
+    # Redis would say otherwise.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backup-pre-upgrade:
+        condition: service_completed_successfully
+      upgrade:
+        condition: service_completed_successfully
+    secrets:
+      - postgres_agent_password
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+
+  # The read-only case shell (#4199): the agent image's third command. The
+  # backend posts one case's view and one command over a unix socket on a volume
+  # only the two of them mount. No network, no credentials, read-only root.
+  agent-shell:
+    # The one service that builds the agent image; agent-worker and agent-serve
+    # only use it (see x-backend-build for why one builder). This one because
+    # the backend depends on it, so `up backend` alone still builds it.
+    image: ${VIGIL_AGENT_IMAGE:-vigil-agent:local}
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.agent
+    container_name: deeptempo-agent-shell
+    command: ["node", "dist/shell.js"]
+    # Root, for setpriv, with only what it needs: SETUID/SETGID to drop each call
+    # to a pool uid, KILL to end a call's processes. The image's USER is 1000.
+    user: "0:0"
+    environment:
+      SHELL_SOCKET: /run/vigil-shell/sock/shell.sock
+    network_mode: none
+    read_only: true
+    # Each call's view, unpacked by its owner uid into a 0750 directory and
+    # deleted after. Only owners (group 60999) may create here, and nobody may
+    # list it; the command's uid may only pass through to its own directory.
+    tmpfs:
+      - /work:size=512m,mode=1731,gid=60999
+    # No /dev/shm: a file left there would outlive the call.
+    ipc: none
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL]
+    security_opt:
+      - no-new-privileges:true
+    # Reaps what a killed command's children leave re-parented to PID 1.
+    init: true
+    # Bounds every call together; each runner is also held to 64 processes and
+    # 32 MiB per file (shell.ts).
+    pids_limit: 512
+    mem_limit: 1g
+    healthcheck:
+      # Over the socket: the container has no network to fetch on.
+      test: ["CMD", "node", "-e", "require('http').get({socketPath: '/run/vigil-shell/sock/shell.sock', path: '/healthz'}, r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      # Shared with the backend alone.
+      - agent_shell_socket:/run/vigil-shell/sock
+    restart: unless-stopped
+
+  # ─── Medic: this install's own ops-health watcher (System Watcher) ────────
+  # Off by default (C8). Enabling it on Compose takes BOTH `--profile medic`
+  # and the overlay infra/docker/medic/docker-compose.medic.yml, which declares
+  # Medic's two networks and puts soc-daemon and the agents on medic-net. The
+  # profile alone fails with "undefined network" instead of half-starting; without either,
+  # this file renders as it would without Medic except the backend's
+  # VIGIL_MEDIC_ENABLED line (V1-2).
+  # scripts/medic/enable-compose.sh writes the secrets and compose.env; from then
+  # on scripts/lib.sh `dc` (start.sh) and the console's service controls add the
+  # overlay themselves.
+  #
+  # Isolation (C3 §4.4): Medic is on two `internal: true` networks (no route off
+  # the host) that the backend, Redis, Postgres and Bifrost are not on:
+  # medic-net, shared with the daemon and agents whose ports it reads, and
+  # medic-private, shared only with its gateway and Docker proxy, so the agents
+  # can't use either (S6-9). It reads the backend only through medic-gateway and
+  # Docker only through medic-dockerproxy. Nothing is published on the host,
+  # and none of the agent or daemon tokens is in any Medic-side environment
+  # (K1 §6 C6). Each runs as its own uid, read-only, with no capabilities.
+  medic:
+    profiles: [medic]
+    image: ${VIGIL_MEDIC_IMAGE:-vigil-medic:local}
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.medic
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+    container_name: deeptempo-medic
+    user: "10001:10001"
+    # Reads the API key file (root:10010 0640 on Linux) through this group,
+    # shared with the backend only (S6-3).
+    group_add: ["10010"]
+    read_only: true
+    # SQLite's temp files (big sorts) need somewhere writable besides the store.
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # C7: hard limit 1 vCPU / 1 GiB (the pass bar is half that).
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 128
+    environment:
+      # C8: the master switch, off unless set. The profile and overlay only
+      # decide whether the container exists; with the flag unset or false Medic
+      # logs "off" and exits 0 (unless-stopped retries it with Docker's backoff),
+      # so `docker compose up medic` by name can't start it by accident.
+      VIGIL_MEDIC_ENABLED: ${VIGIL_MEDIC_ENABLED:-false}
+      VIGIL_MEDIC_INSTALL_SHAPE: compose
+      # /readyz over medic-net (the real liveness signal; /healthz always says ok).
+      VIGIL_MEDIC_AGENT_WORKER_ADDR: agent-worker:6990
+      # The daemon's /health and /status over medic-net (D6-6). Without the
+      # daemon profile the name doesn't resolve: "not installed", not "down".
+      VIGIL_MEDIC_DAEMON_ADDR: soc-daemon:9091
+      # Docker Engine API, on medic-private only (D6-2). host:port.
+      VIGIL_MEDIC_DOCKERPROXY_ADDR: medic-dockerproxy:8472
+      # Read-only gateway, the medic-private alias (D6-7). Same DEV_MODE the
+      # backend gets: on, the API sensors stay off.
+      VIGIL_MEDIC_GATEWAY_ADDR: medic-gateway-out:8471
+      DEV_MODE: ${DEV_MODE:-false}
+    secrets:
+      # X-Medic-Key (X2): what the backend presents, via the gateway, to Medic's API.
+      - medic_api_key
+    volumes:
+      # C4: the store, private to uid 10001. Nothing else mounts it.
+      - medic_data:/var/lib/vigil-medic
+    healthcheck:
+      # Reads the heartbeat file (C5 §5); same budget as the image's HEALTHCHECK.
+      test: ["CMD", "python", "-m", "services.medic", "check"]
+      interval: 30s
+      timeout: 10s
+      retries: 4
+      start_period: 300s
+    # No depends_on: Medic has to come up, and stay up, when Vigil doesn't.
+    restart: unless-stopped
+    networks:
+      - medic-net
+      - medic-private
+
+  # The only path between Medic and the backend (C3 §4.6), a separate container
+  # so no network policy has to tell the two apart (K1 T-11). Two listeners,
+  # each bound to an alias that exists on one network only (SP1 ⚑6): 8471 on
+  # medic-private (Medic -> backend, Viewer reads on an exact path list) and 8470
+  # on deeptempo-network (backend -> Medic's API). Clients use the service name,
+  # which resolves to the address on their own network.
+  medic-gateway:
+    profiles: [medic]
+    image: ${VIGIL_MEDIC_GATEWAY_IMAGE:-vigil-medic-gateway:local}
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.medic-gateway
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+    container_name: deeptempo-medic-gateway
+    user: "10002:10002"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # C7-final, from the nightly sampler (run 42209860355) and a live Compose run
+    # with the real sensors (8.2 req/min, budget 20). Sustained CPU is ~0.015
+    # vCPU; the spikes to 0.3-0.5 are the 30 s `check` healthcheck, a fresh
+    # Python started inside this cgroup (~0.4 CPU-s), not log volume: the
+    # gateway is off the log path, and a 60 s flood left its rate unchanged.
+    # 0.5 lets that burst finish in about a second, well inside the 5 s timeout.
+    cpus: 0.5
+    # Peak RSS 34 MiB under flood. 128m covers eight 2 MiB replies in flight
+    # (each held about twice while joined) and a probe process, ~3.5x the peak.
+    mem_limit: 128m
+    # Two threads per open connection (handler and its deadline timer): 32 per
+    # listener x 2 listeners x 2 = 128, plus the listeners, main and a probe.
+    pids_limit: 192
+    environment:
+      VIGIL_MEDIC_GATEWAY_BACKEND: backend:6987
+      VIGIL_MEDIC_GATEWAY_MEDIC: medic:8470
+      VIGIL_MEDIC_GATEWAY_OUT_BIND: medic-gateway-out:8471
+      VIGIL_MEDIC_GATEWAY_IN_BIND: medic-gateway-in:8470
+      # Its credential is a file, never env: the gateway refuses to start with
+      # one in its environment. The token (medic_gateway_token) wins whenever
+      # it is readable and non-empty; the password is the upgraded site's
+      # fallback until enable-compose.sh mints a token (#4425).
+      # The Viewer account the password logs in as; the token path needs none.
+      # medic-<12 random a-z0-9>, minted by scripts/medic/enable-compose.sh (D2-17).
+      # No default: unset, the password path is off rather than try a
+      # guessable name.
+      VIGIL_MEDIC_GATEWAY_VIEWER_USER: ${VIGIL_MEDIC_VIEWER_USER:-}
+    secrets:
+      - medic_gateway_token
+      - medic_viewer_password
+    restart: unless-stopped
+    networks:
+      medic-private:
+        aliases: [medic-gateway-out]
+      deeptempo-network:
+        aliases: [medic-gateway-in]
+
+  # Medic's only path to the Docker Engine API (C3 §4.3): five exact GET routes,
+  # container env stripped from every reply. The socket is root-equivalent, so
+  # it is mounted here and nowhere else on the Medic side. `:ro` stops the file
+  # being replaced; the allowlist is what limits the API. The process needs the
+  # socket's group: the `docker` gid on Linux, 0 on Docker Desktop
+  # (enable-compose.sh prints the value for this host).
+  medic-dockerproxy:
+    profiles: [medic]
+    image: ${VIGIL_MEDIC_DOCKERPROXY_IMAGE:-vigil-medic-dockerproxy:local}
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.medic-dockerproxy
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+    container_name: deeptempo-medic-dockerproxy
+    user: "10003:10003"
+    group_add: ["${VIGIL_MEDIC_DOCKER_GID:-0}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # C7-final: nightly sampler (run 42209860355), flood of 5,000 lines/s x 3
+    # streams. Sustained CPU there is 0.08-0.15 vCPU (11 us/line), so the settled
+    # 1,000 lines/s x 7 streams (~0.08) sits at about a sixth of 0.5. Short pins at
+    # 0.5 (max 0.506) are the 30 s healthcheck's fresh Python on top of the
+    # flood; throttling them is harmless, so the CPU is not tightened or raised.
+    cpus: 0.5
+    # Peak RSS 45 MiB under flood. 128m adds room for two 8 MiB JSON replies
+    # read whole, parsed and projected (~3x each) at once.
+    mem_limit: 128m
+    # asyncio: one thread, plus the resolver's pool at start; 32 is ample.
+    pids_limit: 32
+    environment:
+      VIGIL_MEDIC_DOCKERPROXY_BIND: medic-dockerproxy:8472
+      # Same switch as Medic. Off: the proxy refuses POST /containers/{id}/restart.
+      VIGIL_MEDIC_ENABLED: ${VIGIL_MEDIC_ENABLED:-false}
+    volumes:
+      # Long form: if the socket isn't there (rootless Docker: set the variable),
+      # fail rather than let Docker create a directory in its place.
+      - type: bind
+        source: ${VIGIL_MEDIC_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    networks:
+      - medic-private
+
+  # ─── Multi-provider LLM gateway ───────────────────────────────────────────
+  # Bifrost is the single path for all LLM traffic (GH #84 PR-B). Anthropic
+  # calls hit the /anthropic passthrough (preserves extended thinking and
+  # prompt caching); OpenAI/Ollama/etc. hit the /v1 OpenAI-format surface.
+  # Live config lives in /app/data/config.db (SQLite); config.json is used
+  # as a first-boot seed. Providers, keys, models and virtual keys are managed
+  # from Vigil's own Settings -> AI Config, which reaches this config store
+  # through the authenticated passthrough in
+  # services/api/routers/bifrost_config.py. The management API (/api/*) and
+  # Bifrost's own UI require BIFROST_ADMIN_PASSWORD (HTTP Basic, user vigil).
+  # Inference (/v1, /anthropic) and /health do not: client.enforce_auth_on_inference
+  # is false, and v2.2.1's auth config has no other inference switch. The UI
+  # at http://localhost:8080 remains the place for what that passthrough
+  # deliberately does not expose: cache and plugin config.
+  #
+  # Pinned, not :latest: Vigil reads this image's management API, so the tag
+  # is a contract. Before bumping BIFROST_IMAGE_TAG (here and in
+  # clients/desktop/standalone/docker-compose.yml), check at the new tag that
+  # these still answer in the same shape:
+  #   /health (healthcheck below, core/llm/providers/recovery.py)
+  #   /api/providers/{name}[/keys] and /api/models/details
+  #     (core/llm/bifrost/admin.py); /api/models/details also carries the
+  #     *_cost_per_token / *_input_token_cost pricing fields
+  #   /api/logs/* and /api/governance/virtual-keys/quota
+  #     (core/llm/bifrost/costs.py)
+  #   everything in _ALLOWED_PATHS in services/api/routers/bifrost_config.py,
+  #     including models/(base|details|parameters)
+  bifrost:
+    image: ${VIGIL_BIFROST_IMAGE:-maximhq/bifrost:${BIFROST_IMAGE_TAG:-v2.2.1@sha256:a8942692af7b4b89196cd8fc33653b7353488dfd58b24078fe793b8574a8084b}}
+    container_name: deeptempo-bifrost
+    ports:
+      # Loopback-only, for the same reason as postgres and redis above.
+      # /api/* requires the minted password, so a sibling container can no
+      # longer rewrite providers. Inference on this same port does not, so
+      # one can still place a model call; that stays a separate choice. An
+      # empty client.allowed_origins keeps web pages from reading its answers
+      # or sending it JSON; loopback origins always pass. The UI at
+      # http://localhost:8080 takes the same password.
+      - "127.0.0.1:8080:8080"
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
+      # config.json references env.BIFROST_ADMIN_PASSWORD. No `:?`: Medic's
+      # gate and `docker compose config` render this file with a clean
+      # environment. An empty value does not open the API — Bifrost enables
+      # auth and then answers 401. start.sh and dc() mint one before a boot.
+      - BIFROST_ADMIN_PASSWORD=${BIFROST_ADMIN_PASSWORD:-}
+      # BIFROST_LOCAL_SHEETS=true (any non-empty value) reads the empty pricing
+      # and model-parameter sheets shipped beside config.json instead of
+      # fetching getbifrost.ai's, which is fatal at boot with no route out.
+      # Unset keeps the publisher's sheets. Both must stay set, if empty:
+      # config.json names them and an absent variable is fatal too.
+      - BIFROST_PRICING_URL=${BIFROST_LOCAL_SHEETS:+file:///etc/bifrost/sheets/pricing.json}
+      - BIFROST_PARAMS_URL=${BIFROST_LOCAL_SHEETS:+file:///etc/bifrost/sheets/params.json}
+    volumes:
+      # The file is the bootstrap; the volume is where Bifrost keeps what it was
+      # told at runtime. Without it every UI change lasted until the next recreate.
+      - bifrost_data:/app/data
+      - ./bifrost/config.json:/app/data/config.json:ro
+      # Outside /app/data, which is the volume.
+      - ./bifrost/pricing.json:/etc/bifrost/sheets/pricing.json:ro
+      - ./bifrost/params.json:/etc/bifrost/sheets/params.json:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # wget --spider does HEAD and Bifrost /health only answers GET (405 on HEAD).
+      # Proxy vars cleared: busybox wget ignores no_proxy, so a gateway proxy would catch this loopback probe.
+      test: ["CMD-SHELL", "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY wget -qO- http://localhost:8080/health | grep -q '\"status\":\"ok\"'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    # Host Ollama: implicit on Docker Desktop, required on native Linux Docker.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - deeptempo-network
+
+  # The MCP runner's bearer, generated once into its own volume: root:1000 0440,
+  # so the runner (root) and backend and soc-daemon (uid 1000) read it, and no
+  # server, each under its own uid, does. MCP_RUNNER_TOKEN set wins over it.
+  # The one service that builds vigil-mcp-runner:local; mcp-runner waits on it
+  # and only uses the image (see x-backend-build for why one builder).
+  mcp-runner-token:
+    image: ${VIGIL_MCP_RUNNER_IMAGE:-vigil-mcp-runner:local}
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.mcp-runner
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        f=/run/vigil/mcp-runner/token
+        umask 077
+        [ -s "$$f" ] || python -c 'import secrets; print(secrets.token_urlsafe(48))' > "$$f"
+        chown 0:1000 /run/vigil/mcp-runner "$$f"
+        chmod 0750 /run/vigil/mcp-runner
+        chmod 0440 "$$f"
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    network_mode: none
+    volumes:
+      - mcp_runner_token:/run/vigil/mcp-runner
+    restart: "no"
+
+  # GET /metrics bearer, generated once into its own volume. METRICS_TOKEN set
+  # is written over the file so Prometheus (which can only read the file) sends
+  # the same bearer the backend accepts from the environment.
+  # prom/prometheus runs as nobody and the backend as uid 1000, so the
+  # mcp-runner mode 0440 root:1000 is not readable by both. 0444 is. The volume
+  # is mounted only on the backend and on prometheus.
+  metrics-token:
+    image: ${VIGIL_MCP_RUNNER_IMAGE:-vigil-mcp-runner:local}
+    pull_policy: never
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        f=/run/vigil/metrics/token
+        if [ -n "$$METRICS_TOKEN" ]; then
+          chmod u+w "$$f" 2>/dev/null || true
+          printf '%s\n' "$$METRICS_TOKEN" > "$$f"
+        elif [ ! -s "$$f" ]; then
+          python -c 'import secrets; print(secrets.token_urlsafe(48))' > "$$f"
+        fi
+        chmod 0755 /run/vigil/metrics
+        chmod 0444 "$$f"
+    cap_drop: [ALL]
+    network_mode: none
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+    volumes:
+      - metrics_token:/run/vigil/metrics
+    depends_on:
+      mcp-runner-token:
+        condition: service_completed_successfully
+    restart: "no"
+
+  # MCP runner (#2303): starts catalog MCP servers, each under its own uid, and
+  # serves them over MCP streamable HTTP on :6991. backend and soc-daemon start
+  # and stop servers here; none runs in their containers.
+  # Holds no app secret, no ~/.vigil and no POSTGRES_*, and is on mcp-network
+  # only, so it cannot resolve postgres or redis.
+  # Every server shares its network, and mcp-network and the Docker host lead to
+  # the daemon's listeners and to Bifrost (host.docker.internal on Docker
+  # Desktop). So the runner filters its servers' egress (services/mcp_runner/
+  # egress.py): loopback (DNS) and public addresses only, plus what
+  # MCP_RUNNER_EGRESS_ALLOW names, and the proxy and AWS credential endpoint set
+  # below. It refuses to start when it cannot apply the rules.
+  mcp-runner:
+    # Built by mcp-runner-token; never pulled (see backend).
+    image: ${VIGIL_MCP_RUNNER_IMAGE:-vigil-mcp-runner:local}
+    pull_policy: never
+    container_name: deeptempo-mcp-runner
+    environment:
+      # Its own bearer, not AGENT_INTERNAL_TOKEN. Empty means every route 503s.
+      MCP_RUNNER_TOKEN: ${MCP_RUNNER_TOKEN:-}
+      MCP_RUNNER_TOKEN_FILE: /run/vigil/mcp-runner/token
+      PYTHONUNBUFFERED: "1"
+      MCP_RUNNER_EGRESS_FILTER: "1"
+      # Private hosts or CIDRs servers may reach, comma-separated; names are
+      # re-resolved each time a server starts. elasticsearch: the elastic
+      # profile's, on mcp-network. Add e.g. a SIEM on your LAN (10.0.0.15).
+      MCP_RUNNER_EGRESS_ALLOW: ${MCP_RUNNER_EGRESS_ALLOW:-elasticsearch}
+      # Inspecting-proxy CA. Pass-through; bind-mount the PEM (see x-agent-env).
+      SSL_CERT_FILE:
+      REQUESTS_CA_BUNDLE:
+      NODE_EXTRA_CA_CERTS:
+      # Egress proxy, forwarded to every server it starts (with
+      # NODE_USE_ENV_PROXY=1 so Node's fetch honors it). Pass-through.
+      HTTP_PROXY:
+      HTTPS_PROXY:
+      ALL_PROXY:
+      NO_PROXY:
+      http_proxy:
+      https_proxy:
+      all_proxy:
+      no_proxy:
+      # AWS credential pointers (AWS_POINTER_VARS), forwarded to the Security
+      # Lake server only. Pass-through; empty means unset. Never the raw keys
+      # (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN). A file
+      # they name is copied, as root, into that server's own HOME: mount it
+      # root-owned 0600 (0640 root:1000 to share it with the backend), read-only.
+      #   volumes:
+      #     - /etc/vigil/aws:/etc/vigil/aws:ro
+      # with AWS_CONFIG_FILE=/etc/vigil/aws/config. See docs/security-lake-aws.md.
+      AWS_SHARED_CREDENTIALS_FILE:
+      AWS_CONFIG_FILE:
+      AWS_PROFILE:
+      AWS_ROLE_ARN:
+      AWS_WEB_IDENTITY_TOKEN_FILE:
+      AWS_CONTAINER_CREDENTIALS_FULL_URI:
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:
+      AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE:
+      AWS_REGION:
+      AWS_DEFAULT_REGION:
+    # Root with only what setpriv and the supervisor need: SETUID/SETGID to drop
+    # each child to its uid, KILL to stop a child running under another uid
+    # (stdio_client kills the process group), NET_ADMIN for the egress filter
+    # in its own network namespace (children start with no capabilities). No CHOWN: the per-server HOME dirs
+    # are created and chowned at image build (Dockerfile.mcp-runner).
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL, NET_ADMIN]
+    # A stop kills the server's process group; grandchildren (npx -> node) are
+    # re-parented to PID 1, which must reap them.
+    init: true
+    # uvicorn gives open MCP streams 5 s, then each server up to ~6 s to stop
+    # (stdin grace, SIGTERM, SIGKILL); Docker's default 10 s would cut that.
+    stop_grace_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # The backend's detection rules, read-only (see the backend's mount).
+      - detection_rules:/home/vigil/security-detections:ro
+      - mcp_runner_token:/run/vigil/mcp-runner:ro
+    depends_on:
+      mcp-runner-token:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - mcp-network
+
+  # PgAdmin for database management (optional, can be commented out in production)
+  pgadmin:
+    image: dpage/pgadmin4:9.19.0
+    container_name: deeptempo-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@deeptempo.ai}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
+      # SERVER_MODE is deliberately left at pgAdmin's default (True). Setting it
+      # to 'False' selects desktop mode, which disables the login prompt
+      # entirely -- the container logs "Configuring authentication for DESKTOP
+      # mode" and GET / lands straight on /browser/ with no credential check.
+      # That made PGADMIN_DEFAULT_PASSWORD decorative rather than a gate (#707).
+    ports:
+      # Loopback-only, for the same reason as postgres and redis above. This
+      # console reaches the database over deeptempo-network by service name, so
+      # it is inside the perimeter that the loopback binds establish -- an
+      # unauthenticated console published on 0.0.0.0 would route straight around
+      # them, using the default password committed above.
+      - "127.0.0.1:5050:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      - postgres
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+    profiles:
+      - dev  # Only start in dev profile
+
+  # ─── Observability stack (opt-in: --profile observability) ────────────────
+
+  # OpenTelemetry Collector — receives OTLP spans/metrics, fans out to Jaeger + Prometheus
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    container_name: deeptempo-otel-collector
+    command: ["--config=/etc/otel/otel-collector.yaml"]
+    volumes:
+      - ./otel-collector.yaml:/etc/otel/otel-collector.yaml:ro
+    # Every port in this profile is loopback-only, like postgres and pgadmin:
+    # none of them authenticates, and Docker's published ports bypass host
+    # firewalls such as ufw. Widening one is a deployment decision.
+    ports:
+      - "127.0.0.1:4317:4317"  # OTLP gRPC
+      - "127.0.0.1:4318:4318"  # OTLP HTTP
+    networks:
+      - deeptempo-network
+    profiles:
+      - observability
+
+  # Jaeger — distributed trace UI
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0  # v2: the v1 all-in-one line ended with 1.76
+    container_name: deeptempo-jaeger
+    ports:
+      - "127.0.0.1:16686:16686"  # Jaeger UI
+    networks:
+      - deeptempo-network
+    profiles:
+      - observability
+
+  # Prometheus — scrapes /metrics from daemon and backend
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    container_name: deeptempo-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+      # Raw token. Prometheus adds the Bearer scheme (authorization.credentials_file).
+      - metrics_token:/run/vigil/metrics:ro
+    depends_on:
+      metrics-token:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:9095:9090"  # Prometheus UI on host port 9095 (avoids conflict with daemon's 9090)
+    networks:
+      - deeptempo-network
+    profiles:
+      - observability
+
+  # Grafana — provisions the single Vigil SOC health dashboard
+  grafana:
+    image: grafana/grafana:13.3.2
+    container_name: deeptempo-grafana
+    environment:
+      # dc() in scripts/lib.sh fills an empty GRAFANA_PASSWORD in .env. Grafana
+      # stores it on first start; later changes need `grafana cli admin
+      # reset-admin-password`.
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+      # Grafana ships with its Content Security Policy off; anonymous viewing
+      # makes any XSS reachable without an account, so turn it on.
+      - GF_SECURITY_CONTENT_SECURITY_POLICY=true
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    ports:
+      - "127.0.0.1:3001:3000"  # Grafana UI
+    depends_on:
+      - prometheus
+    networks:
+      - deeptempo-network
+    profiles:
+      - observability
+
+  # ─── SIEM testing ─────────────────────────────────────────────────────────
+
+  # Splunk Enterprise for SIEM testing
+  splunk:
+    image: splunk/splunk:10.6.2
+    platform: linux/amd64
+    container_name: deeptempo-splunk
+    hostname: splunk
+    environment:
+      - SPLUNK_START_ARGS=--accept-license
+      - SPLUNK_GENERAL_TERMS=--accept-sgt-current-at-splunk-com
+      - SPLUNK_PASSWORD=${SPLUNK_PASSWORD:-changeme123}
+      - SPLUNK_HEC_TOKEN=00000000-0000-0000-0000-000000000000
+    ports:
+      - "127.0.0.1:8000:8000"   # Web UI (host 6990 is taken by the agent worker health port)
+      - "127.0.0.1:8088:8088"   # HEC (HTTP Event Collector)
+      - "127.0.0.1:8089:8089"   # Management port
+      - "127.0.0.1:9997:9997"   # Forwarder port
+    volumes:
+      - splunk_data:/opt/splunk/var
+      - splunk_etc:/opt/splunk/etc
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    profiles:
+      - splunk  # Only start when splunk profile is active
+
+  # ─── Wazuh sandbox (opt-in: --profile wazuh-sandbox) ─────────────────────
+  # Vigil's own Wazuh manager (#4099). The rollout loads it over its server API
+  # with the customer's repository rules and decoders and Vigil's shadow Wazuh
+  # copies, and replays a sample of wazuh-archives-* through wazuh-logtest to
+  # count each copy with Wazuh's own engine. The customer's manager is never
+  # written to or asked to replay. Pinned to the release Vigil reads.
+  # Cost (measured on 4.9.2): image 1.98 GB; ~70 s to the API; ~335 MiB idle,
+  # ~370 MiB replaying. Vigil paces its calls under the API's default 300 a
+  # minute, so the image runs unmodified. Set WAZUH_SANDBOX_URL to
+  # https://wazuh-sandbox:55000 for the backend and daemon to use it.
+  wazuh-sandbox:
+    image: wazuh/wazuh-manager:${WAZUH_SANDBOX_TAG:-4.9.2}
+    container_name: deeptempo-wazuh-sandbox
+    hostname: wazuh-sandbox
+    mem_limit: 1g
+    environment:
+      # The image makes this its one API user and disables its default ones
+      # (wazuh, wazuh-wui). No default password: without one the manager
+      # never starts (not "${VAR:?}", which would fail every compose command).
+      API_USERNAME: ${WAZUH_SANDBOX_USERNAME:-vigil}
+      API_PASSWORD: ${WAZUH_SANDBOX_PASSWORD:-}
+    # Without a password it says so once and idles, never starting the manager.
+    # Exiting instead would loop: unless-stopped restarts a container on any
+    # exit, and it is kept so that, with a password, the manager comes back
+    # after a crash or a host reboot. A stop ends the idle at once.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - 'if [ -z "$$API_PASSWORD" ]; then echo "wazuh-sandbox: set WAZUH_SANDBOX_PASSWORD and recreate this container; the manager is not started until then" >&2; trap "exit 0" TERM INT; sleep 2147483647 & wait $$!; exit 0; fi; exec /init'
+    # Healthy once the manager's API answers (401 to no token). Without a
+    # password it never does, so the idle container reads unhealthy, never
+    # healthy. A check during start_period that fails isn't counted, so the
+    # API's boot (~30-70 s) doesn't mark it unhealthy; without a password it
+    # turns unhealthy after start_period plus three failed checks (~90 s).
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - '[ -n "$$API_PASSWORD" ] && curl -sk -o /dev/null -m 4 -w "%{http_code}" https://localhost:55000/ | grep -qE "^(200|401)$$"'
+      start_period: 60s
+      start_interval: 5s
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    # No host port: only the backend and daemon reach it.
+    networks:
+      - deeptempo-network
+    profiles:
+      - wazuh-sandbox
+
+  # ─── Kafka (opt-in: --profile kafka) ─────────────────────────────────────
+  # Single-broker KRaft-mode Kafka for local streaming ingestion. See the
+  # "Kafka" tab in Settings to enable the consumer and configure topics.
+  kafka:
+    image: apache/kafka:4.4.0
+    container_name: deeptempo-kafka
+    hostname: kafka
+    ports:
+      # Loopback-only: the broker has no authentication, and anyone who reaches
+      # it can read, inject and skip what Vigil ingests.
+      - "127.0.0.1:9092:9092"  # External listener (host)
+    environment:
+      # KRaft single-broker controller/broker combined
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,INTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+    profiles:
+      - kafka
+
+  # ─── Elastic Security (opt-in: --profile elastic) ────────────────────────
+  # Single-node Elasticsearch + Kibana for SIEM testing, mirroring the Splunk
+  # profile. Seed data via Kibana's built-in sample datasets (:5601 → Add data)
+  # or bulk-index to a logs-* index.
+  # Security is on: Elasticsearch shares mcp-network with every MCP server the
+  # runner starts, and the elastic MCP server is the only one handed a
+  # credential. Over plain HTTP, user `elastic` with ELASTIC_PASSWORD from .env
+  # (dc() in scripts/lib.sh fills it); enter both under Settings › Integrations
+  # › Elastic Security with http://elasticsearch:9200. Elasticsearch stores the
+  # password on first start; later changes need elasticsearch-reset-password.
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.7
+    container_name: deeptempo-elasticsearch
+    hostname: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=false
+      - xpack.security.transport.ssl.enabled=false
+      # Empty, the elastic user has no password and nothing can log in.
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:-}
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ports:
+      - "127.0.0.1:9200:9200"   # REST API
+    volumes:
+      - elastic_data:/usr/share/elasticsearch/data
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+      - mcp-network   # the elastic MCP server runs in mcp-runner, which is on mcp-network only
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs -u \"elastic:$$ELASTIC_PASSWORD\" http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    profiles:
+      - elastic
+
+  # Sets kibana_system's password (Kibana may not log in as the elastic
+  # superuser), then exits. Repeats on every start, so .env stays the source.
+  elastic-setup:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.7
+    container_name: deeptempo-elastic-setup
+    environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:-}
+      - KIBANA_SYSTEM_PASSWORD=${KIBANA_SYSTEM_PASSWORD:-}
+    entrypoint:
+      - /bin/sh
+      - -c
+      # Retried for up to 5 min: Elasticsearch answers 503 here until its
+      # security index is up. 401 means .env's ELASTIC_PASSWORD isn't the one
+      # Elasticsearch stored on its first start.
+      - 'for i in $$(seq 60); do c=$$(curl -s -o /dev/null -w "%{http_code}" -u "elastic:$$ELASTIC_PASSWORD" -H "Content-Type: application/json" -X POST http://elasticsearch:9200/_security/user/kibana_system/_password -d "{\"password\":\"$$KIBANA_SYSTEM_PASSWORD\"}"); [ "$$c" = 200 ] && echo "kibana_system password set" && exit 0; [ "$$c" = 401 ] && echo "elastic-setup: Elasticsearch refused ELASTIC_PASSWORD from .env" >&2 && exit 1; sleep 5; done; echo "elastic-setup: Elasticsearch not ready after 5 min (last HTTP $$c)" >&2; exit 1'
+    depends_on:
+      - elasticsearch
+    restart: "no"
+    networks:
+      - deeptempo-network
+    profiles:
+      - elastic
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:9.5.7
+    container_name: deeptempo-kibana
+    hostname: kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_SYSTEM_PASSWORD:-}
+    ports:
+      - "127.0.0.1:5601:5601"   # Web UI; log in as elastic
+    depends_on:
+      elastic-setup:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+    profiles:
+      - elastic
+
+  # ─── MISP threat-intel (opt-in: --profile misp) ──────────────────────────
+  # Official MISP stack (core + nginx + modules + its own db/redis). Unlike Splunk/
+  # Elastic there is no credential-less mode: after first boot, log into
+  # https://localhost:8443 (admin@admin.test / admin), generate an Auth Key
+  # (Administration → Auth Keys), put it in .env as MISP_API_KEY, then enable
+  # the `misp` MCP server. First boot takes several minutes to initialise.
+  misp-db:
+    image: mariadb:11.4.14
+    container_name: deeptempo-misp-db
+    environment:
+      - MYSQL_USER=misp
+      - MYSQL_PASSWORD=misp
+      - MYSQL_ROOT_PASSWORD=misp_root
+      - MYSQL_DATABASE=misp
+    command: --innodb-buffer-pool-size=256M
+    volumes:
+      - misp_db:/var/lib/mysql
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+    profiles:
+      - misp
+
+  misp-redis:
+    image: valkey/valkey:7.2.16
+    container_name: deeptempo-misp-redis
+    # misp-core defaults to redis password "redispassword" (incl. the PHP
+    # session save_path); require it here so sessions authenticate.
+    command: ["valkey-server", "--requirepass", "redispassword"]
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+    profiles:
+      - misp
+
+  misp-modules:
+    image: ghcr.io/misp/misp-docker/misp-modules:v3.1.6
+    container_name: deeptempo-misp-modules
+    environment:
+      - REDIS_BACKEND=misp-redis
+    depends_on:
+      - misp-redis
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+    profiles:
+      - misp
+
+  misp-core:
+    image: ghcr.io/misp/misp-docker/misp-core:v2.5.53
+    container_name: deeptempo-misp-core
+    environment:
+      - BASE_URL=https://localhost:8443
+      - MYSQL_HOST=misp-db
+      - MYSQL_USER=misp
+      - MYSQL_PASSWORD=misp
+      - MYSQL_DATABASE=misp
+      # This image reads REDIS_HOST/PORT/PASSWORD (not REDIS_FQDN). Point at our
+      # own misp-redis — otherwise it defaults to host "redis", which collides
+      # with Vigil's redis on this network and breaks sessions. Keep the image's
+      # default password so the PHP session save_path matches misp-redis.
+      - REDIS_HOST=misp-redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=redispassword
+      - DISABLE_IPV6=true
+      # Core runs PHP-FPM only (upstream split nginx out in July 2026);
+      # misp-nginx serves the UI.
+      - PHP_LISTEN_FPM=true
+      - FASTCGI_LISTEN_STATUS=misp-core:9003
+    volumes:
+      - misp_config:/var/www/MISP/app/Config
+      - misp_files:/var/www/MISP/app/files
+      - misp_logs:/var/www/MISP/app/tmp/logs
+    depends_on:
+      - misp-db
+      - misp-redis
+      - misp-modules
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+    profiles:
+      - misp
+
+  # misp-nginx serves HTTPS only with a certificate; mint a self-signed one
+  # once, readable by its nginx user (101).
+  misp-certs:
+    image: ghcr.io/misp/misp-docker/misp-core:v2.5.53
+    entrypoint:
+      - /bin/sh
+      - -c
+      - '[ -s /certs/cert.pem ] || openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=localhost -keyout /certs/key.pem -out /certs/cert.pem && chown 101:101 /certs/key.pem /certs/cert.pem && chmod 640 /certs/key.pem'
+    volumes:
+      - misp_certs:/certs
+    network_mode: none
+    profiles:
+      - misp
+
+  misp-nginx:
+    image: ghcr.io/misp/misp-docker/misp-nginx:v2.5.53
+    container_name: deeptempo-misp-nginx
+    user: nginx
+    read_only: true
+    tmpfs:
+      - /etc/nginx/conf.d:mode=0755,uid=101,gid=101
+      - /var/cache/nginx:mode=0755,uid=101,gid=101
+      - /tmp:mode=1777
+    environment:
+      - BASE_URL=https://localhost:8443
+      - DISABLE_IPV6=true
+      - FASTCGI_LISTEN=misp-core:9002
+      - FASTCGI_LISTEN_STATUS=misp-core:9003
+    ports:
+      - "127.0.0.1:8443:8443"   # Web UI + REST (self-signed TLS)
+    volumes:
+      - misp_certs:/etc/nginx/certs:ro
+    depends_on:
+      misp-certs:
+        condition: service_completed_successfully
+      misp-core:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - deeptempo-network
+    profiles:
+      - misp
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  pgadmin_data:
+    driver: local
+  splunk_data:
+    driver: local
+  splunk_etc:
+    driver: local
+  prometheus_data:
+    driver: local
+  bifrost_data:
+    driver: local
+  # Placeholder repository for an unconfigured backup service. A host path in
+  # VIGIL_BACKUP_REPO replaces it with a bind mount.
+  backup_repo:
+    driver: local
+  # Pre-upgrade repo, passphrase, and history.jsonl. A host path in
+  # VIGIL_UPGRADE_HOST_DIR replaces it (start.sh uses ~/.vigil-upgrade).
+  upgrade_state:
+    driver: local
+  vigil_home:
+    driver: local
+  vigil_investigations:
+    driver: local
+  detection_rules:
+    driver: local
+  mcp_runner_token:
+    driver: local
+  # The case shell's socket: agent-shell and the backend only.
+  agent_shell_socket:
+    driver: local
+  metrics_token:
+    driver: local
+  grafana_data:
+    driver: local
+  kafka_data:
+    driver: local
+  elastic_data:
+    driver: local
+  misp_db:
+    driver: local
+  misp_config:
+    driver: local
+  misp_files:
+    driver: local
+  misp_logs:
+    driver: local
+  misp_certs:
+    driver: local
+  # Medic's store (C4): SQLite + JSON Lines, owned by uid 10001, mode 0700.
+  medic_data:
+    driver: local
+
+# Medic's secrets, written by scripts/medic/enable-compose.sh (0600, outside
+# the repo and outside Vigil's ~/.vigil). Only the --profile medic services use
+# them, so with the profile off they don't render and the files needn't exist.
+# The gateway's token and an upgraded site's password are each optional: lib.sh's
+# dc makes an empty placeholder for a missing one, which the gateway treats as
+# absent (a missing file would stop the container from starting).
+secrets:
+  # The database passwords of the five app services, built from .env's values.
+  # An unset POSTGRES_APP_PASSWORD still stops `up` at postgres's `:?` above.
+  # After a password changes, `up -d --force-recreate` them (README); `restart`
+  # keeps the old file.
+  postgres_app_password:
+    environment: POSTGRES_APP_PASSWORD
+  postgres_agent_password:
+    environment: POSTGRES_AGENT_PASSWORD
+  medic_gateway_token:
+    file: ${VIGIL_MEDIC_SECRETS_DIR:-${HOME:-}/.vigil-medic/secrets}/medic_gateway_token
+  medic_viewer_password:
+    file: ${VIGIL_MEDIC_SECRETS_DIR:-${HOME:-}/.vigil-medic/secrets}/viewer_password
+  medic_api_key:
+    file: ${VIGIL_MEDIC_SECRETS_DIR:-${HOME:-}/.vigil-medic/secrets}/api_key
+
+networks:
+  deeptempo-network:
+    driver: bridge
+  # The MCP runner, and the backend and soc-daemon that call it; no database or
+  # cache on it.
+  mcp-network:
+    driver: bridge
+

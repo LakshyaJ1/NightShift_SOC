@@ -1,0 +1,441 @@
+"""The Overview read: arrivals, outcome nodes, agent rows, and the feed."""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter
+from datetime import date, datetime, timedelta
+from typing import Optional
+
+from sqlalchemy.orm import noload
+
+from core.findings.alert_outcomes import (
+    TERMINAL_LABELS,
+    finding_states,
+    terminal_state_counts_today,
+    unreadable_cases,
+)
+from core.findings.arrival_counts import (
+    arrivals_today_by_source,
+    range_window,
+    utc_day_bounds,
+    window_fields,
+)
+from core.findings.source_evidence import project_finding_source_evidence_for_list
+from core.findings.source_link import resolve_source_link
+from core.storage.connection import get_db_manager
+from core.storage.ip_exclusion_repository import exclusion_view_filter
+from core.storage.models import FederationSource, Finding, WorkflowRun, WorkflowRunPhase
+from core.time import utcnow
+from core.workflows.run_rating import RATED_STATUS
+from core.workflows.workflow_run_service import IN_FLIGHT_STATUSES
+from core.workflows.workflows_service import AGENT_RUN_PREFIX, WorkflowsService
+
+logger = logging.getLogger(__name__)
+
+FEED_LIMIT = 50
+RATE_WINDOW = timedelta(days=30)
+GOOD_AT = 0.95
+FAIR_AT = 0.85
+# budget_exhausted and data_starved are stored as completed (core/workflows/run_bridge_router.py).
+RATE_INFO = (
+    "Completed divided by completed, failed, and cancelled runs started in "
+    "the last 30 days. Good at or above 95%, fair from 85% up to 95%, poor "
+    "below that. A sample of zero has no level. Rows hidden from history "
+    "still count. A run that stopped at its budget, or answered without "
+    "being able to look at its data, counts as completed, because that is "
+    "how the row is stored. A run a person stopped by rejecting a step "
+    "is not counted."
+)
+ARRIVAL_SOURCE = {
+    "today": "Findings created today (UTC) with this data source.",
+    "24h": "Findings created in the last 24 hours with this data source.",
+    "all": "Findings ever created with this data source.",
+}
+RUNNING_SOURCE = "Runs still in history whose status is running or paused."
+STEP_SOURCE = "The open phase on the newest live run, or that run's status when it has no phase row."
+UNMEASURED_TEXT = "Not measured yet"
+EXPIRED_INFO = (
+    "Expired alerts are counted inside Not picked up. Each is an alert whose latest "
+    "intake row ran out of time in the queue before any agent took it, so nobody has "
+    "looked at it."
+)
+
+# Ticket, paused, stuck, and incidents stay outside the sum.
+_UNMEASURED = (
+    (
+        "ticket",
+        "Ticket created",
+        "Jira export returns an issue key and does not store it.",
+    ),
+    (
+        "paused",
+        "Paused",
+        "There is no paused ledger. A run waiting on approval is not paused.",
+    ),
+    ("stuck", "Stuck", "There is no stuck ledger."),
+    ("incidents", "Incidents", "Incidents are not measured."),
+)
+_LIVE_ORDER = (
+    "resolved_auto",
+    "resolved_person",
+    "working",
+    "case_idle",
+    "needs_you",
+    "dismissed",
+    "excluded",
+    "scoring",
+    "waiting",
+)
+# The dismissed node reads "Dismissed as noise", apart from its pill ("Dropped");
+# the board says "Dropped as noise", a wording changed on #3268.
+_NODE_LABELS = {**TERMINAL_LABELS, "dismissed": "Dismissed as noise"}
+_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+_OPEN_PHASE = ("running", "pending_approval")
+
+
+def completion_level(sample: int, completed: int) -> Optional[str]:
+    if sample <= 0:
+        return None
+    rate = completed / sample
+    if rate >= GOOD_AT:
+        return "good"
+    if rate >= FAIR_AT:
+        return "fair"
+    return "poor"
+
+
+# These nodes open Cases, which lists cases; the node says how many its alerts are in.
+_CASE_STATES = frozenset(
+    {"needs_you", "working", "case_idle", "resolved_auto", "resolved_person"}
+)
+
+
+def _outcome_nodes(
+    states: list[dict], expired: int = 0, counted: Optional[dict[str, int]] = None
+) -> list[dict]:
+    """``states`` is one row per finding; ``counted`` adds findings already counted by state."""
+    counts = Counter(row["terminal_state"] for row in states)
+    counts.update(counted or {})
+    # Restricted cases the reader may not read are not counted as cases (#4356);
+    # their alerts still are, as alerts are shared.
+    hidden = unreadable_cases(row.get("case_id") for row in states)
+    cases = {
+        state: {
+            row["case_id"]
+            for row in states
+            if row["terminal_state"] == state
+            and row.get("case_id")
+            and row["case_id"] not in hidden
+        }
+        for state in _CASE_STATES
+    }
+    nodes = []
+    for state in _LIVE_ORDER:
+        shows_expired = state == "waiting" and expired > 0
+        nodes.append(
+            {
+                "state": state,
+                "label": _NODE_LABELS[state],
+                "count": counts.get(state, 0),
+                "case_count": len(cases[state]) if state in _CASE_STATES else None,
+                "expired_count": expired if shows_expired else None,
+                "info": EXPIRED_INFO if shows_expired else None,
+                "unmeasured_text": None,
+            }
+        )
+    for state, label, info in _UNMEASURED:
+        nodes.append(
+            {
+                "state": state,
+                "label": label,
+                "count": None,
+                "case_count": None,
+                "expired_count": None,
+                "info": info,
+                "unmeasured_text": UNMEASURED_TEXT,
+            }
+        )
+    return nodes
+
+
+def _agent_rows(now: datetime) -> list[dict]:
+    workflows = WorkflowsService().list_workflows()
+    since = now - RATE_WINDOW
+    db = get_db_manager()
+    with db.session_scope() as session:
+        grouped = (
+            session.query(WorkflowRun.workflow_id, RATED_STATUS)
+            .filter(
+                WorkflowRun.started_at >= since,
+                WorkflowRun.status.in_(_TERMINAL_STATUSES),
+            )
+            .all()
+        )
+        live = (
+            session.query(WorkflowRun)
+            .filter(
+                WorkflowRun.status.in_(IN_FLIGHT_STATUSES),
+                WorkflowRun.deleted_at.is_(None),
+            )
+            .all()
+        )
+        newest: dict[str, WorkflowRun] = {}
+        running: Counter[str] = Counter()
+        for run in live:
+            running[run.workflow_id] += 1
+            current = newest.get(run.workflow_id)
+            if current is None or (run.started_at, run.run_id) > (
+                current.started_at,
+                current.run_id,
+            ):
+                newest[run.workflow_id] = run
+        phases: dict[str, WorkflowRunPhase] = {}
+        if newest:
+            open_phases = (
+                session.query(WorkflowRunPhase)
+                .filter(
+                    WorkflowRunPhase.run_id.in_(
+                        [run.run_id for run in newest.values()]
+                    ),
+                    WorkflowRunPhase.status.in_(_OPEN_PHASE),
+                )
+                .all()
+            )
+            for phase in open_phases:
+                current = phases.get(phase.run_id)
+                if current is None or phase.phase_order > current.phase_order:
+                    phases[phase.run_id] = phase
+        # Detach the bits we need before the session closes.
+        steps = {}
+        listed = {workflow["id"] for workflow in workflows}
+        for workflow_id, run in newest.items():
+            phase = phases.get(run.run_id)
+            steps[workflow_id] = phase.phase_id if phase is not None else run.status
+            # One agent run alone has no workflow to list under; it shows while it runs.
+            if workflow_id not in listed and workflow_id.startswith(AGENT_RUN_PREFIX):
+                workflows.append({"id": workflow_id, "name": run.workflow_name})
+
+    by_status: dict[str, Counter[str]] = {}
+    for workflow_id, status in grouped:
+        by_status.setdefault(workflow_id, Counter())[status] += 1
+
+    rows = []
+    for workflow in workflows:
+        workflow_id = workflow["id"]
+        tally = by_status.get(workflow_id, Counter())
+        completed = tally.get("completed", 0)
+        failed = tally.get("failed", 0)
+        cancelled = tally.get("cancelled", 0)
+        sample = completed + failed + cancelled
+        rows.append(
+            {
+                "workflow_id": workflow_id,
+                "name": workflow.get("name") or workflow_id,
+                "running": running.get(workflow_id, 0),
+                "sample_size": sample,
+                "rate": None if sample == 0 else completed / sample,
+                "level": completion_level(sample, completed),
+                "current_step": steps.get(workflow_id),
+            }
+        )
+    rows.sort(key=lambda row: (row["name"] or "", row["workflow_id"]))
+    return rows
+
+
+# The feed never reads ``finding.cases``; its ``lazy="selectin"`` default would
+# SELECT every linked case row, all of its JSONB, once per finding (#3656).
+_FEED_LOAD_OPTIONS = (
+    noload(Finding.cases),
+    noload(Finding.mitre_prediction_rows),
+)
+
+
+def _feed_items(load) -> list[dict]:
+    """Feed items for the findings ``load(session)`` returns; one body for the feed and the single read."""
+    db = get_db_manager()
+    with db.session_scope() as session:
+        staged = []
+        for finding in load(session):
+            projected = project_finding_source_evidence_for_list(
+                {"entity_context": finding.entity_context}
+            )
+            context = projected.get("entity_context")
+            evidence = (
+                context.get("source_evidence") if isinstance(context, dict) else None
+            )
+            created = finding.created_at.isoformat() if finding.created_at else None
+            staged.append(
+                {
+                    "finding_id": finding.finding_id,
+                    "severity": finding.severity,
+                    "data_source": finding.data_source,
+                    "external_id": finding.external_id,
+                    "title": finding.title,
+                    "description": finding.description,
+                    "created_at": created,
+                    "evidence_links": list(finding.evidence_links or []),
+                    "source_evidence": evidence,
+                    "noise_marked": finding.noise_marked_at is not None,
+                }
+            )
+    states = finding_states([row["finding_id"] for row in staged])
+    hidden = unreadable_cases(case_id for _, case_id in states.values())
+    link_configs: dict[str, dict[str, str]] = {}
+    items = []
+    for row in staged:
+        external_id = row.pop("external_id")
+        evidence_links = row.pop("evidence_links")
+        state, case_id = states[row["finding_id"]]
+        items.append(
+            {
+                **row,
+                "source_link": resolve_source_link(
+                    {
+                        "evidence_links": evidence_links,
+                        "data_source": row["data_source"],
+                        "external_id": external_id,
+                    },
+                    configs=link_configs,
+                ),
+                "case_id": None if case_id in hidden else case_id,
+                "case_restricted": case_id in hidden,
+                "terminal_state": state,
+            }
+        )
+    return items
+
+
+def _feed() -> list[dict]:
+    # excluded findings are hidden, as the findings queue hides them
+    return _feed_items(
+        lambda session: session.query(Finding)
+        .options(*_FEED_LOAD_OPTIONS)
+        .filter(Finding.noise_marked_at.is_(None), exclusion_view_filter("hide"))
+        .order_by(Finding.created_at.desc(), Finding.finding_id.desc())
+        .limit(FEED_LIMIT)
+        .all()
+    )
+
+
+def _demo_on() -> bool:
+    from core.config import is_demo_mode
+
+    return is_demo_mode()
+
+
+def _demo_agents() -> list[dict]:
+    """Workflow names with no run history. Demo mode does not read stored runs."""
+    try:
+        workflows = WorkflowsService().list_workflows()
+    except Exception:
+        logger.warning("Demo overview could not list workflows", exc_info=True)
+        return []
+    rows = []
+    for workflow in workflows:
+        workflow_id = workflow["id"]
+        rows.append(
+            {
+                "workflow_id": workflow_id,
+                "name": workflow.get("name") or workflow_id,
+                "running": 0,
+                "sample_size": 0,
+                "rate": None,
+                "level": None,
+                "current_step": None,
+            }
+        )
+    rows.sort(key=lambda row: (row["name"] or "", row["workflow_id"]))
+    return rows
+
+
+def overview_alert(finding_id: str) -> Optional[dict]:
+    """One alert in the feed item's shape, noise-marked or older than the feed; None when unknown."""
+    if _demo_on():
+        from core.findings.demo_reads import load_demo
+        from core.findings.demo_reads import overview_alert as demo_alert
+
+        findings, cases = load_demo()
+        return demo_alert(findings, cases, finding_id)
+    items = _feed_items(
+        lambda session: session.query(Finding)
+        .options(*_FEED_LOAD_OPTIONS)
+        .filter(Finding.finding_id == finding_id)
+        .all()
+    )
+    return items[0] if items else None
+
+
+def overview_payload(
+    day: Optional[date] = None,
+    now: Optional[datetime] = None,
+    range: str = "today",
+) -> dict:
+    """One payload for the Overview screen.
+
+    ``range`` is ``today`` (the UTC day, ``day`` by default), ``24h`` (the
+    rolling day before ``now``) or ``all``. One window bounds every count.
+    """
+    if now is None:
+        now = utcnow()
+    if day is None:
+        day = now.date()
+    window = utc_day_bounds(day) if range == "today" else range_window(range, now)
+    if _demo_on():
+        from core.findings.demo_reads import load_demo, overview_parts
+
+        findings, cases = load_demo()
+        parts = overview_parts(findings, cases, window=window, feed_limit=FEED_LIMIT)
+        return {
+            "day": day.isoformat(),
+            "range": range,
+            **window_fields(range, window),
+            "empty": parts["empty"],
+            "arrivals": [
+                {**row, "source_text": ARRIVAL_SOURCE[range]}
+                for row in parts["arrivals"]
+            ],
+            "outcomes": _outcome_nodes(parts["states"]),
+            "running_source": RUNNING_SOURCE,
+            "step_source": STEP_SOURCE,
+            "rate_info": RATE_INFO,
+            "good_at": GOOD_AT,
+            "fair_at": FAIR_AT,
+            "agents": _demo_agents(),
+            "feed": parts["feed"],
+            "feed_limit": FEED_LIMIT,
+        }
+    arrivals = [
+        {**row, "source_text": ARRIVAL_SOURCE[range]}
+        for row in arrivals_today_by_source(window)
+    ]
+    counted, on_case, expired = terminal_state_counts_today(window)
+    arrival_total = sum(row["count"] for row in arrivals)
+    db = get_db_manager()
+    with db.session_scope() as session:
+        enabled_count = (
+            session.query(FederationSource)
+            .filter(FederationSource.enabled.is_(True))
+            .count()
+        )
+        # Any finding at all, so Today with nothing yet still shows the diagram and its range control.
+        any_finding = (
+            arrival_total > 0
+            or session.query(Finding.finding_id).limit(1).first() is not None
+        )
+    return {
+        "day": day.isoformat(),
+        "range": range,
+        **window_fields(range, window),
+        "empty": enabled_count == 0 and not any_finding,
+        "arrivals": arrivals,
+        "outcomes": _outcome_nodes(on_case, expired, counted),
+        "running_source": RUNNING_SOURCE,
+        "step_source": STEP_SOURCE,
+        "rate_info": RATE_INFO,
+        "good_at": GOOD_AT,
+        "fair_at": FAIR_AT,
+        "agents": _agent_rows(now),
+        "feed": _feed(),
+        "feed_limit": FEED_LIMIT,
+    }

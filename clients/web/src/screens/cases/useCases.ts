@@ -1,0 +1,365 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { utcDayClock } from '../../shared/utc'
+import { casesApi } from '../../services/api'
+import { mapApiCase, mapQueueCase } from '../../data/mappers'
+import type { CaseRecord, CaseRow } from '../../data/data'
+import type { Schema } from '../../services/apiTypes'
+import { ruleGuideOf, type RuleGuideView } from '../../shared/ruleGuideOf'
+
+export type Phase = 'loading' | 'ready' | 'error'
+
+/** A run on the case: an investigation, or a run started on the case with none. */
+export interface CaseInvestigationRef {
+  investigation_id: string | null
+  status: string
+  workflow_id: string
+  workflow_name?: string | null
+  run_id: string
+  live: boolean
+  cost_usd: number
+  max_cost_usd: number
+  budget_health: string
+  iteration_count: number
+  created_at?: string | null
+  /** The case's run, the one its page reads; set by the API, not a follow-up a handoff started. */
+  primary?: boolean
+}
+
+export interface CaseClosureView {
+  closure_category: string
+  closed_by: string
+  closed_by_kind: string
+  closed_at: string | null
+  verdict: string
+}
+
+export type CaseStatus = NonNullable<Schema<'CaseUpdate'>['status']>
+
+const CASE_STATUSES: Record<CaseStatus, true> = { new: true, open: true, investigating: true, closed: true }
+
+export const isCaseStatus = (value: string): value is CaseStatus =>
+  Object.prototype.hasOwnProperty.call(CASE_STATUSES, value)
+
+export const CLOSURE_CATEGORIES = [
+  { value: 'resolved', label: 'Resolved' },
+  { value: 'false_positive', label: 'False positive' },
+  { value: 'duplicate', label: 'Duplicate' },
+  { value: 'unable_to_resolve', label: 'Unable to resolve' },
+] as const
+
+export interface CaseLinkedFinding {
+  finding_id: string
+  title: string | null
+  description: string | null
+  source_link: string | null
+  /** Hosts and users the alert names. */
+  entities: string[]
+  /** The same, typed `type:value` as a run's recall keys, and IPs, hashes and domains too. */
+  entity_keys: string[]
+  /** The rule's investigation guide; null when it has none. */
+  rule_guide: RuleGuideView | null
+}
+
+/** Matches ``CaseRepository`` page size. */
+export const CASE_PAGE_LIMIT = 100
+
+export const CLOSED_BY_VALUES = ['agent', 'person', 'draw'] as const
+export type ClosedByFilter = (typeof CLOSED_BY_VALUES)[number]
+
+export function isClosedBy(value: string | null): value is ClosedByFilter {
+  return value !== null && (CLOSED_BY_VALUES as readonly string[]).includes(value)
+}
+
+export interface CaseFilters {
+  query: string
+  state: string
+  needsYou: boolean
+  // open cases that do not need you
+  working: boolean
+  // with state 'closed': who closed it. `draw` is a sampled dismissal still on the agent channel.
+  closedBy: '' | ClosedByFilter
+  // cases holding an alert created in that span
+  alertsFrom: '' | '24h' | 'today' | 'all'
+  kind: string
+  priority: string
+  sla: '' | 'risk'
+  assignee: string
+  // cases with no owner, alongside any assignee
+  unassigned: boolean
+  workflow: string
+  dataSource: string
+  limit: number
+  offset: number
+}
+
+export const INITIAL_CASE_FILTERS: CaseFilters = {
+  query: '',
+  state: '',
+  needsYou: false,
+  working: false,
+  closedBy: '',
+  alertsFrom: '',
+  kind: '',
+  priority: 'any',
+  sla: '',
+  assignee: '',
+  unassigned: false,
+  workflow: '',
+  dataSource: '',
+  limit: CASE_PAGE_LIMIT,
+  offset: 0,
+}
+
+interface CaseStrip {
+  by_state: Record<string, number>
+  sla_at_risk: number
+  closed_today: number
+  agent_closure_share: number
+  needs_you: number
+  waiting: number
+}
+
+export const EMPTY_STRIP: CaseStrip = {
+  by_state: {},
+  sla_at_risk: 0,
+  closed_today: 0,
+  agent_closure_share: 0,
+  needs_you: 0,
+  waiting: 0,
+}
+
+function toParams(f: CaseFilters, teamIds: string[]) {
+  const params: NonNullable<Parameters<typeof casesApi.getAll>[0]> = {
+    limit: f.limit,
+    offset: f.offset,
+  }
+  if (f.state === 'closed') params.closed = true
+  else if (f.state) params.state = f.state
+  if (f.needsYou) params.needs_you = true
+  if (f.working) params.working = true
+  if (f.closedBy) params.closed_by = f.closedBy
+  if (f.alertsFrom) params.alerts_from = f.alertsFrom
+  if (f.kind) params.kind = f.kind
+  if (f.priority && f.priority !== 'any') params.priority = f.priority
+  if (f.sla === 'risk') params.sla_at_risk = true
+  // exact, as stored: the value comes from the owner list or a ?owner= link
+  if (f.assignee.trim()) params.assignee = f.assignee
+  if (f.unassigned) params.unassigned = true
+  if (f.workflow.trim()) params.workflow = f.workflow.trim()
+  if (f.dataSource.trim()) params.data_source = f.dataSource.trim()
+  if (f.query.trim()) params.query = f.query.trim()
+  if (teamIds.length) params.team = teamIds
+  return params
+}
+
+export const CASES_CHANGED = 'vigil:cases-changed'
+
+/** Tells any mounted case list to reload, e.g. after an edit made in the drawer over it. */
+export const notifyCasesChanged = () => window.dispatchEvent(new Event(CASES_CHANGED))
+
+export function useCases(filters: CaseFilters, teamIds: string[] | null) {
+  const [rows, setRows] = useState<CaseRow[]>([])
+  const [total, setTotal] = useState(0)
+  // restricted cases matching the filters that this reader can't see
+  const [hidden, setHidden] = useState(0)
+  const [strip, setStrip] = useState<CaseStrip>(EMPTY_STRIP)
+  const [phase, setPhase] = useState<Phase>('loading')
+  const [error, setError] = useState<string | null>(null)
+  const [reloadKey, setReloadKey] = useState(0)
+  const reload = useCallback(() => setReloadKey((k) => k + 1), [])
+
+  useEffect(() => {
+    window.addEventListener(CASES_CHANGED, reload)
+    return () => window.removeEventListener(CASES_CHANGED, reload)
+  }, [reload])
+
+  useEffect(() => {
+    if (teamIds === null) return
+    let cancelled = false
+    setPhase('loading')
+    setError(null)
+    casesApi
+      .getAll(toParams(filters, teamIds))
+      .then((res) => {
+        if (cancelled) return
+        const data = res.data as typeof res.data & {
+          strip?: CaseStrip
+          total?: number
+          restricted_not_counted?: number
+        }
+        const cases = data.cases ?? []
+        setRows(cases.map((c) => mapQueueCase(c)))
+        setTotal(data.total ?? cases.length)
+        setHidden(data.restricted_not_counted ?? 0)
+        setStrip(data.strip ?? EMPTY_STRIP)
+        setPhase('ready')
+      })
+      .catch((e) => {
+        if (cancelled) return
+        setError((e as { message?: string })?.message || 'Failed to load cases')
+        setPhase('error')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [filters, teamIds, reloadKey])
+
+  return { rows, total, hidden, strip, phase, error, reload }
+}
+
+function asInvestigations(raw: unknown): CaseInvestigationRef[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== 'object') return []
+    const o = item as Record<string, unknown>
+    if (typeof o.run_id !== 'string') return []
+    return [{
+      investigation_id: typeof o.investigation_id === 'string' ? o.investigation_id : null,
+      status: typeof o.status === 'string' ? o.status : '',
+      workflow_id: typeof o.workflow_id === 'string' ? o.workflow_id : '',
+      workflow_name: typeof o.workflow_name === 'string' ? o.workflow_name : null,
+      run_id: o.run_id,
+      live: o.live === true,
+      cost_usd: typeof o.cost_usd === 'number' ? o.cost_usd : 0,
+      max_cost_usd: typeof o.max_cost_usd === 'number' ? o.max_cost_usd : 0,
+      budget_health: typeof o.budget_health === 'string' ? o.budget_health : 'healthy',
+      iteration_count: typeof o.iteration_count === 'number' ? o.iteration_count : 0,
+      created_at: typeof o.created_at === 'string' ? o.created_at : null,
+      primary: o.primary === true,
+    }]
+  })
+}
+
+function asLinkedFindings(raw: unknown): CaseLinkedFinding[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== 'object') return []
+    const o = item as Record<string, unknown>
+    if (typeof o.finding_id !== 'string' || !o.finding_id) return []
+    return [{
+      finding_id: o.finding_id,
+      title: typeof o.title === 'string' ? o.title : null,
+      description: typeof o.description === 'string' ? o.description : null,
+      source_link: typeof o.source_link === 'string' && o.source_link ? o.source_link : null,
+      entities: Array.isArray(o.entities) ? o.entities.filter((e): e is string => typeof e === 'string') : [],
+      entity_keys: Array.isArray(o.entity_keys) ? o.entity_keys.filter((e): e is string => typeof e === 'string') : [],
+      rule_guide: ruleGuideOf(o.rule_guide),
+    }]
+  })
+}
+
+function asClosure(raw: unknown): CaseClosureView | null {
+  if (!raw || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  if (typeof o.closure_category !== 'string') return null
+  return {
+    closure_category: o.closure_category,
+    closed_by: typeof o.closed_by === 'string' ? o.closed_by : '',
+    closed_by_kind: typeof o.closed_by_kind === 'string' ? o.closed_by_kind : '',
+    closed_at: typeof o.closed_at === 'string' && o.closed_at ? o.closed_at : null,
+    verdict: typeof o.verdict === 'string' ? o.verdict : '',
+  }
+}
+
+export interface RecheckMark {
+  source: string
+  closed_at: string
+  run_id: string
+}
+
+function asRecheck(raw: unknown): RecheckMark | null {
+  if (!raw || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  if (typeof o.run_id !== 'string' || !o.run_id) return null
+  return {
+    source: typeof o.source === 'string' ? o.source : '',
+    closed_at: typeof o.closed_at === 'string' ? o.closed_at : '',
+    run_id: o.run_id,
+  }
+}
+
+type CaseDetailBody = Parameters<typeof mapApiCase>[0] & {
+  combined_state?: unknown
+  investigations?: unknown
+  closure?: unknown
+  linked_findings?: unknown
+  opened_from?: unknown
+  recheck?: unknown
+  reviewers_differ?: unknown
+}
+
+export function useCaseDetail(id: string | null) {
+  const [row, setRow] = useState<CaseRecord | null>(null)
+  const [created, setCreated] = useState<string>('—')
+  const [combinedState, setCombinedState] = useState('')
+  const [investigations, setInvestigations] = useState<CaseInvestigationRef[]>([])
+  const [closure, setClosure] = useState<CaseClosureView | null>(null)
+  const [linkedFindings, setLinkedFindings] = useState<CaseLinkedFinding[]>([])
+  const [openedFrom, setOpenedFrom] = useState<string | null>(null)
+  const [recheck, setRecheck] = useState<RecheckMark | null>(null)
+  const [reviewersDiffer, setReviewersDiffer] = useState(false)
+  const [phase, setPhase] = useState<Phase>('loading')
+  const [error, setError] = useState<string | null>(null)
+  const [reloadKey, setReloadKey] = useState(0)
+  const reload = useCallback(() => setReloadKey((k) => k + 1), [])
+
+  const ticket = useRef(0) // one per load; a refresh made before it is stale
+  const quiet = useRef(0)
+
+  const apply = useCallback((data: CaseDetailBody) => {
+    setRow(mapApiCase(data))
+    setCombinedState(typeof data.combined_state === 'string' ? data.combined_state : '')
+    setInvestigations(asInvestigations(data.investigations))
+    setClosure(asClosure(data.closure))
+    setLinkedFindings(asLinkedFindings(data.linked_findings))
+    setOpenedFrom(typeof data.opened_from === 'string' && data.opened_from ? data.opened_from : null)
+    setRecheck(asRecheck(data.recheck))
+    setReviewersDiffer(data.reviewers_differ === true)
+    setCreated(utcDayClock(data.created_at) ?? '—')
+  }, [])
+
+  useEffect(() => {
+    if (!id) return
+    const mine = ++ticket.current
+    setPhase('loading')
+    setError(null)
+    setRow(null)
+    setCombinedState('')
+    setInvestigations([])
+    setClosure(null)
+    setLinkedFindings([])
+    setOpenedFrom(null)
+    setRecheck(null)
+    setReviewersDiffer(false)
+    casesApi
+      .getById(id)
+      .then((res) => {
+        if (mine !== ticket.current) return
+        apply(res.data as CaseDetailBody)
+        setPhase('ready')
+      })
+      .catch((e) => {
+        if (mine !== ticket.current) return
+        setError((e as { message?: string })?.message || 'Failed to load case')
+        setPhase('error')
+      })
+  }, [id, reloadKey, apply])
+
+  /** Re-read the case in place: the old data stays until the new arrives, and a failed read changes nothing. */
+  const refresh = useCallback(() => {
+    if (!id) return
+    const base = ticket.current
+    const mine = ++quiet.current
+    casesApi
+      .getById(id)
+      .then((res) => {
+        if (base === ticket.current && mine === quiet.current) apply(res.data as CaseDetailBody)
+      })
+      .catch(() => undefined)
+  }, [id, apply])
+
+  return {
+    row, created, combinedState, investigations, closure, linkedFindings, openedFrom,
+    recheck, reviewersDiffer, phase, error, reload, refresh,
+  }
+}

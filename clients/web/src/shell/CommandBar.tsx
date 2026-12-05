@@ -1,0 +1,623 @@
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { useAuth } from '../contexts/AuthContext'
+import { searchApi, workflowApi } from '../services/api'
+import { Icon } from '../shared/icons'
+import { useToast } from './toast'
+import type { ConsoleScreenGoOptions, SeedDocument } from '../shared/types'
+import {
+  argumentRows,
+  attachBlockedBy,
+  ATTACH_TYPES,
+  attachRefusal,
+  bindLine,
+  buildRows,
+  fetchRefs,
+  keyAction,
+  lookupWanted,
+  moveEnabled,
+  parseLine,
+  PASTE_ATTACH_CHARS,
+  PASTED_NAME,
+  proposalFrom,
+  runningHunt,
+  startedText,
+  type RunningHunt,
+  readRecents,
+  removeRecent,
+  tagText,
+  targetRow,
+  writeRecent,
+  type BarView,
+  type BoardLink,
+  type HuntAttachment,
+  type PaletteRow,
+  type RefLookup,
+  type SearchHits,
+  useAgentCommands,
+  useJiraReadiness,
+} from './commandBarModel'
+import { errorText } from '../shared/errorText'
+
+// A disabled button gets no hover, so the tooltip sits on a wrapper.
+function LaterTip({ later, children }: { later: boolean; children: ReactNode }) {
+  return later ? <span className="vg-command-later" title="Coming in a later release">{children}</span> : <>{children}</>
+}
+
+export default function CommandBar({
+  boards,
+  onOpenChat,
+  onOpenCase,
+  onRunStarted,
+  onGo,
+  openCaseId = null,
+  fill,
+  placement = 'header',
+}: {
+  boards: BoardLink[]
+  onOpenChat: (prompt?: string, document?: SeedDocument) => void
+  onOpenCase: (caseId: string) => void
+  /** A command that started a run on a case: the dock follows it there, with the turn that says so. */
+  onRunStarted?: (caseId: string, text: string) => void
+  onGo: (screen: string, options?: ConsoleScreenGoOptions) => void
+  /** The open case: asking goes to its composer instead of the dock, and a case command defaults to it. */
+  openCaseId?: string | null
+  /** A new `seq` puts `text` in the bar and opens it. Nothing runs; the person still presses Enter or Run. */
+  fill?: { text: string; seq: number } | null
+  /** Home draws the bar full width under the headline. Everywhere else it stays in the header. */
+  placement?: 'header' | 'hero'
+}) {
+  const { user } = useAuth()
+  const { notify } = useToast()
+  const userId = user?.user_id
+  const slotRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const [query, setQuery] = useState('')
+  const [open, setOpen] = useState(false)
+  const [active, setActive] = useState<number | null>(null)
+  const [recents, setRecents] = useState<string[]>([])
+  const [hits, setHits] = useState<SearchHits | null>(null)
+  const [answer, setAnswer] = useState<RefLookup | null>(null)
+  const jira = useJiraReadiness()
+  // Read again as the bar opens and closes, so a command saved since shows up.
+  useAgentCommands(open)
+  const [running, setRunning] = useState(false)
+  const [attachment, setAttachment] = useState<HuntAttachment | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const attachSeq = useRef(0)
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (userId) setRecents(readRecents(userId))
+  }, [userId])
+
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setOpen(true)
+        inputRef.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  const seenFill = useRef(fill?.seq)
+  useEffect(() => {
+    if (!fill || fill.seq === seenFill.current) return // a remount must not replay an old fill
+    seenFill.current = fill.seq
+    setQuery(fill.text)
+    setHits(null)
+    setActive(null)
+    setOpen(true)
+    inputRef.current?.focus()
+  }, [fill?.seq]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!open) return
+    const onDoc = (event: MouseEvent) => {
+      if (!slotRef.current?.contains(event.target as Node)) setOpen(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    return () => document.removeEventListener('mousedown', onDoc)
+  }, [open])
+
+  useEffect(() => {
+    const q = query.trim()
+    if (!open || !q || q.startsWith('/')) {
+      setHits(null)
+      return
+    }
+    let live = true
+    const round = new AbortController()
+    const timer = setTimeout(() => {
+      void searchApi.query(q, round.signal).then((res) => {
+        if (!live) return
+        setHits(res.data)
+        setActive(null)
+      }).catch(() => {})
+    }, 150)
+    return () => {
+      live = false
+      round.abort()
+      clearTimeout(timer)
+    }
+  }, [open, query])
+
+  const line = parseLine(query)
+  const commandLine = line?.kind === 'command' ? line : null
+  const want = lookupWanted(line)
+  const wantKind = want?.kind
+  const wantWord = want?.word
+  // The cases or alerts a command's argument can name, so nobody has to know the id.
+  useEffect(() => {
+    if (!wantKind || wantWord === undefined) return
+    let live = true
+    const round = new AbortController()
+    const timer = setTimeout(() => {
+      fetchRefs(wantKind, wantWord, round.signal).then(
+        (found) => {
+          if (live) setAnswer({ kind: wantKind, word: wantWord, failed: false, ...found })
+        },
+        () => {
+          if (live) setAnswer({ kind: wantKind, word: wantWord, failed: true, exact: null, hits: [] })
+        },
+      )
+    }, 150)
+    return () => {
+      live = false
+      round.abort()
+      clearTimeout(timer)
+    }
+  }, [wantKind, wantWord])
+
+  // Rows from another kind are never offered: a case id must not land after /investigate.
+  const shownAnswer = answer?.kind === wantKind ? answer : null
+  const lookup = shownAnswer?.word === wantWord ? shownAnswer : null
+  const env = { openCaseId, jira, attachment }
+  const binding = commandLine ? bindLine(commandLine, lookup, env) : null
+  const argRows = commandLine && binding ? argumentRows(commandLine, binding, shownAnswer) : []
+  const rows = [...buildRows(query, hits, recents, boards), ...argRows]
+  const view: BarView = { query, line, binding, rows, active, running }
+  const highlighted = targetRow(view)
+  const enterAction = keyAction('Enter', view)
+  const tabAction = keyAction('Tab', view)
+  const alreadyRunning = commandLine?.command.id === 'hunt' && !commandLine.word ? runningHunt(attachment) : null
+
+  const highlightedKey = open ? rows[highlighted]?.key : undefined
+  useEffect(() => {
+    if (highlightedKey) document.getElementById(highlightedKey)?.scrollIntoView?.({ block: 'nearest' })
+  }, [highlightedKey])
+
+  // A command row click hands focus back to the input, caret at the end, once the new query has rendered.
+  const [refocus, setRefocus] = useState(0)
+  useEffect(() => {
+    const input = inputRef.current
+    if (!refocus || !input) return
+    input.focus()
+    input.setSelectionRange(input.value.length, input.value.length)
+  }, [refocus])
+
+  // With no hypothesis typed, the coverage check proposes one from the document.
+  const huntNoArg = commandLine?.command.id === 'hunt' && !commandLine.word
+  const needsProposal = attachment?.status === 'ready' && attachment.proposal === null
+  useEffect(() => {
+    if (!huntNoArg || !needsProposal) return
+    const seq = attachSeq.current
+    const ready = attachment
+    if (ready?.status !== 'ready') return
+    setAttachment({ ...ready, proposal: { status: 'checking' } })
+    const settle = (proposal: Extract<HuntAttachment, { status: 'ready' }>['proposal']) => {
+      if (attachSeq.current === seq) setAttachment((now) => (now?.status === 'ready' ? { ...now, proposal } : now))
+    }
+    workflowApi
+      .checkCoverage({ report: ready.text })
+      .then((res) => settle(proposalFrom(res.data)))
+      .catch((error: unknown) => {
+        const status = (error as { response?: { status?: number } })?.response?.status
+        settle({
+          status: 'none',
+          reason: status === 400
+            ? 'Nothing in this document to propose a hypothesis from. Type one to hunt with it.'
+            : `A hypothesis could not be proposed: ${errorText(error, 'the coverage check failed')}`,
+        })
+      })
+    // `attachment` is read once, when the proposal is first asked for.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [huntNoArg, needsProposal])
+
+  const attach = useCallback(async (file: File, pasted = false) => {
+    const name = pasted ? PASTED_NAME : file.name
+    const seq = ++attachSeq.current
+    const refusal = attachRefusal(file)
+    if (refusal) {
+      setAttachment({ status: 'refused', name, reason: refusal })
+      return
+    }
+    setAttachment({ status: 'reading', name })
+    try {
+      const { data } = await workflowApi.readHuntDocument(file)
+      if (attachSeq.current !== seq) return
+      setAttachment({ status: 'ready', name, file, pasted, pages: data.pages, condensed: data.condensed, text: data.text, proposal: null })
+    } catch (error) {
+      if (attachSeq.current === seq) setAttachment({ status: 'refused', name, reason: errorText(error, `${name} could not be read`) })
+    }
+  }, [])
+
+  const removeAttachment = useCallback(() => {
+    attachSeq.current += 1
+    setAttachment(null)
+  }, [])
+
+  // The typed command takes a case, or is not here yet: no file for it.
+  const attachBlocked = attachBlockedBy(query)
+
+  // Only a dragged file is taken, anywhere on the bar or its menu.
+  const carriesFile = (event: DragEvent<HTMLDivElement>) => !attachBlocked && event.dataTransfer.types.includes('Files')
+  const onDropFile = (event: DragEvent<HTMLDivElement>) => {
+    if (!carriesFile(event)) return
+    event.preventDefault()
+    setDragging(false)
+    const file = event.dataTransfer.files?.[0]
+    if (file) void attach(file)
+  }
+
+  // A pasted file attaches, as in the chat dock. Long or multi-line text attaches as text; a short line pastes.
+  const onPaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    if (attachBlocked) return
+    const text = event.clipboardData.getData('text/plain')
+    const file = event.clipboardData.files?.[0]
+    if (file && !event.clipboardData.types.includes('text/plain')) {
+      event.preventDefault()
+      void attach(file)
+    } else if (text.trim() && (text.length > PASTE_ATTACH_CHARS || /\r|\n/.test(text.trim()))) {
+      event.preventDefault()
+      void attach(new File([text], `${PASTED_NAME}.txt`, { type: 'text/plain' }), true)
+    }
+  }
+
+  // Ask Nightshift gets the read file with the question; one still being read, or refused, holds it back.
+  const ask = useCallback((text?: string): boolean => {
+    if (attachment?.status === 'reading') {
+      notify('info', `Still reading ${attachment.name}`)
+      return false
+    }
+    if (attachment?.status === 'refused') {
+      notify('err', `${attachment.reason} Remove ${attachment.name} to ask without it.`)
+      return false
+    }
+    const ready = attachment?.status === 'ready' ? attachment : null
+    onOpenChat(text, ready ? { name: ready.name, text: ready.text, pages: ready.pages, condensed: ready.condensed, file: ready.file, pasted: ready.pasted } : undefined)
+    if (ready) removeAttachment()
+    return true
+  }, [attachment, notify, onOpenChat, removeAttachment])
+
+  // The door to the hunt already running on the attached document.
+  const openRunning = useCallback((hunt: RunningHunt) => {
+    if (hunt.caseId) onOpenCase(hunt.caseId)
+    else if (hunt.runId) onGo('workflows', { search: `?run=${encodeURIComponent(hunt.runId)}` })
+    else return
+    setOpen(false)
+  }, [onGo, onOpenCase])
+
+  const remember = useCallback((text: string) => {
+    if (!userId) return
+    setRecents(writeRecent(userId, text))
+  }, [userId])
+
+  const forget = useCallback((text: string) => {
+    if (userId) setRecents(removeRecent(userId, text))
+    inputRef.current?.focus()
+  }, [userId])
+
+  const follow = useCallback((row: PaletteRow) => {
+    if (row.dest === 'Recent' && row.recent) {
+      setQuery(row.recent)
+      setOpen(true)
+      setActive(null)
+      return
+    }
+    if (row.dest === 'Ask') {
+      if (!ask(query.trim() || undefined)) return
+      setOpen(false)
+      return
+    }
+    setOpen(false)
+    remember(query)
+    if (row.dest === 'Case' && row.caseId) onOpenCase(row.caseId)
+    else if (row.dest === 'Page' && row.page) {
+      if (row.search) onGo(row.page, { search: row.search })
+      else onGo(row.page)
+    }
+    else if (row.dest === 'Alert' && row.findingId) {
+      // The popup hands focus back to its opener, which would reopen this menu.
+      inputRef.current?.blur()
+      onGo('overview', { search: `?alert=${encodeURIComponent(row.findingId)}` })
+    }
+  }, [ask, onGo, onOpenCase, query, remember])
+
+  const choose = useCallback((row: PaletteRow) => {
+    if (row.disabled) return
+    if (row.fill !== undefined) {
+      setQuery(row.fill)
+      setOpen(true)
+      setActive(null)
+      setRefocus((n) => n + 1)
+      return
+    }
+    follow(row)
+  }, [follow])
+
+  const run = async () => {
+    if (binding?.state !== 'bound' || !commandLine || running) return
+    setRunning(true)
+    // A file attached while the run starts is not the one it sent, so it stays.
+    const sentSeq = attachSeq.current
+    try {
+      const { command } = commandLine
+      await command.run(binding.target, {
+        ...env,
+        notify,
+        // the Case page opens as before; a run started on it also opens the dock on the case
+        onOpenCase: command.workflowId
+          ? (caseId) => { onOpenCase(caseId); onRunStarted?.(caseId, startedText(command)) }
+          : onOpenCase,
+        onGo,
+        ask,
+        dropSent: () => {
+          if (attachSeq.current === sentSeq) removeAttachment()
+        },
+      })
+      setQuery('')
+      setOpen(false)
+    } catch (error) {
+      notify('err', errorText(error, 'Command failed'))
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  const onInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      setOpen(true)
+      setActive(moveEnabled(rows, highlighted, event.key === 'ArrowDown' ? 1 : -1))
+      return
+    }
+    if (event.key !== 'Enter' && event.key !== 'Tab') return
+    const action = event.key === 'Enter' ? enterAction : tabAction
+    if (action.kind === 'default') return
+    event.preventDefault()
+    if (action.kind === 'run') void run()
+    else if (action.kind === 'row') choose(rows[action.index])
+    else if (action.kind === 'ask' && ask(query.trim())) setOpen(false)
+  }
+
+  const groups: { section: string; items: { row: PaletteRow; index: number }[] }[] = []
+  rows.forEach((row, index) => {
+    const last = groups[groups.length - 1]
+    if (last?.section === row.section) last.items.push({ row, index })
+    else groups.push({ section: row.section, items: [{ row, index }] })
+  })
+  // Restricted cases the person may not read: counted, never listed, whatever matched.
+  const casesHidden = !line && query.trim() ? hits?.cases_hidden ?? 0 : 0
+  const hiddenNote = casesHidden > 0 ? ` · ${casesHidden.toLocaleString()} hidden` : ''
+
+  return (
+    <div
+      className={`vg-command-slot${placement === 'hero' ? ' is-hero' : ''}`}
+      data-command-slot=""
+      ref={slotRef}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.stopPropagation()
+          event.preventDefault()
+          setOpen(false)
+        }
+      }}
+      // Tabbing out closes it, as a click outside does; a click's blur has no relatedTarget
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) setOpen(false)
+      }}
+      onDragOver={(event) => {
+        if (!carriesFile(event)) return
+        event.preventDefault()
+        setDragging(true)
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false)
+      }}
+      onDrop={onDropFile}
+    >
+      <div className={`vg-command-bar${open ? ' is-open' : ''}${dragging ? ' dragging' : ''}`}>
+        <input
+          ref={fileRef}
+          type="file"
+          hidden
+          accept={ATTACH_TYPES.join(',')}
+          aria-label="File to attach"
+          onChange={(event) => {
+            const file = event.target.files?.[0]
+            event.target.value = ''
+            if (file) void attach(file)
+          }}
+        />
+        {/* A disabled button gets no hover, so the reason sits on a wrapper. */}
+        <span className="vg-command-clip-wrap" title={attachBlocked ?? (attachment ? `Attached: ${attachment.name}` : 'Attach a file')}>
+          <button
+            type="button"
+            className={`vg-command-clip${attachment && attachment.status !== 'refused' ? ' is-on' : ''}`}
+            aria-label="Attach a file"
+            aria-description={attachBlocked ?? undefined}
+            disabled={attachBlocked !== null}
+            onClick={() => fileRef.current?.click()}
+          >
+            <Icon name="paperclip" size={placement === 'hero' ? 20 : 16} />
+          </button>
+        </span>
+        {/* the narrow header's search button face; clicks fall through to the input */}
+        <span className="vg-command-search" aria-hidden="true"><Icon name="search" size={16} /></span>
+        <input
+          ref={inputRef}
+          role="combobox"
+          name="vigil-command"
+          autoComplete="off"
+          data-1p-ignore
+          data-lpignore="true"
+          data-bwignore
+          data-form-type="other"
+          aria-label="Find a case, ask Nightshift, or run a command"
+          aria-expanded={open}
+          aria-controls="vg-command-results"
+          aria-activedescendant={open && rows[highlighted] ? rows[highlighted].key : undefined}
+          placeholder="Ask Nightshift, search, or type / for a command"
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value)
+            setHits(null)
+            setOpen(true)
+            setActive(null)
+          }}
+          onFocus={() => setOpen(true)}
+          onKeyDown={onInputKeyDown}
+          onPaste={onPaste}
+        />
+        {query && (
+          <button
+            type="button"
+            className="vg-command-clear"
+            aria-label="Clear search"
+            onClick={() => {
+              setQuery('')
+              removeAttachment()
+              setHits(null)
+              setActive(null)
+              inputRef.current?.focus()
+            }}
+          >
+            <Icon name="close" size={14} />
+          </button>
+        )}
+        <span className="vg-command-kbd">⌘K</span>
+        <button
+          type="button"
+          className="vg-command-ask"
+          onClick={() => {
+            if (ask()) setOpen(false)
+          }}
+        >
+          <Icon name="sparkle" size={placement === 'hero' ? 15 : 13} />
+          Ask Nightshift
+        </button>
+      </div>
+      {open && (
+        <div className="vg-command-menu">
+          {attachment && (
+            <div className="vg-command-files">
+              <span
+                className={`vg-command-file${attachment.status === 'refused' ? ' is-refused' : ''}`}
+                title={attachment.status === 'refused' ? attachment.reason : attachment.name}
+                role={attachment.status === 'refused' ? 'alert' : undefined}
+              >
+                <Icon name="paperclip" size={13} />
+                <span className="vg-command-file-name">{attachment.name}</span>
+                <span className="vg-command-file-meta">
+                  {attachment.status === 'reading' && 'reading…'}
+                  {attachment.status === 'ready' && `${attachment.pages} page${attachment.pages === 1 ? '' : 's'}${attachment.condensed ? ' · condensed' : ''}`}
+                  {attachment.status === 'refused' && attachment.reason}
+                </span>
+                <button type="button" aria-label={`Remove ${attachment.name}`} onClick={removeAttachment}>
+                  <Icon name="close" size={12} />
+                </button>
+              </span>
+            </div>
+          )}
+          <div className="vg-command-scroll" id="vg-command-results" role="listbox">
+            {rows.length === 0 && <div className="vg-command-empty">{line?.kind === 'unknown' ? `No command ${line.token}. Tab asks Nightshift.` : 'No matches'}</div>}
+            {hiddenNote && !groups.some((group) => group.section === 'Cases') && (
+              <div className="vg-command-section">Cases{hiddenNote}</div>
+            )}
+            {groups.map((group) => (
+              <div key={group.section} role="group" aria-label={group.section}>
+                <div className="vg-command-section" aria-hidden="true">
+                  {group.section}
+                  {group.section === 'Cases' && hiddenNote}
+                </div>
+                {group.items.map(({ row, index }) => {
+                  const on = index === highlighted
+                  return (
+                    <div key={row.key} className={`vg-command-item${on ? ' is-on' : ''}`}>
+                      <LaterTip later={row.disabled}>
+                        <button
+                          id={row.key}
+                          type="button"
+                          role="option"
+                          aria-selected={on}
+                          disabled={row.disabled}
+                          className="vg-command-row"
+                          onClick={() => choose(row)}
+                        >
+                          <span className="vg-command-icon"><Icon name={row.icon} size={15} /></span>
+                          <span className="vg-command-label">{row.label}</span>
+                          {row.hint && <span className="vg-command-hint">{row.hint}</span>}
+                          <span className="vg-command-desc" title={row.desc}>{row.desc}</span>
+                          <span className="vg-command-dest">
+                            {tagText(row)}
+                            {on && <span className="vg-command-enter">↵</span>}
+                          </span>
+                        </button>
+                      </LaterTip>
+                      {row.dest === 'Recent' && row.recent && (
+                        <button
+                          type="button"
+                          className="vg-command-remove"
+                          aria-label="Remove from history"
+                          onClick={() => forget(row.recent as string)}
+                        >
+                          <Icon name="close" size={13} />
+                        </button>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            ))}
+          </div>
+          {binding && (
+            <div className="vg-command-preview">
+              <p>{binding.state === 'bound' ? binding.line : binding.reason}</p>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={binding.state !== 'bound' || running}
+                onClick={() => void run()}
+              >
+                Run
+              </button>
+              {((binding.state === 'bound' && binding.note) || alreadyRunning) && (
+                <div className="vg-command-attach">
+                  {binding.state === 'bound' && binding.note && <span className="vg-command-note">{binding.note}</span>}
+                  {alreadyRunning && (alreadyRunning.caseId || alreadyRunning.runId) && (
+                    <button type="button" className="btn" onClick={() => openRunning(alreadyRunning)}>
+                      Open its case
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="vg-command-foot">
+            <span><kbd>↑↓</kbd> move</span>
+            {(enterAction.kind === 'run' || enterAction.kind === 'row') && (
+              <span><kbd>Enter</kbd> {enterAction.kind === 'run' ? 'run' : enterAction.label}</span>
+            )}
+            {(tabAction.kind === 'ask' || tabAction.kind === 'row') && (
+              <span><kbd>Tab</kbd> {tabAction.kind === 'row' ? tabAction.label : openCaseId ? 'ask on this case' : 'ask Nightshift'}</span>
+            )}
+            <span><kbd>/</kbd> commands</span>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

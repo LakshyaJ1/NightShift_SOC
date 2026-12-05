@@ -1,0 +1,125 @@
+name: release-please
+
+on:
+  push:
+    branches: [main, 'release/**']
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump for the next release
+        type: choice
+        options: [minor, major]
+        default: minor
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    # Only run on the canonical repo. Forks lack the release-please GitHub
+    # App vars/secrets below, so this job would fail on every push to their
+    # main and email the fork owner. Skipping (not failing) keeps forks quiet.
+    if: github.repository == 'Vigil-SOC/vigil'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Mint a short-lived token (1-hour TTL, auto-rotated) from the
+      # release-please GitHub App. Using an App rather than a long-lived
+      # PAT means the token is not tied to any individual maintainer and
+      # is auto-revoked when the App is uninstalled.
+      - name: Mint GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+
+      # main's release PR is always the next minor (config: always-bump-minor)
+      # and a maintainer merges it by hand; release/X.Y.x gets patch releases
+      # only. This step adds an empty `Release-As:` commit to the pushed branch
+      # so release-please opens or updates that branch's release PR even when
+      # merged PR titles carry no conventional prefix. The commit pins the
+      # version, so release/** needs no config of its own. The Run workflow
+      # button picks minor/major on main; on a release branch it is always a
+      # patch. Needs the release-please App as a bypass actor on the rulesets
+      # for main and release/**.
+      - name: Add Release-As commit
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          BUMP: ${{ inputs.bump }}
+          BRANCH: ${{ github.ref_name }}
+          HEAD_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          case "$BRANCH" in
+            main) if [ "$EVENT" = push ]; then BUMP=minor; fi ;;
+            release/*) BUMP=patch ;;
+            *) echo "::error::Run this workflow from main or a release/** branch, not $BRANCH."; exit 1 ;;
+          esac
+          if [ "$EVENT" = push ]; then
+            # Merging a release PR (or a hand-written `chore: release`) must not start the next one.
+            # On a release branch the release commit reads `chore(release/1.2.x): release 1.2.1`.
+            if [[ "${HEAD_MSG%%$'\n'*}" =~ ^chore(\([^\)]*\))?:\ release\  ]]; then
+              echo "Head commit is a release commit; skipping."; exit 0
+            fi
+            # Only this branch's release PR counts: main's always-open one must not suppress the release branch's.
+            if [ -n "$(gh pr list --repo "$REPO" --base "$BRANCH" --label 'autorelease: pending' --state open --json number --jq '.[].number')" ]; then
+              echo "A release PR is already open on $BRANCH; skipping."; exit 0
+            fi
+          fi
+          for attempt in 1 2 3 4; do
+            head=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha)
+            tree=$(gh api "repos/$REPO/git/commits/$head" --jq .tree.sha)
+            cur=$(gh api "repos/$REPO/contents/.github/.release-please-manifest.json?ref=$head" \
+              -H 'Accept: application/vnd.github.raw' | jq -r '.["."]')
+            [[ "$cur" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "Bad manifest version: $cur"; exit 1; }
+            maj=${BASH_REMATCH[1]} min=${BASH_REMATCH[2]} pat=${BASH_REMATCH[3]}
+            case "$BUMP" in
+              major) next="$((maj + 1)).0.0" ;;
+              minor) next="$maj.$((min + 1)).0" ;;
+              *) next="$maj.$min.$((pat + 1))" ;;
+            esac
+            msg=$(printf 'chore: release %s\n\n[skip ci]\n\nRelease-As: %s' "$next" "$next")
+            new=$(gh api "repos/$REPO/git/commits" -f message="$msg" -f tree="$tree" -f "parents[]=$head" --jq .sha)
+            if out=$(gh api -X PATCH "repos/$REPO/git/refs/heads/$BRANCH" -f sha="$new" -F force=false 2>&1); then
+              echo "Added Release-As: $next ($BUMP) on $new"; exit 0
+            fi
+            case "$out" in
+              *"not a fast forward"*) echo "$BRANCH moved (attempt $attempt); retrying" ;;
+              *) echo "::error::Could not commit to $BRANCH: $out. The ruleset covering $BRANCH must list the release-please GitHub App as a bypass actor."; exit 1 ;;
+            esac
+          done
+          echo "::error::$BRANCH kept moving; gave up after 4 attempts."; exit 1
+
+      - name: Run release-please
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          target-branch: ${{ github.ref_name }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/.release-please-manifest.json
+
+      - name: Checkout release-notes attribution script
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/attribute_release_notes.py
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - name: Attribute factory PRs in release notes
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          FACTORY_GH_APP_SLUG: ${{ vars.FACTORY_GH_APP_SLUG }}
+        run: |
+          if [ -f scripts/attribute_release_notes.py ]; then
+            python3 scripts/attribute_release_notes.py --repo "$REPO" --base-branch "$BRANCH"
+          fi

@@ -1,0 +1,6 @@
+[project]
+name = "nightshift-ops"
+version = "1.0.5"
+description = "Nightshift UI-surface Graftcode receiver (read, approve, intel, mesh)"
+requires-python = ">=3.8"
+dependencies = []

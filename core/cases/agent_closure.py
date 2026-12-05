@@ -1,0 +1,336 @@
+"""Who an agent tool call acts as, and the session it writes in."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Iterator, Optional
+
+from sqlalchemy.orm import Session
+
+from core.audit import trail
+from core.cases.closure import CHANNEL_AGENT, CHANNEL_COOKIE
+from core.integrations.mcp.surface import current_caller
+from core.storage.connection import get_db_session
+from core.time import utcnow
+
+# No principal bound: nobody is behind the call, as in a hunt.
+CALLER_UNAUTHENTICATED = "agent"
+
+# One trail entry per close. The username sits beside the hash.
+CLOSE_ACTION = "case.close"
+
+_http: ContextVar[Optional["HttpActor"]] = ContextVar("vigil_http_actor", default=None)
+_credential: ContextVar[Optional[str]] = ContextVar(
+    "vigil_close_credential", default=None
+)
+
+
+@dataclass(frozen=True)
+class HttpActor:
+    """The person ``get_current_user`` just accepted, and which door it was."""
+
+    username: str
+    principal_id: Optional[str]
+    # ``cookie`` or ``bearer``. Dev mode notes nothing: the bypass is not a cookie.
+    via: str
+    person: bool
+
+
+def note_http_actor(
+    *,
+    username: str,
+    principal_id: Optional[str],
+    via: str,
+    person: bool,
+) -> HttpActor:
+    """Remember the signed-in user for the rest of this request."""
+    actor = HttpActor(
+        username=username,
+        principal_id=principal_id if isinstance(principal_id, str) else None,
+        via=via,
+        person=person,
+    )
+    _http.set(actor)
+    return actor
+
+
+def clear_http_actor() -> None:
+    """A request that did not accept a session has no HTTP actor."""
+    _http.set(None)
+
+
+def current_http_actor() -> Optional[HttpActor]:
+    """Who ``get_current_user`` accepted for this request, if anyone."""
+    return _http.get()
+
+
+@contextmanager
+def bound_credential(credential_id: Optional[str]) -> Iterator[None]:
+    """The MCP credential this call authenticated with, beside the username."""
+    token = _credential.set(credential_id)
+    try:
+        yield
+    finally:
+        _credential.reset(token)
+
+
+def current_credential_id() -> Optional[str]:
+    return _credential.get()
+
+
+def close_channel() -> str:
+    """``cookie`` only when the access cookie authenticated a person.
+
+    A bearer token, a credential, a verified tool principal, an unset caller,
+    and the dev-mode bypass are ``agent``. The cookie wins when a bearer is
+    also present, because that is the door ``get_current_user`` already took.
+    """
+    actor = _http.get()
+    if actor is not None and actor.via == "cookie" and actor.person:
+        return CHANNEL_COOKIE
+    return CHANNEL_AGENT
+
+
+def closing_person() -> Optional[str]:
+    """The person a close is on behalf of, or None when no person is behind it.
+
+    The access cookie, or a console chat turn whose signed claims name the chat
+    assistant. A run a person started carries the case-working agent, not chat,
+    so it is not that person's close (#4983).
+    """
+    if close_channel() == CHANNEL_COOKIE:
+        actor = _http.get()
+        return actor.username if actor is not None else None
+    # Lazy: tool_principal reads the JWT secret on import, which an upgrade lacks.
+    from core.auth.principals import CHAT_PLUGIN_ID, agent_principal_id
+    from core.auth.tool_principal import current_claims
+
+    claims = current_claims()
+    if claims is not None and claims.agent_id == agent_principal_id(CHAT_PLUGIN_ID):
+        return claims.username or None
+    return None
+
+
+def run_agent() -> tuple[Optional[str], Optional[str]]:
+    """``(agent principal, run id)`` of the run whose signed claims are bound.
+
+    The agent is the one the playbook names for the running phase, else the
+    run's own. ``(None, None)`` outside a run's tool call.
+    """
+    # Lazy: tool_principal reads the JWT secret on import, which an upgrade lacks.
+    from core.auth.tool_principal import current_claims
+
+    claims = current_claims()
+    if claims is None:
+        return None, None
+    from core.agents.phase_actor import phase_actor
+
+    return phase_actor(claims.run_id or "") or claims.agent_id, claims.run_id
+
+
+def _headless_agent() -> Optional[str]:
+    """The run's agent when no person is behind the call, else None."""
+    if current_caller() or _http.get() is not None:
+        return None
+    return run_agent()[0]
+
+
+def principal_for_username(session: Session, username: str) -> Optional[str]:
+    """The principal id of a live username, or None.
+
+    Deleted principals are not live. A run id, ``system``, or any other
+    non-username is left as text — this does not mint ``agent:<key>``.
+    """
+    if not username:
+        return None
+    from core.storage.models import Principal, User
+
+    row = (
+        session.query(User.principal_id)
+        .join(Principal, Principal.principal_id == User.principal_id)
+        .filter(User.username == username, Principal.deleted_at.is_(None))
+        .one_or_none()
+    )
+    return None if row is None else row[0]
+
+
+def actor_identity(
+    session: Optional[Session] = None, explicit: Optional[str] = None
+) -> tuple[Optional[str], str]:
+    """``(principal id or None, actor text)`` for this call.
+
+    ``explicit`` is text the caller already had (a merge's ``merged_by``, a
+    run id). Otherwise the text is the bound caller, the signed-in username,
+    the agent of a run no person started, or ``agent`` when nobody is bound.
+    An unset caller with no run stores no principal.
+    """
+    http = _http.get()
+    caller = current_caller()
+    # A run no person started: its agent is already a principal id, not a username.
+    agent = _headless_agent()
+    if agent and explicit in (None, agent):
+        return agent, agent
+    if explicit is None:
+        if caller:
+            name = caller
+        elif http is not None and http.username:
+            name = http.username
+        else:
+            return None, CALLER_UNAUTHENTICATED
+    else:
+        name = explicit or CALLER_UNAUTHENTICATED
+    # The sentinel is not a username, even if an account is named "agent".
+    if name == CALLER_UNAUTHENTICATED and caller is None and http is None:
+        return None, CALLER_UNAUTHENTICATED
+    if session is None:
+        from core.storage.unit_of_work import unit_of_work
+
+        with unit_of_work() as owned:
+            principal = principal_for_username(owned, name)
+    else:
+        principal = principal_for_username(session, name)
+    return principal, name
+
+
+def acting_principal() -> Optional[str]:
+    """The principal this tool call acts as, for a row that names its proposer.
+
+    Inside a run, its signed claims name who (the person, else the agent); over
+    /mcp, the bound caller does.
+    """
+    from core.auth.tool_principal import current_claims
+
+    claims = current_claims()
+    if claims is not None:
+        return claims.person_id or claims.agent_id
+    return actor_identity()[0]
+
+
+# The activity a title edit by a person (the API, or an agent acting for one)
+# leaves; its presence on a case means the title is a person's, and an
+# investigation's retitle leaves it alone.
+TITLE_EDITED = "case_title_edited"
+
+
+def title_edited_activities(case: dict, title: str) -> Optional[list]:
+    """The case's activities plus a TITLE_EDITED entry, for an update that
+    changes the title; None when ``title`` is the title already."""
+    old = case.get("title")
+    if title == old:
+        return None
+    return [
+        *(case.get("activities") or []),
+        {
+            "timestamp": utcnow().isoformat() + "Z",
+            "activity_type": TITLE_EDITED,
+            "description": f"Title edited: {old} \u2192 {title}",
+            "details": {},
+            **activity_actor(),
+        },
+    ]
+
+
+def activity_actor(
+    explicit: Optional[str] = None, session: Optional[Session] = None
+) -> dict[str, str]:
+    """Principal id and the text kept beside it, for one new activity entry.
+
+    Old activity JSON is not rewritten. The text already on the entry stays;
+    this only adds the actor of the call that is appending.
+    """
+    principal, actor_text = actor_identity(session, explicit)
+    fields = {"actor_text": actor_text}
+    if principal:
+        fields["actor"] = principal
+    return fields
+
+
+_trail_ready = trail.in_use
+
+# Who closed, on the case.close trail entry (#4819).
+CLOSED_AS_MODEL = "model"
+CLOSED_AS_PERSON = "person"
+CLOSED_AS_API = "api"
+
+
+def record_close(
+    session: Session,
+    *,
+    principal_id: Optional[str],
+    case_id: str,
+    actor_text: str,
+    category: str,
+    by_model: bool = False,
+    credential_id: Optional[str] = None,
+    sampled: bool = False,
+    evidence_opened: Optional[bool] = None,
+    step_score: Optional[dict] = None,
+) -> None:
+    """Append the close to the trail in the caller's transaction.
+
+    No ``case_audit_logs`` row: a close does not write one today.
+    ``sampled`` is whether the row is in the dismissal sample.
+    ``evidence_opened`` is the flag stored on this close, null included.
+    ``closed_as`` is ``model`` when the close passed the autonomy check
+    (``by_model``), ``person`` for a console close, else ``api``.
+    ``step_score`` is an investigation dismissal's quoted score (#5275).
+    """
+    if not _trail_ready(session):
+        return
+    payload: dict[str, Any] = {
+        "action": CLOSE_ACTION,
+        "case_id": case_id,
+        "category": category,
+        "closed_as": (
+            CLOSED_AS_MODEL
+            if by_model
+            else (
+                CLOSED_AS_PERSON if close_channel() == CHANNEL_COOKIE else CLOSED_AS_API
+            )
+        ),
+        "sampled": sampled,
+        "evidence_opened": evidence_opened,
+    }
+    if principal_id:
+        payload["actor"] = principal_id
+    if credential_id:
+        payload["credential_id"] = credential_id
+    if step_score:
+        payload["step_score"] = step_score
+    run_id = run_agent()[1]
+    if run_id:
+        payload["run_id"] = run_id
+    trail.append(
+        session,
+        payload,
+        actor_text=actor_text or CALLER_UNAUTHENTICATED,
+    )
+
+
+# Who this server acts as when it writes a name into a record.
+#
+# A caller that supplies its own name is not identifying itself, it is choosing
+# what the record will say, so the name comes from the credential the door
+# bound: the /mcp surface, or chat through the principal token
+# /internal/tools/invoke verifies. A call with no person behind it binds nothing
+# but its signed claims, so it records the run's agent.
+def actor() -> str:
+    """Who this call writes into a record. Never an argument the model supplied."""
+    return current_caller() or _headless_agent() or CALLER_UNAUTHENTICATED
+
+
+@contextmanager
+def service_session() -> Iterator:
+    """A session of the caller's own, committed if the work returns.
+
+    Tools reach the database directly rather than through the API, so each
+    call owns its transaction. One definition, so commit means one thing.
+    """
+    session = get_db_session()
+    try:
+        yield session
+        session.commit()
+    finally:
+        session.close()

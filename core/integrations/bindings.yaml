@@ -1,0 +1,324 @@
+# What each shipped tool answers, by server then the server's own tool name
+# (#5312). Vigil's own tools sit under `vigil` and bind by bare name. A person's
+# binding on a tool's class row (Settings -> Limits & autonomy) replaces the one
+# here. Every bound tool a deployment carries binds; there is no preference
+# order. Server order is the order a capability's tools are held in.
+vigil:
+  lookup_indicators: indicator_lookup
+  search_findings: findings_search
+  # Episodic memory is Vigil's own tier: a deployment carries it or has no history.
+  recall_entity: entity_recall
+  # The case shell (#4199); unbound where no sidecar runs.
+  read_case_shell: shell
+  get_finding: get_finding
+  # Rules declaring a technique and what tested it: where to look, never evidence.
+  analyze_coverage: detection_coverage
+
+# Telemetry. splunk_execute takes earliest, which splunk_nl_search cannot express.
+splunk-selfhosted:
+  splunk_execute: telemetry_search
+elastic:
+  elastic_search_logs: telemetry_search
+# One region per call; a region not allowed answers a pointer, never rows.
+amazon-security-lake:
+  security_lake_query: telemetry_search
+# Third-party servers this repo cannot list: each name is a guess, bound only
+# when the server reports it.
+splunk:
+  run_splunk_search: telemetry_search
+  search: telemetry_search
+  oneshot_search: telemetry_search
+azure-sentinel:
+  query: telemetry_search
+  run_query: telemetry_search
+  search: telemetry_search
+gcp-secops:
+  search_security_events: telemetry_search
+  search: telemetry_search
+crowdstrike:
+  falcon_search_detects: telemetry_search
+  # falcon-mcp; the first host matching the name. Its state_reads.yaml entry is
+  # a separate record with the same filter.
+  falcon_search_hosts:
+    capability: host_record
+    facts:
+      label: Falcon
+      kinds:
+        host:
+          - args: {filter: "hostname:'{value}'", limit: 1}
+            rows: results
+            fields:
+              hostname: hostname
+              platform: platform_name
+              os: os_version
+              containment: status
+              last user: last_login_user
+              tags: tags
+              host group ids: groups
+              last seen: last_seen
+  query: telemetry_search
+  search: telemetry_search
+
+# Indicators.
+misp:
+  misp_search_ioc: indicator_lookup
+alienvault-otx:
+  otx_check_ip: indicator_lookup
+virustotal:
+  get_ip_report: indicator_lookup
+
+# OpenCTI's graph, opt-in: held when connected, missed by nothing when not.
+opencti:
+  opencti_search_observable: intel_observable
+  opencti_get_indicator: intel_indicator
+  opencti_search_entities: intel_entities
+  opencti_get_related: intel_relationships
+
+# One account read; aad_disable_user carries disable_user and answers nothing.
+# A fact read (docs/entity-facts.md) is how entity facts reads a bound tool, and
+# its fields are the allowlist of what is stored.
+azure-ad:
+  aad_get_user:
+    capability: identity_lookup
+    facts:
+      label: Entra
+      kinds:
+        user: &entra
+          # The in-repo server (core/integrations/azure_ad/tool.py) answers
+          # found: false for an account Graph does not know.
+          - args: {user: "{value}"}
+            fields:
+              display name: displayName
+              user principal name: [userPrincipalName, mail]
+              title: jobTitle
+              user type: userType
+              account: {path: accountEnabled, map: {true: enabled, false: disabled}}
+              manager: [manager.displayName, manager.userPrincipalName]
+              groups: groups
+          # Only when no user answered: an app identity (#5565). Optional, as
+          # Application.Read.All is often not granted; a refusal leaves it out.
+          - tool: aad_get_service_principal
+            args: {principal: "{value}"}
+            while_none: true
+            optional: true
+            fields:
+              display name: displayName
+              app id: appId
+              service principal type: servicePrincipalType
+              account: {path: accountEnabled, map: {true: enabled, false: disabled}}
+              owners: owners
+              app permissions: appPermissions
+              delegated grants: delegatedGrants
+              created: created
+              last rotated: lastRotated
+        email: *entra
+  aad_get_service_principal:
+    capability: identity_lookup
+  aad_disable_user:
+    act: disable_user
+    id_arg: user_id
+    note_arg: reason
+    lookup: aad_get_user
+    lookup_arg: user
+    id: id
+    name: userPrincipalName
+    state:
+      read: [{field: accountEnabled, map: {true: enabled}}]
+      default: disabled
+    # No state read: the lookup's accountEnabled says when it holds.
+    act_state: {default: requested}
+    undo: aad_enable_user
+# fctr-id/okta-mcp-server's names at the tag mcp-config.json pins.
+okta:
+  get_okta_user:
+    capability: identity_lookup
+    facts:
+      label: Okta
+      kinds:
+        user: &okta
+          - args: {user_id: "{value}"}
+            fields:
+              display name: profile.displayName
+              # Only with no display name, each as the profile states it.
+              first name: {path: profile.firstName, unless: display name}
+              last name: {path: profile.lastName, unless: display name}
+              login: profile.login
+              title: profile.title
+              manager: profile.manager
+              status: status
+          # Groups are extra: a missing tool or a failed call leaves them out.
+          - tool: list_okta_user_groups
+            args: {user_id: "{value}"}
+            rows: groups
+            optional: true
+            fields:
+              groups: {each: profile.name}
+        email: *okta
+
+# Systems of record. netbox-mcp-server (mcp-config.json pins 1.3.1); its other
+# tools stay unbound and reachable by name from chat. Paths and ordering checked
+# against NetBox 4.7.6 (netbox-docker 5.1.2); site.name on a prefix is the
+# pre-4.2 form, from NetBox's schema, not run.
+netbox:
+  netbox_get_objects:
+    capability: host_record
+    facts:
+      label: NetBox
+      kinds:
+        host:
+          - args: &nb_host {object_type: dcim.device, filters: {name__ie: "{value}"}, limit: 1}
+            rows: results
+            fields: &nb_host_fields
+              role: role.name
+              tenant: tenant.name
+              # A VM's own; its nested cluster carries no site.
+              site: site.name
+              status: [status.label, status.value]
+              # As NetBox states them, mask included.
+              primary ipv4: primary_ip4.address
+              primary ipv6: primary_ip6.address
+          - args: {<<: *nb_host, object_type: virtualization.virtualmachine}
+            rows: results
+            while_none: true
+            fields: *nb_host_fields
+        ip:
+          # The prefix first and required: an address IPAM does not record still
+          # gets the subnet it sits in. -_depth puts the innermost first
+          # (-mask_length is ignored); depth counts within a VRF.
+          - args: {object_type: ipam.prefix, filters: {contains: "{value}"}, ordering: -_depth, limit: 1}
+            rows: results
+            fields:
+              prefix: prefix
+              vlan: vlan.name
+              vlan id: vlan.vid
+              role: role.name
+              # scope from NetBox 4.2 (a site, location or region), site before.
+              site: [scope.name, site.name]
+          - args: {object_type: ipam.ipaddress, filters: {address: "{value}"}, limit: 1}
+            rows: results
+            optional: true
+            fields:
+              device: [assigned_object.device.name, assigned_object.virtual_machine.name]
+              tenant: tenant.name
+      # What the Day 1 site module counts (#5426): every device and VM, 100 a
+      # page (the server's most), read as Entity Keys and never stored.
+      list:
+        calls:
+          - args: &nb_list {object_type: dcim.device, filters: {}, fields: [name, primary_ip4, primary_ip6]}
+          - args: {<<: *nb_list, object_type: virtualization.virtualmachine}
+        page: {limit: limit, offset: offset, size: 100}
+        rows: results
+        total: count
+        names: name
+        # Given with the mask, read without it.
+        addresses: [primary_ip4.address, primary_ip6.address]
+
+# Sandboxes, split by question. Reads only: no submit tool is bound.
+cape-sandbox:
+  cape_search_hash: sandbox_hash_lookup
+  cape_get_report: sandbox_report
+hybrid-analysis:
+  ha_search_hash: sandbox_hash_lookup
+  ha_get_report: sandbox_report
+anyrun:
+  anyrun_search_hash: sandbox_hash_lookup
+  anyrun_get_report: sandbox_report
+
+# A topology graph and the console view it drives, one tool each.
+vstrike:
+  vstrike_network_graph_get: topology_graph
+  vstrike_ui_rightpanel_focus: topology_focus
+  vstrike_ui_legend_apply: topology_legend
+
+opensearch:
+  opensearch_search_logs: telemetry_search
+
+# The emulator the red team loop runs (#5315): held to the hosts listed under
+# Settings -> Limits & autonomy -> Emulators.
+atomic-red-team:
+  atomic_red_team_execute: emulation
+
+# Act carriers (#5313, docs/acts.md): what an approved act of each kind calls
+# on the server, keyed by the act tool. Every tool named is the server's own.
+microsoft-defender:
+  mde_isolate:
+    act: isolate_host
+    id_arg: machine_id
+    note_arg: comment
+    lookup: mde_find_machine
+    lookup_arg: hostname
+    address_arg: ip
+    rows: machines
+    id: machine_id
+    name: name
+    # A newer action still out is the state before the last one that succeeded.
+    state:
+      read:
+        - {field: isolation.pending.status, map: {Pending: requested, InProgress: requested}}
+        - {field: isolation.state, map: {isolated: contained}}
+      default: not_contained
+    # The act answers a machine action; its status is the state.
+    act_state: &mde_action
+      read: [{field: status, map: {Pending: requested, InProgress: requested, Succeeded: contained}}]
+      default: failed
+    state_read: {tool: mde_get_machine_action, arg: action_id}
+    read_state: *mde_action
+    undo: mde_release
+carbon-black:
+  cb_quarantine:
+    act: isolate_host
+    id_arg: device_id
+    note_arg: reason
+    lookup: cb_search_device
+    lookup_arg: hostname
+    address_arg: ip
+    rows: devices
+    id: device_id
+    name: name
+    state:
+      read: [{field: quarantined, map: {true: contained}}]
+      default: not_contained
+    # No action read: the lookup's quarantine flag says when it holds.
+    act_state: {default: requested}
+    undo: cb_lift_quarantine
+# Keyless: the target is the vendor's key. Cloudflare answers a refusal with
+# success false and no error, so only success true is done. undo_from names the
+# field of the act's answer the undo is called with.
+cloudflare:
+  cf_waf_block_ip:
+    act: block_ip
+    carrier: Cloudflare WAF
+    takes: [address]
+    id_arg: ip
+    note_arg: reason
+    act_state: {read: [{field: success, map: {true: blocked}}], default: failed}
+    undo: cf_waf_unblock_ip
+    undo_from: rule_id
+  # The domain goes into the rule's expression: only a bare name passes.
+  cf_gateway_block_domain:
+    act: block_domain
+    carrier: Cloudflare Gateway
+    takes: [domain]
+    id_arg: domain
+    note_arg: reason
+    act_state: {read: [{field: success, map: {true: blocked}}], default: failed}
+    undo: cf_gateway_unblock_domain
+    undo_from: rule_id
+  # No undo: Vigil cannot give a session back.
+  cf_access_revoke_session:
+    act: revoke_session
+    carrier: Cloudflare Access
+    takes: [email]
+    id_arg: email
+    note_arg: reason
+    act_state: {read: [{field: success, map: {true: revoked}}], default: failed}
+# The unregister takes the address itself, so no undo_from.
+palo-alto:
+  pan_block_ip:
+    act: block_ip
+    carrier: Palo Alto
+    takes: [address]
+    id_arg: ip
+    note_arg: reason
+    act_state: {read: [{field: success, map: {true: blocked}}], default: failed}
+    undo: pan_unblock_ip

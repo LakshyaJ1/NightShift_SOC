@@ -1,0 +1,145 @@
+/* Settings › AI models, top half: data-residency banner, provider cards, per-agent model table. Tokens only. */
+.aim-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--ac-bg);
+  border: 1px solid color-mix(in oklab, var(--ac) 35%, transparent);
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--tx0);
+}
+.aim-banner > svg { flex: 0 0 auto; margin-top: 1px; color: var(--ac); }
+.aim-prompt { flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.aim-prompt > span { flex: 1 1 240px; min-width: 0; }
+.aim-prompt > .btn { flex: 0 0 auto; }
+button.aim-model-chip { font-family: inherit; cursor: pointer; }
+button.aim-model-chip:hover { border-color: var(--ac); color: var(--tx0); }
+
+.aim-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.aim-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--ln0);
+  background: var(--bg1);
+  min-width: 0;
+}
+.aim-card.default { border-color: var(--ac); background: var(--ac-bg); }
+.aim-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.aim-card-name { font-size: 14px; font-weight: 700; color: var(--tx0); overflow-wrap: anywhere; }
+.aim-card-name small { font-size: 14px; font-weight: 500; color: var(--tx2); }
+.aim-card-keys { font-size: 12px; line-height: 1.45; color: var(--tx2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.aim-card-where { font-size: 12px; font-weight: 600; color: var(--tx1); }
+.aim-card-where.your_cloud { color: var(--good); }
+.aim-card-where.unknown { color: var(--fair); }
+.aim-card-where.self_hosted { color: var(--good); }
+.aim-card-statements { align-self: flex-start; margin-top: auto; }
+.aim-statements { display: flex; flex-direction: column; gap: 12px; }
+.aim-statement { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.aim-statement > .field { align-self: stretch; }
+
+.aim-table tbody td { white-space: normal; vertical-align: middle; }
+/* unlayered, so it beats the hide rule outright: leave a hidden (.col-low) column alone */
+.aim-table :is(th, td):not(.col-low) { padding-left: 10px; padding-right: 10px; }
+.aim-model { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.aim-model > * { min-width: 0; }
+.aim-model > :first-child { flex: 0 0 116px; }
+.aim-model > :last-child { flex: 1 1 116px; }
+/* fixed width, so a long model id wraps instead of widening the table */
+.aim-fallback { width: 160px; }
+.aim-fallback .field-select { padding: 7px 7px 7px 9px; gap: 4px; font-size: 12px; }
+.aim-fallback .field-select > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.aim-model-text { display: flex; flex-direction: column; min-width: 0; }
+.aim-model-name { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--tx0); overflow-wrap: anywhere; }
+.aim-default-chip {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 999px;
+  background: var(--bg3); color: var(--tx2); font-size: 10px; font-weight: 700; flex: 0 0 auto;
+}
+.aim-muted { color: var(--tx2); }
+.aim-who { font-weight: 650; color: var(--tx0); }
+.aim-note { font-size: 11px; color: var(--tx2); }
+.aim-table tbody td.aim-nowrap { white-space: nowrap; }
+
+/* The investigation replay sits under that row and stays inside the visible card
+   when the table itself scrolls sideways. */
+.aim-table-wrap { container-type: inline-size; }
+.aim-table tr:has(+ .aim-replay-row) td { border-bottom-color: transparent; padding-bottom: 4px; }
+.aim-replay-row:hover { background: transparent; }
+.aim-replay-row td { padding-top: 0; white-space: normal; }
+.aim-replay {
+  position: sticky;
+  left: 0;
+  width: calc(100cqw - 20px);
+  max-width: calc(100cqw - 20px);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+/* the model-change drop list, the unsaved-candidate note and the replay stack apart */
+.aim-replay + .aim-replay { margin-top: 12px; }
+.aim-replay-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.aim-replay-line {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--tx1);
+  overflow-wrap: anywhere;
+}
+.aim-replay-reason {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--poor);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+/* A disabled Replay button is not a tab stop, so the reason wraps in full (DESIGN.md §7). */
+.aim-replay:focus-within .aim-replay-reason,
+.aim-replay:not(:has(button:not(:disabled))) .aim-replay-reason {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+.aim-replay-cases {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.aim-replay-cases li {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--tx1);
+  overflow-wrap: anywhere;
+}
+.aim-replay-id { font-family: var(--mono); color: var(--tx0); }
+.aim-replay-more {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tx1);
+  background: var(--bg3);
+  border: 0;
+  border-radius: 999px;
+  height: 22px;
+  padding: 0 8px;
+  cursor: pointer;
+}
+.aim-replay-more:hover { color: var(--tx0); }

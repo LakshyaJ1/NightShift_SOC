@@ -1,0 +1,513 @@
+"""Case metrics — versioned contract surface (``/api/v1/cases/metrics``).
+
+Reporting numbers about cases (MTTR, MTTD, breach counts, breakdowns). Six are
+frozen; one is marked beta via ``openapi_extra`` and is excluded from the
+contract snapshot — its shape may change while the feature matures. Beta
+still ships and returns data; it is a "do not rely on this yet" label, not a
+hidden route.
+
+Frozen: by-priority, by-status, breached, mttr, mttd, summary.
+Beta:   analyst-performance.
+"""
+
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter
+from pydantic import BaseModel, Field
+from sqlalchemy import Float, and_
+from sqlalchemy import case as sql_case
+from sqlalchemy import cast, func, literal_column, select, true
+from sqlalchemy.sql.elements import ColumnElement
+
+from core.auth.permissions import case_read_clause, permission_gate
+from core.cases.case_sla_service import CaseSLAService
+from core.cases.case_status import CLOSED
+from core.cases.close_time import closed_at as _closed_at
+from core.routing import Auth, RouterMeta, UnitOfWorkSession
+from core.storage.case_repository import CaseRepository
+from core.storage.models import Case, CaseClosureInfo
+
+router = APIRouter()
+router.dependencies.append(permission_gate("cases.read"))
+
+ROUTER_META = RouterMeta(
+    prefix="/api/v1/cases/metrics",
+    tags=["case-metrics"],
+    auth=Auth.REQUIRED,
+    legacy_prefixes=("/api/cases/metrics",),
+)
+
+# Routes marked with this are in the versioned tree but NOT part of the frozen
+# contract: composite rollups whose shape will change as reporting matures. The
+# /api/v1/** contract snapshot excludes any operation carrying x-vigil-beta.
+_BETA = {"openapi_extra": {"x-vigil-beta": True}}
+
+# --- Derived timings ---------------------------------------------------------
+# MTTR, MTTD and per-analyst resolution time are computed in SQL from columns
+# every case path writes, not read from ``case_metrics``: nothing populates that
+# table in normal operation (#1435), so reading it reported 0 for every
+# deployment.
+
+# A first-activity timestamp is only cast when it looks like an ISO-8601 date
+# and time and Postgres accepts it as a ``timestamp`` (``pg_input_is_valid``,
+# PG16+, which every shipped Postgres is), so one malformed entry -- "Feb 30",
+# trailing junk -- cannot fail the whole aggregate. Writers store naive UTC,
+# some with a trailing "Z"; a cast to ``timestamp`` ignores the zone suffix,
+# which is what lines them up with the naive ``created_at``.
+_ISO_DATETIME = (
+    r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[T ]([01]\d|2[0-3]):[0-5]\d"
+)
+
+
+def _first_activity_at() -> ColumnElement:
+    """The earliest timestamp in ``cases.activities``, or NULL if none."""
+    activities = sql_case(
+        (func.jsonb_typeof(Case.activities) == "array", Case.activities),
+        else_=literal_column("'[]'::jsonb"),
+    )
+    entry = func.jsonb_array_elements(activities).table_valued("value")
+    stamp = entry.c.value.op("->>")("timestamp")
+    return (
+        select(func.min(cast(stamp, Case.created_at.type)))
+        .select_from(entry)
+        .where(
+            stamp.op("~")(_ISO_DATETIME),
+            func.pg_input_is_valid(stamp, "timestamp"),
+        )
+        .scalar_subquery()
+    )
+
+
+def _seconds_since_created(moment: ColumnElement) -> ColumnElement:
+    return cast(func.extract("epoch", moment - Case.created_at), Float)
+
+
+def _created_window(
+    start_date: Optional[datetime], end_date: Optional[datetime]
+) -> List[ColumnElement]:
+    """The window, over the cases the reader may read (#4356): every metric here
+    filters through this, and says how many restricted cases it left out."""
+    filters: List[ColumnElement] = [true(), case_read_clause()]
+    if start_date:
+        filters.append(Case.created_at >= start_date)
+    if end_date:
+        filters.append(Case.created_at <= end_date)
+    return filters
+
+
+def _hidden(session) -> int:
+    # Never windowed or filtered, as the Cases queue's count is not.
+    return CaseRepository(session).hidden_count()
+
+
+def _mean(sums: Dict[Any, List[float]], key: Any) -> Optional[float]:
+    total, count = sums.get(key, (0.0, 0))
+    return total / count if count else None
+
+
+def _add(sums: Dict[Any, List[float]], key: Any, total: Any, count: int) -> None:
+    pair = sums.setdefault(key, [0.0, 0])
+    pair[0] += total or 0.0
+    pair[1] += count
+
+
+# --- Frozen response models -------------------------------------------------
+# These six reads are the frozen contract, so their response shapes are pinned
+# by the snapshot. Inner value types are kept permissive where the underlying
+# service returns open maps; the envelope keys are the promise.
+
+
+class MttrResponse(BaseModel):
+    average_mttr_seconds: Optional[float] = None
+    average_mttr_hours: Optional[float] = None
+    mttr_by_priority: Dict[str, Optional[float]] = Field(default_factory=dict)
+    trend_data: List[Dict[str, Any]] = Field(default_factory=list)
+    total_cases: int
+    # Restricted cases the caller may not read, not counted above (#4356).
+    restricted_not_counted: int = 0
+
+
+class MttdResponse(BaseModel):
+    average_mttd_seconds: Optional[float] = None
+    average_mttd_hours: Optional[float] = None
+    mttd_by_priority: Dict[str, Optional[float]] = Field(default_factory=dict)
+    total_cases: int
+    # Restricted cases the caller may not read, not counted above (#4356).
+    restricted_not_counted: int = 0
+
+
+class CaseMetricsSummaryResponse(BaseModel):
+    total_cases: int
+    open_cases: int
+    resolved_cases: int
+    critical_cases: int
+    status_breakdown: Dict[str, int] = Field(default_factory=dict)
+    priority_breakdown: Dict[str, int] = Field(default_factory=dict)
+    # Restricted cases the caller may not read, not counted above (#4356).
+    restricted_not_counted: int = 0
+
+
+class BreachedCasesResponse(BaseModel):
+    breached_cases: List[Dict[str, Any]] = Field(default_factory=list)
+    # Restricted cases the caller may not read, not counted above (#4356).
+    restricted_not_counted: int = 0
+
+
+class PriorityBreakdownRow(BaseModel):
+    priority: str
+    count: int
+    closed_count: int
+
+
+class StatusBreakdownRow(BaseModel):
+    status: str
+    count: int
+
+
+class ByPriorityResponse(BaseModel):
+    priority_breakdown: List[PriorityBreakdownRow] = Field(default_factory=list)
+    # Restricted cases the caller may not read, not counted above (#4356).
+    restricted_not_counted: int = 0
+
+
+class ByStatusResponse(BaseModel):
+    status_breakdown: List[StatusBreakdownRow] = Field(default_factory=list)
+    # Restricted cases the caller may not read, not counted above (#4356).
+    restricted_not_counted: int = 0
+
+
+@router.get("/mttr", response_model=MttrResponse)
+def get_mttr(
+    session: UnitOfWorkSession,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    priority: Optional[str] = None,
+):
+    """
+    Get Mean Time To Resolve metrics.
+
+    Args:
+        start_date: Start date filter
+        end_date: End date filter
+        priority: Filter by priority
+
+    Returns:
+        MTTR metrics by priority and trend data
+    """
+    resolve = _seconds_since_created(_closed_at())
+    respond = _seconds_since_created(_first_activity_at())
+    day = func.to_char(Case.created_at, "YYYY-MM-DD")
+
+    filters = _created_window(start_date, end_date)
+    filters.append(Case.status == CLOSED)
+    if priority:
+        filters.append(Case.priority == priority)
+
+    # One grouped query. The overall, per-priority and per-day means are folded
+    # from its sums and counts, so the query count does not grow with cases.
+    rows = (
+        session.query(
+            Case.priority,
+            day,
+            func.count(),
+            func.sum(resolve),
+            func.count(resolve),
+            func.sum(respond),
+            func.count(respond),
+        )
+        .outerjoin(CaseClosureInfo, CaseClosureInfo.case_id == Case.case_id)
+        .filter(and_(*filters))
+        .group_by(Case.priority, day)
+        .all()
+    )
+
+    total_cases = 0
+    overall: Dict[Any, List[float]] = {}
+    by_priority: Dict[Any, List[float]] = {}
+    by_day_mttr: Dict[Any, List[float]] = {}
+    by_day_mttd: Dict[Any, List[float]] = {}
+    for pri, date_key, count, r_sum, r_count, d_sum, d_count in rows:
+        total_cases += count
+        if not r_count:
+            continue
+        _add(overall, None, r_sum, r_count)
+        _add(by_priority, pri, r_sum, r_count)
+        _add(by_day_mttr, date_key, r_sum, r_count)
+        _add(by_day_mttd, date_key, d_sum, d_count)
+
+    trend_data = []
+    for date_key in sorted(by_day_mttr):
+        day_mttr = _mean(by_day_mttr, date_key)
+        day_mttd = _mean(by_day_mttd, date_key)
+        trend_data.append(
+            {
+                "date": date_key,
+                "mttd": day_mttd / 3600 if day_mttd is not None else 0,
+                "mttr": day_mttr / 3600 if day_mttr is not None else 0,
+            }
+        )
+
+    # Null, not 0, when no case in the window has a measured value: the
+    # response model allows it, and 0 reads as "resolved instantly".
+    avg_mttr = _mean(overall, None)
+    return {
+        "average_mttr_seconds": avg_mttr,
+        "average_mttr_hours": avg_mttr / 3600 if avg_mttr is not None else None,
+        "mttr_by_priority": {
+            pri: total / count / 3600 for pri, (total, count) in by_priority.items()
+        },
+        "trend_data": trend_data,
+        "total_cases": total_cases,
+        "restricted_not_counted": _hidden(session),
+    }
+
+
+@router.get("/breached", response_model=BreachedCasesResponse)
+def get_breached_cases(session: UnitOfWorkSession):
+    """
+    Get all cases with SLA breaches.
+
+    Returns:
+        List of breached cases
+    """
+    sla_service = CaseSLAService()
+    breached = sla_service.get_breached_cases(session)
+    return {"breached_cases": breached, "restricted_not_counted": _hidden(session)}
+
+
+@router.get("/summary", response_model=CaseMetricsSummaryResponse)
+def get_summary(
+    session: UnitOfWorkSession,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+):
+    """
+    Get summary metrics for cases.
+
+    Args:
+        start_date: Start date filter
+        end_date: End date filter
+
+    Returns:
+        Case totals; open means any status other than ``closed``, and
+        ``critical_cases`` counts open critical cases only.
+    """
+    rows = (
+        session.query(Case.status, Case.priority, func.count())
+        .filter(and_(*_created_window(start_date, end_date)))
+        .group_by(Case.status, Case.priority)
+        .all()
+    )
+
+    status_breakdown: Dict[str, int] = {}
+    priority_breakdown: Dict[str, int] = {}
+    open_cases = critical_cases = 0
+    for status, priority, count in rows:
+        status_breakdown[status] = status_breakdown.get(status, 0) + count
+        priority_breakdown[priority] = priority_breakdown.get(priority, 0) + count
+        if status != CLOSED:
+            open_cases += count
+            if priority == "critical":
+                critical_cases += count
+
+    total_cases = sum(status_breakdown.values())
+    return {
+        "total_cases": total_cases,
+        "open_cases": open_cases,
+        "resolved_cases": total_cases - open_cases,
+        "critical_cases": critical_cases,
+        "status_breakdown": status_breakdown,
+        "priority_breakdown": priority_breakdown,
+        "restricted_not_counted": _hidden(session),
+    }
+
+
+@router.get("/mttd", response_model=MttdResponse)
+def get_mttd(
+    session: UnitOfWorkSession,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    priority: Optional[str] = None,
+):
+    """
+    Get Mean Time To Detect metrics.
+
+    Args:
+        start_date: Start date filter
+        end_date: End date filter
+        priority: Filter by priority
+
+    Returns:
+        MTTD metrics by priority
+    """
+    respond = _seconds_since_created(_first_activity_at())
+
+    filters = _created_window(start_date, end_date)
+    if priority:
+        filters.append(Case.priority == priority)
+
+    rows = (
+        session.query(
+            Case.priority, func.count(), func.sum(respond), func.count(respond)
+        )
+        .filter(and_(*filters))
+        .group_by(Case.priority)
+        .all()
+    )
+
+    total_cases = 0
+    overall: Dict[Any, List[float]] = {}
+    by_priority: Dict[Any, List[float]] = {}
+    for pri, count, d_sum, d_count in rows:
+        total_cases += count
+        if d_count:
+            _add(overall, None, d_sum, d_count)
+            _add(by_priority, pri, d_sum, d_count)
+
+    avg_mttd = _mean(overall, None)
+    return {
+        "average_mttd_seconds": avg_mttd,
+        "average_mttd_hours": avg_mttd / 3600 if avg_mttd is not None else None,
+        "mttd_by_priority": {
+            pri: total / count / 3600 for pri, (total, count) in by_priority.items()
+        },
+        "total_cases": total_cases,
+        "restricted_not_counted": _hidden(session),
+    }
+
+
+@router.get("/by-priority", response_model=ByPriorityResponse)
+def get_by_priority(
+    session: UnitOfWorkSession,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+):
+    """
+    Get case counts by priority.
+
+    Args:
+        start_date: Start date filter
+        end_date: End date filter
+
+    Returns:
+        Case counts broken down by priority
+    """
+
+    # One grouped query: count rows per priority in SQL rather than loading
+    # every case (and its selectin findings) just to tally them.
+    priority = func.coalesce(func.nullif(Case.priority, ""), "unknown")
+    rows = (
+        session.query(
+            priority,
+            func.count(),
+            func.count(sql_case((Case.status == CLOSED, 1))),
+        )
+        .filter(and_(*_created_window(start_date, end_date)))
+        .group_by(priority)
+        .order_by(priority)
+        .all()
+    )
+
+    # Sort by priority order
+    priority_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "unknown": 4}
+    priority_breakdown = sorted(
+        (
+            {"priority": name, "count": count, "closed_count": closed}
+            for name, count, closed in rows
+        ),
+        key=lambda x: priority_order.get(x["priority"], 99),
+    )
+
+    return {
+        "priority_breakdown": priority_breakdown,
+        "restricted_not_counted": _hidden(session),
+    }
+
+
+@router.get("/by-status", response_model=ByStatusResponse)
+def get_by_status(
+    session: UnitOfWorkSession,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+):
+    """
+    Get case counts by status.
+
+    Args:
+        start_date: Start date filter
+        end_date: End date filter
+
+    Returns:
+        Case counts broken down by status
+    """
+
+    status = func.coalesce(func.nullif(Case.status, ""), "unknown")
+    rows = (
+        session.query(status, func.count())
+        .filter(and_(*_created_window(start_date, end_date)))
+        .group_by(status)
+        .order_by(status)
+        .all()
+    )
+
+    status_breakdown = [{"status": name, "count": count} for name, count in rows]
+
+    return {
+        "status_breakdown": status_breakdown,
+        "restricted_not_counted": _hidden(session),
+    }
+
+
+@router.get("/analyst-performance", **_BETA)
+def get_all_analyst_performance(
+    session: UnitOfWorkSession,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+):
+    """
+    Get performance metrics for all analysts.
+
+    Args:
+        start_date: Start date filter
+        end_date: End date filter
+
+    Returns:
+        Performance metrics for all analysts
+    """
+    analyst = func.coalesce(func.nullif(Case.assignee, ""), "unassigned")
+    is_closed = Case.status == CLOSED
+    resolve = sql_case((is_closed, _seconds_since_created(_closed_at())))
+
+    rows = (
+        session.query(
+            analyst,
+            func.count(),
+            func.count(sql_case((is_closed, 1))),
+            func.avg(resolve),
+        )
+        .outerjoin(CaseClosureInfo, CaseClosureInfo.case_id == Case.case_id)
+        .filter(and_(*_created_window(start_date, end_date)))
+        .group_by(analyst)
+        .order_by(func.count().desc(), analyst)
+        .all()
+    )
+
+    # avg_resolution_time stays 0 rather than null for an analyst with nothing
+    # resolved: this beta route has no response model and the console types the
+    # field as a number.
+    analyst_performance = [
+        {
+            "analyst_id": name,
+            "analyst_name": name,
+            "cases_assigned": assigned,
+            "cases_resolved": resolved,
+            "avg_resolution_time": avg / 3600 if avg is not None else 0,
+        }
+        for name, assigned, resolved, avg in rows
+    ]
+
+    return {
+        "analyst_performance": analyst_performance,
+        "restricted_not_counted": _hidden(session),
+    }

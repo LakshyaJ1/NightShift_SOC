@@ -1,0 +1,991 @@
+"""Workflows API endpoints for SOC workflow management and execution."""
+
+import logging
+import re
+from contextlib import suppress
+from typing import Annotated, Any, Dict, List, Optional, Tuple
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    UploadFile,
+)
+from pydantic import BaseModel, Field, field_validator
+
+from core.agents.projections import read_call, read_projection, read_replay, read_verify
+from core.agents.run_limits import (
+    MAX_COST_USD,
+    MAX_ITERATIONS,
+    OverrideRefused,
+    check_wall_minutes,
+)
+from core.auth import tool_principal
+from core.auth.current_user import get_current_user
+from core.auth.permissions import permission_gate
+from core.deps import (
+    provide_approvals,
+    provide_custom_workflows,
+    provide_mcp_registry,
+    provide_workflow_ai,
+    provide_workflow_runs,
+    provide_workflows,
+)
+from core.documents.condense import condense
+from core.documents.extract import MAX_DOCUMENT_CHARS, DocumentRefused, extract_upload
+from core.memory.source_tier import (
+    InvestigationKind,
+    SourceTier,
+    resolve_source_tier,
+)
+from core.response.approval_service import AlreadyDecided, ApprovalService
+from core.routing import Auth, RouterMeta
+from core.storage.models import User
+from core.workflows import catalog, hunt_preflight
+from core.workflows.custom_workflow_service import CustomWorkflowService
+from core.workflows.enablement import set_workflow_enabled
+from core.workflows.handoff_cases import stamp_handoff_cases
+from core.workflows.start_case import StartRefused, start_on_case
+from core.workflows.workflow_ai_generator import WorkflowAIGenerator
+from core.workflows.workflow_run_service import (
+    IN_FLIGHT_STATUSES,
+    WorkflowRunService,
+)
+from core.workflows.workflows_service import (
+    AGENT_RUN_PREFIX,
+    AGENT_TRY_PREFIX,
+    WorkflowsService,
+)
+
+router = APIRouter()
+
+_DECIDE = [permission_gate("ai_decisions.approve")]
+# Enabling or saving a workflow changes what every run can do.
+_SETTINGS_WRITE = [permission_gate("automation.write")]
+_CHAT = [permission_gate("ai_chat.use")]
+router.dependencies.append(permission_gate("automation.read"))
+
+ROUTER_META = RouterMeta(
+    prefix="/api",
+    tags=["workflows"],
+    auth=Auth.REQUIRED,
+)
+logger = logging.getLogger(__name__)
+
+# What gives a run something to work on. A turn count or a cost ceiling says how far
+# to go and never where, so neither is a target.
+TARGET_PARAMS = frozenset({"finding_id", "case_id", "context", "hypothesis"})
+
+# Rewrites in flight. One press is a whole model call over a run's record, and the two
+# an impatient operator makes race to append to the same ledger. Per process, which is
+# what a second worker behind a load balancer would slip past -- it bounds the common
+# case (one person, one console) without a lock nobody else here takes.
+_narrating: set[str] = set()
+
+
+# -----------------------------------------------------------------------------
+# Pydantic schemas
+# -----------------------------------------------------------------------------
+
+
+class WorkflowExecuteRequest(BaseModel):
+    """Request to execute a workflow."""
+
+    finding_id: Optional[str] = None
+    case_id: Optional[str] = None
+    context: Optional[str] = None
+    hypothesis: Optional[str] = None
+    # What each stated claim is about, keyed by the claim itself. Nothing here is
+    # inferred: `host`, `user` and `process` have no shape a reader could find in a
+    # sentence, so a subject is declared or a Verdict is recalled by nobody.
+    hypothesis_subjects: Optional[Dict[str, List[str]]] = None
+    # Turns, not model calls. Bounded so a typo cannot enqueue an hour of spend.
+    iterations: Optional[int] = Field(default=None, ge=1, le=MAX_ITERATIONS)
+    # What the caller will spend on this question, which is not a property of the
+    # definition. Bounded because a mistyped ceiling is money.
+    max_cost_usd: Optional[float] = Field(default=None, gt=0, le=MAX_COST_USD)
+    # Working time, in whole minutes. Waits on a person do not count. Bounded by
+    # the same wall ceiling as overrides.budgets.max_wall_ms.
+    max_wall_minutes: Optional[int] = None
+
+    @field_validator("max_wall_minutes", mode="before")
+    @classmethod
+    def _wall_minutes(cls, value: Any) -> Optional[int]:
+        if value is None:
+            return None
+        try:
+            return check_wall_minutes(value)
+        except OverrideRefused as exc:
+            raise ValueError(str(exc)) from None
+
+    # Whether the hunt stops and asks before it spends. The policy defaults to auto,
+    # so a headless run advances with nobody at a terminal.
+    approve_hypotheses: Optional[bool] = None
+    # Text a person attached, read by the run as material and never as the brief.
+    # Longer text is condensed by POST /workflows/threat-hunt/document first. It
+    # is no target: a hunt still needs a hypothesis.
+    document: Optional[str] = Field(default=None, max_length=MAX_DOCUMENT_CHARS)
+    # Run on a restricted case: the named one, which must be restricted, or a new
+    # one restricted to the starter -- never the open case holding the finding.
+    restricted: Optional[bool] = None
+    # A zone the applied site revision declares (#5212): the hunt's scope is its
+    # selectors. Resolved by execute_workflow, which refuses one not declared.
+    zone: Optional[str] = Field(default=None, max_length=200)
+
+
+class HuntCoverageRequest(BaseModel):
+    """A threat report and/or what was already extracted from it (#903)."""
+
+    report: Optional[str] = None
+    entity_keys: List[str] = Field(default_factory=list)
+    techniques: List[str] = Field(default_factory=list)
+
+
+class WorkflowPhaseSchema(BaseModel):
+    phase_id: Optional[str] = None
+    order: Optional[int] = None
+    agent_id: str
+    name: str
+    purpose: Optional[str] = ""
+    steps: List[str] = Field(default_factory=list)
+    expected_output: Optional[str] = ""
+    approval_required: bool = False
+
+
+class CustomWorkflowCreate(BaseModel):
+    name: str
+    description: str
+    use_case: Optional[str] = ""
+    trigger_examples: List[str] = Field(default_factory=list)
+    phases: List[WorkflowPhaseSchema] = Field(default_factory=list)
+
+
+class CustomWorkflowUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    use_case: Optional[str] = None
+    trigger_examples: Optional[List[str]] = None
+    phases: Optional[List[WorkflowPhaseSchema]] = None
+    is_active: Optional[bool] = None
+
+
+class WorkflowGenerateRequest(BaseModel):
+    description: str
+
+
+class WorkflowRunCancelRequest(BaseModel):
+    """Payload when cancelling a paused / running run from the UI."""
+
+    reason: str
+
+
+# -----------------------------------------------------------------------------
+# Read-only discovery endpoints (existing + extended)
+# -----------------------------------------------------------------------------
+
+
+@router.get("/workflows")
+async def list_workflows(service: WorkflowsService = Depends(provide_workflows)):
+    """List all available workflows."""
+    return catalog.listing(service)
+
+
+class WorkflowEnabledRequest(BaseModel):
+    enabled: bool
+
+
+@router.put("/workflows/{workflow_id}/enabled", dependencies=_SETTINGS_WRITE)
+async def set_enabled(
+    workflow_id: str,
+    body: WorkflowEnabledRequest,
+    service: WorkflowsService = Depends(provide_workflows),
+    current_user: User = Depends(get_current_user),
+):
+    """Turn a workflow (built-in or custom) on or off. Setting the current state is a no-op."""
+    # One agent alone is switched with the agent, not here
+    if (
+        workflow_id.startswith((AGENT_RUN_PREFIX, AGENT_TRY_PREFIX))
+        or service.get_workflow(workflow_id) is None
+    ):
+        raise HTTPException(
+            status_code=404, detail=f"Workflow not found: {workflow_id}"
+        )
+    try:
+        saved = set_workflow_enabled(
+            workflow_id, body.enabled, str(current_user.user_id)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not saved:
+        raise HTTPException(status_code=500, detail="Could not save workflow setting")
+    return {"id": workflow_id, "enabled": body.enabled}
+
+
+class InsiderLeadsBody(BaseModel):
+    sources: List[str] = Field(default_factory=list, max_length=200)
+    rule_names: List[str] = Field(default_factory=list, max_length=200)
+    readers: List[str] = Field(default_factory=list, max_length=200)
+    teams: List[str] = Field(default_factory=list, max_length=200)
+
+
+@router.get("/workflows/threat-hunt/insider-leads")
+async def get_insider_leads():
+    """Which findings are insider leads and who reads the cases they open:
+    ``{sources, rule_names, readers, teams}``. With no source or rule name,
+    automatic start is off."""
+    from core.workflows.insider_lead import leads
+
+    return leads()
+
+
+@router.put("/workflows/threat-hunt/insider-leads", dependencies=_SETTINGS_WRITE)
+async def set_insider_leads(
+    body: InsiderLeadsBody, current_user: User = Depends(get_current_user)
+):
+    """Replace the lead list. Adding anything is a person's own act, not a token's;
+    a list left on needs a reader or team, each checked as for a restricted case."""
+    from core.cases.case_readers import ReadersRefused, http_restricter
+    from core.storage.unit_of_work import unit_of_work
+    from core.workflows.insider_lead import LeadRefused, save_leads
+
+    try:
+        with unit_of_work() as session:
+            return save_leads(
+                session,
+                http_restricter(session, current_user),
+                str(current_user.user_id),
+                body.sources,
+                body.rule_names,
+                body.readers,
+                body.teams,
+            )
+    except ReadersRefused as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+    except LeadRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.detail) from None
+
+
+# -----------------------------------------------------------------------------
+# Custom workflow CRUD (database-backed)
+# -----------------------------------------------------------------------------
+
+
+@router.post("/workflows/custom", status_code=201, dependencies=_SETTINGS_WRITE)
+async def create_custom_workflow(
+    payload: CustomWorkflowCreate,
+    service: CustomWorkflowService = Depends(provide_custom_workflows),
+    current_user: User = Depends(get_current_user),
+):
+    """Create a new custom workflow."""
+    try:
+        created = service.create(
+            payload.model_dump(),
+            created_by=current_user.username,
+            changed_by=str(current_user.user_id),
+        )
+        return created
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.put("/workflows/custom/{workflow_id}", dependencies=_SETTINGS_WRITE)
+async def update_custom_workflow(
+    workflow_id: str,
+    payload: CustomWorkflowUpdate,
+    service: CustomWorkflowService = Depends(provide_custom_workflows),
+    current_user: User = Depends(get_current_user),
+):
+    """Update an existing custom workflow. Increments version only when its definition changes."""
+    try:
+        updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+        updated = service.update(
+            workflow_id, updates, changed_by=str(current_user.user_id)
+        )
+        if not updated:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Custom workflow not found: {workflow_id}",
+            )
+        return updated
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/workflows/custom/{workflow_id}", dependencies=_SETTINGS_WRITE)
+async def delete_custom_workflow(
+    workflow_id: str,
+    service: CustomWorkflowService = Depends(provide_custom_workflows),
+    current_user: User = Depends(get_current_user),
+):
+    """Soft-delete a custom workflow (sets is_active=False)."""
+    ok = service.delete(workflow_id, changed_by=str(current_user.user_id))
+    if not ok:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Custom workflow not found: {workflow_id}",
+        )
+    return {"success": True, "workflow_id": workflow_id}
+
+
+# -----------------------------------------------------------------------------
+# AI-assisted generation
+# -----------------------------------------------------------------------------
+
+
+@router.post(
+    "/workflows/generate",
+    dependencies=[permission_gate("automation.write")],
+)
+async def generate_workflow(
+    payload: WorkflowGenerateRequest,
+    generator: WorkflowAIGenerator = Depends(provide_workflow_ai),
+):
+    """
+    Generate a draft custom workflow from a natural-language description.
+
+    Does NOT save. Frontend can tweak the draft and POST to /workflows/custom.
+    """
+    result = await generator.generate(payload.description)
+    if not result.get("success"):
+        raise HTTPException(
+            status_code=502,
+            detail=result.get("error") or "Workflow generation failed",
+        )
+    return {"draft": result["draft"]}
+
+
+# -----------------------------------------------------------------------------
+# Hunt coverage (#903)
+# -----------------------------------------------------------------------------
+
+
+@router.post("/workflows/threat-hunt/coverage", dependencies=_CHAT)
+async def check_hunt_coverage(payload: HuntCoverageRequest):
+    """Say whether a threat report is already hunted: ``running``, ``concluded``
+    or ``uncovered``. Read-only -- the caller decides whether to POST the
+    returned ``proposal`` to ``/workflows/threat-hunt/execute``.
+
+    The same function as the ``check_hunt_coverage`` agent tool, imported here
+    so the router does not pull a database session factory in at import.
+    """
+    from core.memory.hunt_coverage import check_coverage, with_claim
+
+    try:
+        result = check_coverage(
+            report=payload.report,
+            entity_keys=payload.entity_keys,
+            techniques=payload.techniques,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    # The proposal speaks the report's own claim; the agent tool keeps the template.
+    return await with_claim(result, payload.report) if payload.report else result
+
+
+@router.post(
+    "/workflows/threat-hunt/document",
+    dependencies=[permission_gate("ai_chat.use")],
+)
+async def read_hunt_document(file: UploadFile = File(...)):
+    """Read an attached document for a hunt. Stateless: nothing is stored here, and
+    the text is what the caller sends as ``document`` on execute.
+
+    Over the document cap the text is condensed on the summarization model, and
+    its first line says so.
+    """
+    try:
+        extracted = await extract_upload(file)
+        text = extracted.text.strip()
+        condensed = len(text) > MAX_DOCUMENT_CHARS
+        if condensed:
+            text = await condense(text, extracted.pages)
+    except DocumentRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.reason) from None
+    return {"text": text, "pages": extracted.pages, "condensed": condensed}
+
+
+@router.get("/workflows/threat-hunt/feed-proposals")
+async def propose_feed_hunts(limit: int = 200):
+    """Recent feed indicators nobody has hunted, each with a ``proposal`` body
+    for ``/workflows/threat-hunt/execute`` (#905). Read-only, like the
+    coverage route above and the ``propose_feed_hunts`` agent tool.
+    """
+    from core.threat_intel.threat_feed_service import (
+        propose_hunts_from_recent_indicators,
+    )
+
+    return propose_hunts_from_recent_indicators(limit=limit)
+
+
+@router.get("/workflows/threat-hunt/lead-proposal", dependencies=_CHAT)
+async def propose_lead_hunt(finding_id: str):
+    """An execute body hunting the data movement of each account a finding
+    names, on a restricted case. Read-only; 404 for an unknown finding, 400 for
+    one that names no account."""
+    from core.workflows.insider_lead import LeadRefused, lead_proposal
+
+    try:
+        return lead_proposal(finding_id)
+    except LeadRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.detail) from None
+
+
+# -----------------------------------------------------------------------------
+# Parameterized discovery/execution routes
+# -----------------------------------------------------------------------------
+
+
+@router.get("/workflows/{workflow_id}")
+async def get_workflow(
+    workflow_id: str,
+    service: WorkflowsService = Depends(provide_workflows),
+):
+    """Get one workflow."""
+    workflow = catalog.detail(service, workflow_id)
+    if workflow is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Workflow not found: {workflow_id}",
+        )
+    return workflow
+
+
+# Console wiring for the start-a-hunt modal, deliberately unversioned: it is a
+# modal-only shape, and the frozen run surface is /api/v1/agent-runs.
+@router.get("/workflows/{workflow_id}/preflight")
+async def get_workflow_preflight(
+    workflow_id: str,
+    service: WorkflowsService = Depends(provide_workflows),
+    registry=Depends(provide_mcp_registry),
+):
+    """What a run of this workflow is before it runs, for every kind.
+
+    ``{roles, model, skills, permissions, budgets, checkpoints}`` with a note
+    beside any that is empty, plus ``{capabilities, pricing}`` for a hunt-kind
+    workflow; 404 for an unknown id.
+    """
+    result = hunt_preflight.preflight(service, registry, workflow_id)
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Workflow not found: {workflow_id}",
+        )
+    return result
+
+
+@router.post(
+    "/workflows/{workflow_id}/execute",
+    dependencies=[permission_gate("ai_chat.use")],
+)
+async def execute_workflow(
+    workflow_id: str,
+    request: WorkflowExecuteRequest,
+    http_request: Request,
+    service: WorkflowsService = Depends(provide_workflows),
+    user: User = Depends(get_current_user),
+):
+    """
+    Execute a workflow (custom or file-based).
+
+    Builds a composite prompt from the workflow definition and agent
+    methodologies, then executes it via ClaudeService.run_agent_task().
+    """
+    # A try is started only by POST /api/agents/custom/try.
+    if workflow_id.startswith(AGENT_TRY_PREFIX) or not service.get_workflow(
+        workflow_id
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Workflow not found: {workflow_id}",
+        )
+
+    parameters = {k: v for k, v in request.model_dump().items() if v is not None}
+    # Not a run parameter: execute_workflow resolves it and journals the zone itself.
+    zone = parameters.pop("zone", None)
+
+    if not TARGET_PARAMS & parameters.keys():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "At least one parameter required: finding_id, case_id, "
+                "context, or hypothesis"
+            ),
+        )
+
+    # Every run starts on a case, so a run that stops at a limit has one to answer on.
+    async def execute(params: Dict[str, Any]) -> Dict[str, Any]:
+        # The row names the person. Daemon and handoff starts call the service
+        # directly and pass their own marker; this door always has a session.
+        return await service.execute_workflow(
+            workflow_id,
+            params,
+            triggered_by=user.username,
+            principal=tool_principal.mint(
+                user.username,
+                person_id=getattr(user, "principal_id", None)
+                or getattr(user, "user_id", None),
+                origin="person",
+                ttl=tool_principal.RUN_TTL,
+                sid=tool_principal.sid_of(http_request),
+            ),
+            zone=zone,
+        )
+
+    def restricter(session: Any) -> Any:
+        from core.cases.case_readers import http_restricter
+
+        return http_restricter(session, user)
+
+    try:
+        result = await start_on_case(workflow_id, parameters, restricter, execute)
+    except StartRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.detail) from None
+    if not result.get("success"):
+        error = result.get("error", "Unknown error during workflow execution")
+        if result.get("disabled"):
+            status = 409
+        elif result.get("refused"):
+            status = 422
+        else:
+            status = 500
+        raise HTTPException(status_code=status, detail=error)
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Run history (#127)
+# ---------------------------------------------------------------------------
+
+
+# Weakest first: a row resting on several systems is graded by the least of them.
+_TIER_ORDER = (SourceTier.NOT_EVIDENCE, SourceTier.FEED, SourceTier.TELEMETRY)
+
+
+def _finding_sources(finding_ids: List[str]) -> Dict[str, str]:
+    """The ``data_source`` of each finding asked for that has one.
+
+    Fail-open: a read that cannot be served names no system, and the row keeps
+    the domain it was recorded under.
+    """
+    if not finding_ids:
+        return {}
+    try:
+        from sqlalchemy import select
+
+        from core.storage.models.finding import Finding
+        from core.storage.unit_of_work import unit_of_work
+
+        with unit_of_work() as session:
+            rows = session.execute(
+                select(Finding.finding_id, Finding.data_source).where(
+                    Finding.finding_id.in_(finding_ids)
+                )
+            ).all()
+    except Exception:  # noqa: BLE001
+        logger.warning("could not read the sources of %d findings", len(finding_ids))
+        return {}
+    return {finding_id: source for finding_id, source in rows if source}
+
+
+# Vigil's own tools a hunt queries, by the part of Vigil that answers them. A row that
+# cites no alert and names no integration was read off the part of Vigil that answered
+# the call it names, or, naming none, every call it could rest on. Calls to several
+# parts, or to any other tool, leave the row's system unsaid rather than guessed (#2564).
+_VIGIL_TOOL_SYSTEMS = {
+    "search_findings": "vigil_alerts",
+    "get_finding": "vigil_alerts",
+    "recall_entity": "vigil_memory",
+    "lookup_indicators": "vigil_threat_intel",
+}
+
+# A model sometimes writes several alert ids into one: "dl-007;dl-001".
+_ID_SEPARATORS = re.compile(r"[\s,;|]+")
+
+
+def _cited_ids(item: Dict[str, Any]) -> List[str]:
+    ids = [one for one in item.get("finding_ids") or [] if isinstance(one, str)]
+    return [part for one in ids for part in _ID_SEPARATORS.split(one) if part]
+
+
+def _listed(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _turn(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) else None
+
+
+def _vigil_part(tools: List[str]) -> Optional[str]:
+    """The one part of Vigil that answered all these tools; none when it was not one."""
+    parts = {_VIGIL_TOOL_SYSTEMS.get(tool) for tool in tools}
+    return next(iter(parts)) if len(parts) == 1 else None
+
+
+def _vigil_reads(calls: Any) -> Tuple[Dict[str, str], Dict[int, Optional[str]]]:
+    """Each call's tool by ref, and the one part of Vigil each turn read, if one.
+
+    A row that names the calls it rests on is read by those; the turn is for a ledger
+    written before rows named them.
+    """
+    by_ref: Dict[str, str] = {}
+    by_turn: Dict[int, List[str]] = {}
+    for call in calls if isinstance(calls, list) else []:
+        if not isinstance(call, dict):
+            continue
+        tool = str(call.get("tool") or "")
+        if isinstance(call.get("ref"), str):
+            by_ref[call["ref"]] = tool
+        if isinstance(call.get("iteration"), int):
+            by_turn.setdefault(call["iteration"], []).append(tool)
+    return by_ref, {turn: _vigil_part(tools) for turn, tools in by_turn.items()}
+
+
+def _stamp_source_tiers(folded: Optional[Dict[str, Any]]) -> None:
+    """Label each hunt evidence row with where it came from and its Source Tier.
+
+    ``origins`` is the system its rows came from (#2287): the ``data_source`` of
+    the alerts it cites, or the integration that answered when it cites none, or
+    the part of Vigil that answered the call it names, or every call it could rest
+    on (#2458, #2564). The tier is that integration's; a row naming no integration is
+    graded by its domain. Display labels, as configured now and not stored: a
+    gap row names no source, so it gets neither.
+    """
+    rows = [
+        item
+        for item in (folded or {}).get("evidence") or []
+        if isinstance(item, dict) and not item.get("is_gap")
+    ]
+    cited = [_cited_ids(item) for item in rows]
+    sources = _finding_sources(sorted({one for ids in cited for one in ids}))
+    by_ref, by_turn = _vigil_reads((folded or {}).get("calls"))
+    for item, ids in zip(rows, cited):
+        origins = list(dict.fromkeys(sources[one] for one in ids if one in sources))
+        served = item.get("served_by")
+        if not origins and isinstance(served, str) and served:
+            origins = [served]
+        if not origins:
+            item["source_tier"] = resolve_source_tier(
+                str(item.get("source_system") or ""), InvestigationKind.HUNT
+            ).value
+            if item.get("provenance") != "worker":
+                continue
+            own = item.get("read_ref")
+            refs = (
+                [own]
+                if isinstance(own, str) and own
+                else [
+                    one
+                    for one in _listed(item.get("call_refs"))
+                    if isinstance(one, str)
+                ]
+            )
+            part = (
+                _vigil_part([by_ref.get(one, "") for one in refs])
+                if refs
+                else by_turn.get(_turn(item.get("iteration")))
+            )
+            if part:
+                item["origins"] = [part]
+            continue
+        item["origins"] = origins
+        tiers = [resolve_source_tier(one, InvestigationKind.CASE) for one in origins]
+        item["source_tier"] = min(tiers, key=_TIER_ORDER.index).value
+
+
+def _stamp_rated_status(
+    run_service: WorkflowRunService, rows: List[Dict[str, Any]]
+) -> None:
+    """Each row's status as rates read it: a rejected run is stored failed."""
+    rated = run_service.rated_statuses([row["run_id"] for row in rows])
+    for row in rows:
+        row["rated_status"] = rated.get(row["run_id"], row.get("status"))
+
+
+@router.get("/workflows/runs/{run_id}")
+async def get_workflow_run(
+    run_id: str,
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+    workflows: WorkflowsService = Depends(provide_workflows),
+    evidence_limit: Annotated[
+        Optional[int],
+        Query(ge=1, description="Hunt evidence rows to return, newest first."),
+    ] = None,
+):
+    """Fetch a single workflow run by id.
+
+    Includes the full ``result_summary`` plus the list of phase rows
+    (``workflow_run_phases``) written by the phased execution loop
+    (#128). For one-shot runs with no phase rows, ``phases`` is just
+    an empty list.
+    """
+    row = run_service.get_run(run_id, readable=True)
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    row["phases"] = run_service.list_phases(run_id)
+    _stamp_rated_status(run_service, [row])
+    folded = await read_projection(run_id, evidence_limit)
+    if catalog.is_hunt(workflows, row.get("workflow_id")):
+        _stamp_source_tiers(folded)
+        origin = (row.get("trigger_context") or {}).get("case_id")
+        stamp_handoff_cases(folded, run_id, str(origin) if origin else None)
+        row["hunt"] = folded
+    else:
+        row["projection"] = folded
+    return row
+
+
+@router.post("/workflows/runs/{run_id}/cancel", dependencies=_DECIDE)
+async def cancel_workflow_run(
+    run_id: str,
+    request: WorkflowRunCancelRequest,
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+    approval_service: ApprovalService = Depends(provide_approvals),
+    workflows: WorkflowsService = Depends(provide_workflows),
+    current_user: User = Depends(get_current_user),
+):
+    """Cancel a paused or running workflow run (#128).
+
+    Rejects any pending approval action on the run and finalises it
+    as ``cancelled`` with the supplied reason.
+    """
+    from core.response.approval_service import ActionNotFound, ActionStatus
+    from core.workflows.run_cancel import stop_run
+    from core.workflows.run_resume import resume_run
+
+    run = run_service.get_run(run_id, readable=True)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    if run.get("status") not in IN_FLIGHT_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Run {run_id} has already finished (status={run.get('status')})",
+        )
+
+    rejected_by = current_user.username
+    pending = approval_service.list_actions(
+        status=ActionStatus.PENDING, workflow_run_id=run_id
+    )
+    for action in pending:
+        # One also on a case the caller can't read stays for its readers.
+        with suppress(AlreadyDecided, ActionNotFound):
+            approval_service.reject_action(
+                action.action_id,
+                reason=request.reason,
+                rejected_by=rejected_by,
+                approved_by_principal_id=getattr(current_user, "principal_id", None)
+                or getattr(current_user, "user_id", None),
+            )
+
+    # A rejection ends the run, but the agent layer is what ends it: this hands
+    # the decision over and that side journals it and stops.
+    if run.get("status") == "paused" and pending:
+        return await resume_run(run_id, pending[0].action_id, rejected_by)
+
+    # Ask the run to stop, then make sure it does: the abort lets a hunt settle itself
+    # and write a report, and the escalation behind it covers a worker that cannot.
+    stopped = stop_run(run_id, request.reason, rejected_by)
+
+    run_service.finalize_run(
+        run_id,
+        status="cancelled",
+        error=f"Cancelled: {request.reason}",
+    )
+    return {
+        "success": True,
+        "status": "cancelled",
+        "run_id": run_id,
+        "rejection_reason": request.reason,
+        **stopped,
+    }
+
+
+@router.post("/workflows/runs/{run_id}/narrate", dependencies=_CHAT)
+async def narrate_workflow_run(
+    run_id: str,
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+):
+    """Write a fresh account of ``run_id`` from its ledger.
+
+    Answerable whichever state the run is in, a finished one included:
+    the write-up reads the record and appends to it, so it needs neither
+    the run's lease nor its loop.
+    """
+    from core.agents.projections import write_narrative
+
+    if not run_service.get_run(run_id, readable=True):
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    if run_id in _narrating:
+        raise HTTPException(
+            status_code=409,
+            detail="This run is already being written up. Reopen it when that finishes.",
+        )
+    _narrating.add(run_id)
+    try:
+        narrative = await write_narrative(run_id)
+    except Exception as exc:  # noqa: BLE001 — the operator is owed the reason
+        logger.error("could not write up run %s: %s", run_id, exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    finally:
+        _narrating.discard(run_id)
+
+    await _restate_summary(run_id, run_service)
+    return {"success": True, "narrative": narrative}
+
+
+@router.get("/workflows/runs/{run_id}/replay")
+async def replay_workflow_run(
+    run_id: str,
+    decision_id: Optional[str] = None,
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+):
+    """Rebuild what each decision of a hunt was shown and compare it to the record.
+
+    Not part of the polled run detail: this folds the whole ledger on the agent
+    side, so it is answered only when an operator asks. Serve decides what is
+    hunt-like; a run with nothing to replay is a 404 here too.
+    """
+    if not run_service.get_run(run_id, readable=True):
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    try:
+        report = await read_replay(run_id, decision_id)
+    except Exception as exc:  # noqa: BLE001 — the operator is owed the reason
+        logger.error("could not replay run %s: %s", run_id, exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    if report is None:
+        raise HTTPException(
+            status_code=404, detail=f"Nothing to replay for run: {run_id}"
+        )
+    return report
+
+
+@router.get("/workflows/runs/{run_id}/calls/{ref}")
+async def read_workflow_run_call(
+    run_id: str,
+    ref: str = Path(..., pattern=r"^r\d+$"),
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+):
+    """One call of a run, whole: the query it sent and the result it got back.
+
+    What a reader opens from the Checked tab, or from an evidence row's source,
+    to check a record against the query it came from.
+    """
+    if not run_service.get_run(run_id, readable=True):
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    try:
+        call = await read_call(run_id, ref)
+    except Exception as exc:  # noqa: BLE001 — logged; the reader gets a fixed message
+        logger.error("could not read call %s of run %s: %s", ref, run_id, exc)
+        raise HTTPException(
+            status_code=502, detail="Could not read the call from the agent layer"
+        ) from None
+    if call is None:
+        raise HTTPException(status_code=404, detail=f"No call {ref} in run {run_id}")
+    return call
+
+
+@router.get("/workflows/runs/{run_id}/verify")
+async def verify_workflow_run(
+    run_id: str,
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+):
+    """Walk the hash chain of ``run_id``. The agent layer hashes it.
+
+    Python forwards the result and does not re-check the chain.
+    """
+    if not run_service.get_run(run_id, readable=True):
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    try:
+        result = await read_verify(run_id)
+    except Exception as exc:  # noqa: BLE001 — the operator is owed the reason
+        logger.error("could not verify run %s: %s", run_id, exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    if result is None:
+        raise HTTPException(
+            status_code=404, detail=f"Nothing to verify for run: {run_id}"
+        )
+    return result
+
+
+# result_summary was rendered with the account this rewrite supersedes. The console
+# reads the projection and would show the new one either way, but the row is what an
+# export and the case note the run filed both read, so leaving it makes two accounts
+# of one hunt. Best effort: the account is written and journaled whatever happens here.
+async def _restate_summary(run_id: str, run_service: WorkflowRunService) -> None:
+    try:
+        projection = await read_projection(run_id) or {}
+        restated = projection.get("report_markdown")
+        if restated:
+            run_service.set_result_summary(run_id, restated)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("could not restate the stored summary of %s: %s", run_id, exc)
+
+
+@router.delete(
+    "/workflows/runs/{run_id}",
+    dependencies=[permission_gate("automation.write")],
+)
+async def delete_workflow_run(
+    run_id: str,
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+    current_user: User = Depends(get_current_user),
+):
+    """Remove a finished run from the listings.
+
+    A mark, not a drop: the row and the agent ledger behind it stay
+    readable by run_id, because that ledger is the only account of what
+    the agents did. A run still in flight is refused — cancel it first,
+    so nothing is hidden while a worker is still writing to it.
+    """
+    run = run_service.get_run(run_id, readable=True)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    if run.get("status") in IN_FLIGHT_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail="This run has not finished. Cancel it before removing it.",
+        )
+    if not run_service.delete_run(run_id, changed_by=str(current_user.user_id)):
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    return {"success": True, "run_id": run_id}
+
+
+@router.get("/workflows/{workflow_id}/runs")
+async def list_workflow_runs(
+    workflow_id: str,
+    status: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+    run_service: WorkflowRunService = Depends(provide_workflow_runs),
+):
+    """List past executions of ``workflow_id``, newest first.
+
+    Omits ``result_summary`` from each entry so the listing stays
+    light; use GET /workflows/runs/{run_id} for the full detail.
+    """
+    # Light-touch bounds so a buggy caller can't ask for 10k rows.
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+
+    hidden: List[int] = []
+    runs = run_service.list_runs(
+        workflow_id=workflow_id,
+        status=status,
+        limit=limit,
+        offset=offset,
+        readable=True,
+        hidden=hidden,
+    )
+    _stamp_rated_status(run_service, runs)
+    # Runs on a restricted case the caller can't read: left out, and counted.
+    return {
+        "workflow_id": workflow_id,
+        "runs": runs,
+        "hidden": hidden[0] if hidden else 0,
+    }

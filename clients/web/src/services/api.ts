@@ -1,0 +1,3343 @@
+import axios from 'axios'
+import type { SelectionDraft, SelectionView } from '../screens/settings/selectionForm'
+import { basePath } from '../config/basePath'
+import type { Schema } from './apiTypes'
+import type { operations } from './generated/schema'
+import { USER_ACTION_HEADER, justActed } from './userAction'
+import { endReasonOf, isMfaSetupRequired, reportMfaSetupRequired, reportSignInEnded } from './signInEnd'
+import { askStepUp, stepUpDetailOf } from './stepUp'
+import { graftRead, graftWrite } from './graft/adapter'
+
+// Auth is cookie-based; withCredentials sends the HttpOnly cookies on every
+// request, including through the Vite dev proxy.
+const api = axios.create({
+  baseURL: `${basePath}/api`,
+  withCredentials: true,
+  // a dead local backend leaves Vite's proxy connection open indefinitely
+  timeout: 15_000,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+})
+
+// LLM-backed calls can legitimately run for minutes. Streaming endpoints pass
+// 0 to disable the timeout for the life of the SSE connection.
+export const LLM_TIMEOUT = 180_000
+
+// Switching an MCP server on starts it and waits for it. A first start of an
+// npx/uvx server downloads the package, which can take well over 15s.
+export const MCP_START_TIMEOUT = 180_000
+
+// The backend seeds csrf_token on any request lacking one, so after the first
+// /auth/me call it is always present.
+function readCookie(name: string): string | null {
+  const match = document.cookie.match(
+    new RegExp('(?:^|; )' + name.replace(/[.$?*|{}()[\]\\/+^]/g, '\\$&') + '=([^;]*)')
+  )
+  return match ? decodeURIComponent(match[1]) : null
+}
+
+const MUTATING_METHODS = new Set(['post', 'put', 'patch', 'delete'])
+
+// Double-submit cookie: a cross-site attacker can't read the cookie, so it
+// can't forge a matching header.
+api.interceptors.request.use(
+  (config) => {
+    if (config.method && MUTATING_METHODS.has(config.method.toLowerCase())) {
+      const csrf = readCookie('csrf_token')
+      if (csrf) {
+        config.headers['X-CSRF-Token'] = csrf
+      }
+    }
+    if (justActed()) config.headers[USER_ACTION_HEADER] = '1'
+    return config
+  },
+  (error) => Promise.reject(error)
+)
+
+// One refresh serves every request that 401s while it is in flight. /refresh
+// is limited to 30 a minute per user across all tabs, and each tab's polling
+// expires together, so a refresh per failed request can exhaust it (429).
+let refreshPromise: Promise<unknown> | null = null
+
+function refreshSession(): Promise<unknown> {
+  if (!refreshPromise) {
+    refreshPromise = api.post('/auth/refresh').finally(() => {
+      refreshPromise = null
+    })
+  }
+  return refreshPromise
+}
+
+// the browser carries the refresh_token cookie automatically
+api.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const originalRequest = error.config
+
+    const isAuthEndpoint =
+      originalRequest?.url?.startsWith('/auth/login') ||
+      originalRequest?.url?.startsWith('/auth/sso/finish') ||
+      originalRequest?.url?.startsWith('/auth/refresh')
+
+    if (isAuthEndpoint) {
+      return Promise.reject(error)
+    }
+
+    if (isMfaSetupRequired(error)) reportMfaSetupRequired()
+
+    // A privileged change outside the confirmation window: ask once, then retry it
+    // as it was. A cancel leaves the original refusal for the caller to show.
+    const stepUp = stepUpDetailOf(error)
+    if (stepUp && !originalRequest._stepUp) {
+      originalRequest._stepUp = true
+      try {
+        await askStepUp(stepUp)
+      } catch {
+        return Promise.reject(error)
+      }
+      return api(originalRequest)
+    }
+
+    if (error.response?.status === 401 && !originalRequest._retry) {
+      originalRequest._retry = true
+
+      try {
+        await refreshSession()
+        return api(originalRequest)
+      } catch (refreshError) {
+        // A 401 on the refresh is the server saying the sign-in is over.
+        if ((refreshError as any)?.response?.status === 401) {
+          reportSignInEnded(endReasonOf(refreshError) ?? endReasonOf(error))
+        }
+        return Promise.reject(refreshError)
+      }
+    }
+
+    return Promise.reject(error)
+  }
+)
+
+// Axios buffers the whole response body, so SSE has to use fetch — with the
+// same cookie credentials, CSRF header and one-shot 401 retry applied by hand.
+// `path` is relative to the API base.
+export async function streamFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const url = `${basePath}/api${path}`
+  const build = (): RequestInit => {
+    const headers = new Headers(init.headers || {})
+    const csrf = readCookie('csrf_token')
+    if (csrf) headers.set('X-CSRF-Token', csrf)
+    if (justActed()) headers.set(USER_ACTION_HEADER, '1')
+    return { ...init, headers, credentials: 'include' }
+  }
+  let res = await fetch(url, build())
+  if (res.status === 401) {
+    try {
+      await refreshSession()
+      res = await fetch(url, build())
+    } catch (refreshError) {
+      if ((refreshError as any)?.response?.status === 401) {
+        reportSignInEnded(endReasonOf(refreshError))
+      }
+    }
+  }
+  return res
+}
+
+// Reads and writes behind the Graftcode seam (services/graft). Each seam sends only what the
+// facade method (docs/nightshift/CONTRACT.md) can express, as empty strings and 0 for "not set";
+// a call carrying any other parameter, or an abort signal, stays on REST, which is unchanged.
+const keysOnly = (params: object | undefined, allowed: readonly string[]) =>
+  !params || Object.entries(params).every(([k, v]) => v === undefined || v === null || v === '' || allowed.includes(k))
+/** the ids the command bar passes are URI-encoded for REST; the facade encodes them itself */
+const plainId = (id: string) => {
+  try {
+    return decodeURIComponent(id)
+  } catch {
+    return id
+  }
+}
+
+/** The raw REST client, for the Mesh screen's transport comparison. Everything else goes through the typed apis below. */
+export const restClient = api
+
+export type NeedsYouItem = Schema<'NeedsYouItem'>
+export type ApprovalAction = Schema<'PendingActionResponse'>
+
+// The shell and the screen under it poll some reads together; callers that overlap share one
+// request. Only in-flight reads are shared, so a read that starts after one lands is always fresh.
+const inflight = new Map<string, Promise<unknown>>()
+function coalesce<T>(key: string, read: () => Promise<T>): Promise<T> {
+  const running = inflight.get(key)
+  if (running) return running as Promise<T>
+  const promise = read().finally(() => {
+    if (inflight.get(key) === promise) inflight.delete(key)
+  })
+  inflight.set(key, promise)
+  return promise
+}
+// a read already in flight when a write lands predates it: don't hand it to the next caller
+const afterWrite = <T>(key: string, write: Promise<T>) => write.finally(() => inflight.delete(key))
+
+export const approvalsApi = {
+  list: (params?: {
+    status?: string
+    workflow_run_id?: string
+    case_id?: string
+    limit?: number
+  }) => {
+    const rest = () => api.get<{ count: number; actions: ApprovalAction[] }>('/approvals', { params })
+    if (!keysOnly(params, ['status', 'case_id', 'limit'])) return rest()
+    return graftRead('approvals.list', rest, (ops) =>
+      ops.Approvals.listApprovals(params?.status ?? '', params?.case_id ?? '', params?.limit ?? 0),
+    )
+  },
+
+  listPending: () => api.get('/approvals/pending'),
+
+  needsYou: (caseId?: string) => {
+    const read = () =>
+      graftRead(
+        'approvals.needsYou',
+        () =>
+          caseId
+            ? api.get<{ count: number; items: NeedsYouItem[] }>('/approvals/needs-you', { params: { case_id: caseId } })
+            : api.get<{ count: number; items: NeedsYouItem[] }>('/approvals/needs-you'),
+        (ops) => ops.Approvals.needsYou(caseId ?? ''),
+      )
+    return caseId ? read() : coalesce('needs-you', read)
+  },
+
+  /** An isolation or account disable names the resolved candidate it acts on when there are several. */
+  approve: (actionId: string, candidate?: string) =>
+    afterWrite(
+      'needs-you',
+      graftWrite(
+        'approvals.approve',
+        () => api.post(`/approvals/${actionId}/approve`, candidate ? { candidate } : {}),
+        (ops) => ops.Approvals.approve(actionId, '', candidate ?? ''),
+      ),
+    ),
+
+  /** Release an executed isolation or enable a disabled account (#5060): runs at once, as you.
+   *  The reason goes into an analyst note the next run reads (#5273). */
+  undo: (actionId: string, reason?: string) =>
+    afterWrite('needs-you', api.post(`/approvals/${actionId}/undo`, reason ? { reason } : {})),
+
+  reject: (actionId: string, reason: string, rejected_by?: string) =>
+    afterWrite(
+      'needs-you',
+      graftWrite(
+        'approvals.reject',
+        () => api.post(`/approvals/${actionId}/reject`, { reason, rejected_by }),
+        (ops) => ops.Approvals.reject(actionId, reason, rejected_by ?? ''),
+      ),
+    ),
+}
+
+/** how a findings read treats findings naming an analyst-excluded IP */
+export type ExclusionView = 'include' | 'hide' | 'only'
+
+export const findingsApi = {
+  getAll: (params?: {
+    severity?: string
+    data_source?: string
+    cluster_id?: number
+    min_anomaly_score?: number
+    search?: string
+    limit?: number
+    exclusions?: ExclusionView
+    sort_by?: string
+    sort_order?: 'asc' | 'desc'
+  }, signal?: AbortSignal) => {
+    const rest = () => api.get('/findings', { params, signal })
+    if (signal || !keysOnly(params, ['severity', 'data_source', 'search', 'limit', 'exclusions'])) {
+      return rest()
+    }
+    return graftRead('findings.list', rest, (ops) =>
+      ops.Findings.listFindingsView(
+        params?.severity ?? '',
+        params?.data_source ?? '',
+        params?.search ?? '',
+        params?.exclusions ?? '',
+        params?.limit ?? 0,
+        0,
+      ),
+    )
+  },
+  
+  getById: (id: string, signal?: AbortSignal) => {
+    const rest = () => api.get(`/findings/${id}`, { signal })
+    if (signal) return rest()
+    return graftRead('findings.get', rest, (ops) => ops.Findings.getFinding(plainId(id)))
+  },
+  
+  getSummary: (params?: { exclusions?: ExclusionView }) => {
+    const rest = () => api.get('/findings/stats/summary', { params })
+    return graftRead('findings.summary', rest, (ops) => ops.Findings.statsView(params?.exclusions ?? ''))
+  },
+  
+  deleteAll: () => api.delete('/findings/all'),
+
+  // A body only when a cause was chosen. No body stores no cause, and the mark still lands.
+  markNoise: (id: string, cause?: string) =>
+    api.post(
+      `/findings/${encodeURIComponent(id)}/noise`,
+      cause ? { noise_cause: cause } : undefined,
+    ),
+
+  clearNoise: (id: string) =>
+    api.delete(`/findings/${encodeURIComponent(id)}/noise`),
+
+  launchIntake: (id: string) =>
+    api.post<{ queued: boolean; already_queued: boolean; trigger_id?: number | null }>(
+      `/findings/${encodeURIComponent(id)}/intake`,
+    ),
+}
+
+export interface IpExclusion {
+  exclusion_id: string
+  ip: string
+  reason: string
+  origin: 'ad_hoc' | 'finding' | 'case' | 'run'
+  origin_ref?: string | null
+  created_by: string
+  created_at?: string | null
+  removed_at?: string | null
+  removed_by?: string | null
+  removal_reason?: string | null
+  active: boolean
+  /** stored findings naming this address; active rows only */
+  hidden_findings?: number | null
+}
+
+export const exclusionsApi = {
+  list: (includeRemoved = false) =>
+    api.get<{ exclusions: IpExclusion[]; total: number; hidden_findings_total: number }>('/exclusions', {
+      params: { include_removed: includeRemoved },
+    }),
+  create: (body: {
+    ip: string
+    reason: string
+    origin?: IpExclusion['origin']
+    origin_ref?: string
+  }) => api.post<IpExclusion>('/exclusions', body),
+  remove: (id: string, reason?: string) =>
+    api.post<IpExclusion>(`/exclusions/${encodeURIComponent(id)}/remove`, { reason: reason || null }),
+}
+
+export type Note = Schema<'NoteOut'>
+
+/** Analyst notes on an entity (#3605); keys are typed `type:value`, and none means every note. */
+export const notesApi = {
+  list: (entityKeys: string[]) =>
+    api.get<Schema<'NoteListResponse'>>('/memory/notes', {
+      params: { entity_key: entityKeys },
+      paramsSerializer: { indexes: null }, // entity_key=a&entity_key=b, as FastAPI reads a repeated query
+    }),
+  create: (body: Schema<'NoteCreate'>) => api.post<Note>('/memory/notes', body),
+  withdraw: (id: string) => api.delete<Note>(`/memory/notes/${encodeURIComponent(id)}`),
+}
+
+export type HistoryImport = Schema<'ImportOut'>
+export type ImportDelete = Schema<'ImportDeleteOut'>
+
+/** Alert and ticket history imported into agent memory (#3965); an id holds a ':'. */
+export const importsApi = {
+  list: () => api.get<Schema<'ImportListResponse'>>('/memory/imports'),
+  /** Marked re-decision ledgers this import would keep. Read when the delete dialog opens. */
+  ledgers: (id: string) =>
+    api.get<Schema<'LedgerCountOut'> & { queued_reviews: number }>(
+      `/memory/imports/ledgers/${encodeURIComponent(id)}`,
+    ),
+  remove: (id: string) => api.delete<ImportDelete>(`/memory/imports/${encodeURIComponent(id)}`),
+  eraseLedgers: (id: string, runIds: string[]) =>
+    api.post<Schema<'LedgerEraseOut'>>(`/memory/imports/ledgers/${encodeURIComponent(id)}`, {
+      run_ids: runIds,
+    }),
+}
+
+export interface CaseRecordRow {
+  id: string
+  at: string
+  kind: string
+  source: string
+  chained: boolean
+  text: string
+  /** The run a run row is from; absent on audit and activity rows. */
+  run_id?: string | null
+}
+
+export interface CaseRecordResponse {
+  run_id: string | null
+  investigation_id: string | null
+  rows: CaseRecordRow[]
+}
+
+export type RecheckCall = 'real' | 'not real' | "can't tell"
+
+export interface RecheckQueueItem {
+  id: number
+  batch_id: string
+  source: string
+  closed_at: string
+  ticket_id: string
+  title: string | null
+  recorded: boolean
+  call: RecheckCall | null
+  reviewers_differ: boolean
+  can_open: boolean
+  case_id: string | null
+}
+
+export interface RecheckAlert {
+  time: string
+  title: string
+  rule: string
+  severity: string
+  entity_keys: string[]
+  description: string
+}
+
+export interface RecheckTicket extends RecheckQueueItem {
+  removed: boolean
+  notice: string | null
+  alerts: RecheckAlert[] | null
+  alerts_hidden: boolean
+  evidence: { tool: string; result: string }[] | null
+  evidence_hidden: boolean
+  closure_verdict: string | null
+  vigil_verdict: string | null
+  summary: string | null
+  proposed_actions: { action_type: string; target: string; reason: string }[] | null
+  run_id: string | null
+}
+
+/** Blind review of a finished capped re-check (#5095). */
+export const recheckReviewApi = {
+  queue: () => api.get<{ pending: RecheckQueueItem[]; reviewed: RecheckQueueItem[] }>('/recheck-review'),
+  get: (id: number) => api.get<RecheckTicket>(`/recheck-review/${id}`),
+  confirm: (id: number, call: RecheckCall) =>
+    api.post<RecheckTicket>(`/recheck-review/${id}/confirm`, { call }),
+  openCase: (id: number) => api.post<{ case_id: string }>(`/recheck-review/${id}/case`),
+}
+
+export const casesApi = {
+  getAll: (params?: {
+    state?: string
+    workflow?: string
+    priority?: string
+    data_source?: string
+    sla_at_risk?: boolean
+    assignee?: string
+    unassigned?: boolean
+    closed?: boolean
+    query?: string
+    needs_you?: boolean
+    working?: boolean
+    closed_by?: 'agent' | 'person' | 'draw'
+    alerts_from?: CountRange
+    kind?: string
+    /** Owning-team ids. Repeated as `team=`. Omitted returns every readable case. */
+    team?: string[]
+    limit?: number
+    offset?: number
+  }) => {
+    const rest = () =>
+      api.get<Schema<'CaseListResponse'>>('/cases', {
+        params,
+        paramsSerializer: { indexes: null },
+      })
+    // the facade takes state, priority, limit and offset; the queue's other filters need REST.
+    // A flag sent as false is the server's default, except `closed`, where false is a choice.
+    const falseFlags = params && Object.fromEntries(Object.entries(params).filter(([k, v]) => v !== false || k === 'closed'))
+    if (!keysOnly(falseFlags, ['state', 'priority', 'limit', 'offset'])) return rest()
+    return graftRead('cases.list', rest, (ops) =>
+      ops.Cases.listCases(params?.state ?? '', params?.priority ?? '', params?.limit ?? 0, params?.offset ?? 0),
+    )
+  },
+
+  getById: (id: string, signal?: AbortSignal) => {
+    const rest = () => api.get<Schema<'CaseDetailResponse'>>(`/cases/${id}`, { signal })
+    if (signal) return rest()
+    return graftRead('cases.get', rest, (ops) => ops.Cases.getCase(plainId(id)))
+  },
+
+  /** The owner filter's values: owners stored on readable cases, with their state. */
+  getOwners: () => api.get<Schema<'CaseOwnersResponse'>>('/cases/owners'),
+
+  create: (data: Schema<'CaseCreate'>) =>
+    api.post<Schema<'CaseSchema'>>('/cases', data),
+
+  update: (id: string, data: Schema<'CaseUpdate'>) =>
+    api.patch<Schema<'CaseSuccessResponse'>>(`/cases/${id}`, data),
+
+  /** Assign to me. The case is unowned, or its owner is not a current account. */
+  claim: (id: string) => api.post<Schema<'CaseSchema'>>(`/cases/${id}/claim`),
+
+  /** Move the case onto another team. A person sends a reason. */
+  move: (id: string, data: Schema<'CaseMove'>) =>
+    api.post<Schema<'CaseSchema'>>(`/cases/${id}/move`, data),
+
+  /** Restrict an open case: the whole reader list in one act. */
+  restrict: (id: string, data: Schema<'CaseRestrict'>) =>
+    api.post<Schema<'CaseSchema'>>(`/cases/${id}/restrict`, data),
+  /** Add or remove readers and teams on a restricted case. */
+  changeReaders: (id: string, data: Schema<'CaseReadersChange'>) =>
+    api.patch<Schema<'CaseSchema'>>(`/cases/${id}/readers`, data),
+  /** Lift the restriction: the case is open to everyone again. */
+  liftRestriction: (id: string) => api.delete<Schema<'CaseSchema'>>(`/cases/${id}/restrict`),
+
+  delete: (id: string) =>
+    api.delete<Schema<'CaseSuccessResponse'>>(`/cases/${id}`),
+
+  deleteAll: () => api.delete<Schema<'CasePurgeResponse'>>('/cases/all'),
+
+  getSummary: () =>
+    graftRead(
+      'cases.summary',
+      () => api.get<Schema<'CaseSummaryResponse'>>('/cases/stats/summary'),
+      (ops) => ops.Cases.stats(),
+    ),
+
+  getComments: (id: string) =>
+    api.get<Schema<'CaseCommentsResponse'>>(`/cases/${id}/comments`),
+  addComment: (id: string, data: Schema<'CommentAdd'>) =>
+    api.post<Schema<'CaseCommentSchema'>>(`/cases/${id}/comments`, data),
+
+  /** Keeps the original of a hunt's attached document on the case, as one `document` evidence row. */
+  attachDocument: (id: string, file: File, opts: { name?: string; pages: number }) => {
+    const form = new FormData()
+    form.append('file', file)
+    if (opts.name) form.append('name', opts.name)
+    form.append('pages', String(opts.pages))
+    return api.post<Schema<'CaseEvidenceSchema'>>(`/cases/${id}/attachments`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 0,
+    })
+  },
+  getEvidence: (id: string) =>
+    api.get<Schema<'CaseEvidenceListResponse'>>(`/cases/${id}/evidence`),
+  addEvidence: (id: string, data: Schema<'EvidenceAdd'>) =>
+    api.post<Schema<'CaseEvidenceSchema'>>(`/cases/${id}/evidence`, data),
+
+  getIOCs: (id: string) =>
+    api.get<Schema<'CaseIOCListResponse'>>(`/cases/${id}/iocs`),
+  addIOC: (id: string, data: Schema<'IOCAdd'>) =>
+    api.post<Schema<'CaseIOCSchema'>>(`/cases/${id}/iocs`, data),
+
+  markIOCFalsePositive: (id: string, data: Schema<'IOCMark'>) =>
+    api.put<Schema<'CaseIOCListResponse'>>(`/cases/${id}/iocs/false-positive`, data),
+
+  getTasks: (id: string) =>
+    api.get<Schema<'CaseTasksResponse'>>(`/cases/${id}/tasks`),
+  addTask: (id: string, data: Schema<'TaskAdd'>) =>
+    api.post<Schema<'CaseTaskSchema'>>(`/cases/${id}/tasks`, data),
+  updateTask: (id: string, taskId: number, data: Schema<'TaskUpdate'>) =>
+    api.put<Schema<'CaseTaskSchema'>>(`/cases/${id}/tasks/${taskId}`, data),
+
+  getSLA: (id: string) =>
+    api.get<Schema<'CaseSLAStatusSchema'>>(`/cases/${id}/sla`),
+
+  /** Imported rows a Parallel Run's hold kept out of reads made for the case. */
+  getHeldImports: (id: string) =>
+    api.get<Schema<'CaseHeldImportsResponse'>>(`/cases/${encodeURIComponent(id)}/held-imports`),
+
+  /** The proof card of each rule version that raised the case's alerts, worst first. */
+  getRules: (id: string) =>
+    api.get<Schema<'CaseRulesResponse'>>(`/cases/${id}/rules`),
+
+  // take_ownership defaults to true on the server; only the edit dialog sends it.
+  closeCase: (id: string, data: Omit<Schema<'ClosureInfo'>, 'take_ownership'> & { take_ownership?: boolean }) =>
+    api.post<Schema<'CaseCloseResponse'>>(`/cases/${id}/close`, data),
+
+  getEscalations: (id: string) =>
+    api.get<Schema<'CaseEscalationsResponse'>>(`/cases/${id}/escalations`),
+
+  /** Links to other Cases, each with that Case's title and status. */
+  getRelationships: (id: string) =>
+    api.get<Schema<'CaseRelationshipsResponse'>>(`/cases/${id}/relationships`),
+
+  // The merged record. There is no audit-log route; this read replaced it.
+  getRecord: (id: string) =>
+    api.get<CaseRecordResponse>(`/cases/${id}/record`),
+
+  merge: (targetCaseId: string, sourceCaseId: string) =>
+    api.post<Schema<'CaseMergeResponse'>>(`/cases/${targetCaseId}/merge`, {
+      source_case_id: sourceCaseId,
+      merged_by: 'user',
+    }),
+
+  /** Exports the case to a Jira issue and returns the note to show; a refused export throws its error. */
+  exportJira: async (id: string, projectKey: string): Promise<string> => {
+    const res = await api.post<Schema<'JiraExportResponse'>>(`/cases/${encodeURIComponent(id)}/export/jira`, {
+      project_key: projectKey,
+    })
+    if (res.data?.success === false) throw new Error(res.data.error || 'Jira export failed')
+    return res.data?.issue_key ? `Created ${res.data.issue_key}` : 'Ticket created'
+  },
+}
+
+export const slaPoliciesApi = {
+  getAll: (params?: {
+    active_only?: boolean
+    priority_level?: string
+    default_only?: boolean
+  }) => api.get('/sla-policies/', { params }),
+  
+  getById: (policyId: string) => api.get(`/sla-policies/${policyId}`),
+  
+  create: (data: {
+    policy_id: string
+    name: string
+    description?: string
+    priority_level: string  // critical, high, medium, low
+    response_time_hours: number
+    resolution_time_hours: number
+    business_hours_only?: boolean
+    escalation_rules?: any
+    notification_thresholds?: number[]
+    is_active?: boolean
+    is_default?: boolean
+  }) => api.post('/sla-policies/', data),
+  
+  update: (policyId: string, data: {
+    name?: string
+    description?: string
+    response_time_hours?: number
+    resolution_time_hours?: number
+    business_hours_only?: boolean
+    escalation_rules?: any
+    notification_thresholds?: number[]
+    is_active?: boolean
+    is_default?: boolean
+  }) => api.put(`/sla-policies/${policyId}`, data),
+  
+  delete: (policyId: string) => api.delete(`/sla-policies/${policyId}`),
+  
+  
+  getUsage: (policyId: string, params?: { since?: string }) =>
+    api.get(`/sla-policies/${policyId}/usage`, { params }),
+  
+}
+
+export interface MetricsWindow {
+  start_date: string
+  end_date: string
+}
+
+export const caseMetricsApi = {
+  getSummary: (params: MetricsWindow) =>
+    api.get<Schema<'CaseMetricsSummaryResponse'>>('/cases/metrics/summary', { params }),
+  getMTTD: (params: MetricsWindow) =>
+    api.get<Schema<'MttdResponse'>>('/cases/metrics/mttd', { params }),
+  getMTTR: (params: MetricsWindow) =>
+    api.get<Schema<'MttrResponse'>>('/cases/metrics/mttr', { params }),
+  getByPriority: (params: MetricsWindow) =>
+    api.get<Schema<'ByPriorityResponse'>>('/cases/metrics/by-priority', { params }),
+  getByStatus: (params: MetricsWindow) =>
+    api.get<Schema<'ByStatusResponse'>>('/cases/metrics/by-status', { params }),
+  getAnalystPerformance: (params: MetricsWindow) =>
+    api.get('/cases/metrics/analyst-performance', { params }),
+}
+
+export const caseSearchApi = {
+  search: (data: Schema<'SearchRequest'>) =>
+    api.post<Schema<'CaseSearchResponse'>>('/cases/search', data),
+}
+
+/** The command bar's one search: exact ids, cases, alerts, workflows, agents and skills. */
+export const searchApi = {
+  query: (q: string, signal?: AbortSignal) =>
+    api.get<Schema<'SearchResults'>>('/search', { params: { q }, signal }),
+}
+
+export interface ReloadServersResponse {
+  /** false when any server in `failed` could not be reconnected or disconnected */
+  success: boolean
+  message: string
+  total_servers: number
+  servers: string[]
+  reconnected: string[]
+  disconnected: string[]
+  failed: Record<string, string | null>
+}
+
+export const mcpApi = {
+  listServers: () => api.get('/mcp/servers'),
+
+  getStatuses: () => api.get('/mcp/servers/status'),
+
+  setServerEnabled: (name: string, enabled: boolean) =>
+    api.put(`/mcp/servers/${name}/enabled`, { enabled }, { timeout: MCP_START_TIMEOUT }),
+
+  // Re-reads mcp-config.json and integration URLs into the server catalog, then
+  // reconnects changed servers and stops removed or disabled ones. A file that
+  // does not parse answers 422 and changes nothing. Needs integrations.write.
+  reloadServers: () => api.post<ReloadServersResponse>('/mcp/servers/reload'),
+
+  // Vigil's own MCP surface: whether it listens, and whether any token can open it.
+  getSurface: () => api.get('/mcp/surface'),
+
+  setSurfaceEnabled: (enabled: boolean) => api.put('/mcp/surface', { enabled }),
+
+  setSurfaceOAuthEnabled: (enabled: boolean) => api.put('/mcp/surface/oauth', { enabled }),
+
+  // Redirect URIs registration allows beyond loopback, and ones it refused lately (#4789).
+  getRedirectAllowlist: () => api.get<RedirectAllowlist>('/mcp/surface/oauth/redirects'),
+  setRedirectAllowlist: (uris: string[]) => api.put<RedirectAllowlist>('/mcp/surface/oauth/redirects', { uris }),
+
+  setDynamicRegistration: (enabled: boolean) =>
+    api.put<{ enabled: boolean }>('/mcp/surface/oauth/dynamic-registration', { enabled }),
+
+  getTrustedClientIds: () => api.get<TrustedClientIds>('/mcp/surface/oauth/clients'),
+  setTrustedClientIds: (clientIds: string[]) =>
+    api.put<TrustedClientIds>('/mcp/surface/oauth/clients', { client_ids: clientIds }),
+}
+
+export interface RedirectAllowlist {
+  uris: string[]
+  // from the trail, newest first, not yet allowed; `at` is ISO with its zone
+  refused: { uri: string; at: string }[]
+}
+
+export interface TrustedClientIds {
+  client_ids: string[]
+  refused: { client_id: string; reason: string; at: string }[]
+}
+
+export interface ApiTokenHolder {
+  user_id: string
+  username: string
+  full_name: string | null
+  service_account: boolean
+}
+
+export type ApiTokenStatus = 'active' | 'rotated' | 'expired' | 'revoked'
+
+export interface ApiToken {
+  credential_id: string
+  label: string
+  created_at: string | null
+  last_used_at: string | null
+  expires_at: string | null
+  revoked_at: string | null
+  status: ApiTokenStatus
+  // An OAuth grant: an app connected through the consent page. Revoked, never rotated.
+  connected_app: boolean
+  client_name: string | null
+  client_id_host: string | null
+  holder: ApiTokenHolder
+}
+
+// What a token for its holder may last. `max_days` is null when the stored policy can't be
+// read (a mint is then refused). `fixed`: a service account's token has no choice of length.
+export interface ApiTokenLimits {
+  max_days: number | null
+  default_days: number | null
+  fixed: boolean
+}
+
+// A minted or rotated token is in the response and nowhere else.
+export interface MintedApiToken {
+  token: string
+  credential: ApiToken
+  // When the token is revoked if it is never used; null when the rule is off or doesn't reach it.
+  unused_rule: string | null
+}
+
+export const tokensApi = {
+  listOwn: () => api.get<{ tokens: ApiToken[]; limits: ApiTokenLimits }>('/tokens'),
+
+  // users.write. The filter is the server's.
+  listAll: (params: { holder?: string; status?: ApiTokenStatus }) =>
+    api.get<{ tokens: ApiToken[]; holders: ApiTokenHolder[]; limits: ApiTokenLimits }>('/tokens/all', { params }),
+
+  // userId: a service account's, for a users.write holder; its token lasts its maximum.
+  mint: (label: string, expiresInDays: number | undefined, userId?: string) =>
+    api.post<MintedApiToken>('/tokens', { label, expires_in_days: expiresInDays, user_id: userId }),
+
+  rotate: (credentialId: string, suspectedCompromise: boolean) =>
+    api.post<MintedApiToken>(`/tokens/${credentialId}/rotate`, {
+      suspected_compromise: suspectedCompromise,
+    }),
+
+  revoke: (credentialId: string) => api.delete(`/tokens/${credentialId}`),
+}
+
+export const agentsApi = {
+  listAgents: () => api.get('/agents/agents'),
+  // the router prefix and the route path both say "agents"
+  setEnabled: (agent_id: string, enabled: boolean) =>
+    api.put(`/agents/agents/${agent_id}/enabled`, { enabled }),
+
+  getAvailableTools: () => api.get('/agents/custom/_meta/tools'),
+  // any agent, built-in or custom, with its prompt
+  getAgent: (agent_id: string) => api.get(`/agents/agents/${agent_id}`),
+  // investigate's manifest under the first free custom-investigate[-n]; stores nothing
+  starterManifest: () => api.get<{ id: string; manifest: string }>('/agents/custom/_starter'),
+  // the check a save runs, each refusal and note a sentence to show as it is; stores nothing
+  checkManifest: (manifest: string) =>
+    api.post<{ ok: boolean; refusals: string[]; notes: string[] }>('/agents/custom/check', { manifest }),
+  // an unsaved manifest run on one case or one finding, never both; files nothing on it
+  tryManifest: (manifest: string, target: { case_id: string } | { finding_id: string }) =>
+    api.post<{ run_id: string }>('/agents/custom/try', { manifest, ...target }),
+  // a draft manifest, checked as a PUT would be; a refused draft is a 422 with the reason
+  generateManifest: (data: { description: string; current_draft?: string | null; feedback?: string }) =>
+    api.post<{ manifest: string }>('/agents/custom/generate', data, { timeout: LLM_TIMEOUT }),
+
+  // Operator agents are manifests (/api/v1/agents): read, PUT whole, delete.
+  listManifests: () => api.get<Schema<'AgentManifestListResponse'>>('/v1/agents'),
+  getManifest: (agent_id: string) => api.get<AgentManifest>(`/v1/agents/${agent_id}`),
+  putManifest: (agent_id: string, manifest: string) => api.put<Schema<'AgentManifestSaveResponse'>>(`/v1/agents/${agent_id}`, { manifest }),
+  deleteManifest: (agent_id: string) => api.delete(`/v1/agents/${agent_id}`),
+}
+
+export type AgentManifest = Schema<'AgentManifestResponse'>
+
+export interface AgentSummary {
+  id: string
+  name: string
+  description?: string
+}
+
+/** Reads the shell folds itself. Health is public; processes and the provider map need a sign-in. */
+export const consoleApi = {
+  getHealth: () => api.get('/health'),
+  getProcesses: () => api.get<Schema<'ProcessStates'>>('/processes'),
+  getRoutability: () => api.get<Schema<'LlmPathHealth'>>('/llm/health'),
+}
+
+export interface IntegrationTestResult {
+  /** null is "not checked": neither a pass nor a fail, and nothing was stored */
+  success: boolean | null
+  message?: string
+  // "not_testable": nothing to probe or check.
+  // "not_checked": no read-only call, no credential saved, or the read did not run.
+  reason?: string
+  servers?: { name: string; success: boolean; error?: string; missing_credentials?: string[] }[]
+  /** the read-only check of the saved URL and credentials. success null: it did not run. */
+  credentials?: { success: boolean | null; message: string }
+}
+
+export interface OperatorInstructions {
+  text: string
+  /** the UTF-8 byte cap the server enforces */
+  max_bytes: number
+}
+
+export const configApi = {
+  
+  getS3: () => api.get('/config/s3'),
+  setS3: (data: {
+    bucket_name: string
+    region: string
+    auth_method?: string
+    aws_profile?: string
+    access_key_id?: string
+    secret_access_key?: string
+    session_token?: string
+    parquet_prefix?: string
+  }) => api.post('/config/s3', data),
+  
+  getDemoMode: () => api.get('/config/demo-mode'),
+  setDemoMode: (enabled: boolean) => api.post('/config/demo-mode', { enabled }),
+  getSetupSteps: () =>
+    coalesce('setup-steps', () => api.get<Schema<'SetupStepsResponse'>>('/config/setup-steps')),
+  getInstallReadiness: () => api.get<Schema<'InstallReadiness'>>('/install-readiness'),
+  getSetupState: () => api.get<Schema<'SetupState'>>('/config/setup-state'),
+  putSetupState: (update: Schema<'SetupStateUpdate'>) =>
+    afterWrite('setup-steps', api.put<Schema<'SetupState'>>('/config/setup-state', update)),
+  resetDemoData: () => api.post('/config/demo-mode/reset'),
+  
+  getIntegrations: () => api.get('/config/integrations'),
+  setIntegrations: (data: {
+    enabled_integrations: string[]
+    integrations: Record<string, any>
+  }) => api.post('/config/integrations', data),
+  // Removes an instance (#5353): config, credentials, enabled state and tool classes. 400 for an integration's own row.
+  deleteIntegration: (id: string) =>
+    api.delete<{ success: boolean; removed: string }>(`/config/integrations/${encodeURIComponent(id)}`),
+  // Probes the stored config, so save first. 400 when nothing is saved.
+  testIntegration: (id: string) =>
+    api.post<IntegrationTestResult>(`/config/integrations/${encodeURIComponent(id)}/test`),
+  
+  getGeneral: () => api.get('/config/general'),
+  setGeneral: (data: {
+    show_notifications: boolean
+    enable_keyring: boolean
+  }) => api.post('/config/general', data),
+  
+  getTheme: () => api.get('/config/theme'),
+  setTheme: (theme: string) => api.post('/config/theme', { theme }),
+
+  getPostgreSQL: () => api.get('/config/postgresql'),
+  setPostgreSQL: (connection_string: string) => api.post('/config/postgresql', { connection_string }),
+
+  // settings live in the encrypted secrets store, so they're readable before
+  // the engine boots. Restart-required.
+  getPlatformDatabase: () => api.get<PlatformDatabaseProxyConfig>('/config/platform-database'),
+  setPlatformDatabase: (data: {
+    proxy_type: string
+    proxy_host?: string
+    proxy_port?: number
+    proxy_username?: string
+    proxy_password?: string
+    ssh_private_key_path?: string
+    ssh_key_passphrase?: string
+    ssh_host_key?: string
+    verify_proxy_tls?: boolean
+    database_password?: string
+  }) => api.post('/config/platform-database', data),
+
+  // Deployment-wide text every agent run appends to its system prompt (#4918).
+  getOperatorInstructions: () => api.get<OperatorInstructions>('/config/operator-instructions'),
+  setOperatorInstructions: (text: string) =>
+    api.post<OperatorInstructions>('/config/operator-instructions', { text }),
+
+  getAIOperations: () => api.get('/config/ai-operations'),
+  setAIOperations: (data: {
+    local_ollama_recovery_enabled: boolean
+    local_ollama_recovery_retry_limit: number
+    local_ollama_recovery_restart_gateway: boolean
+  }) => api.post('/config/ai-operations', data),
+
+  getDarktrace: () => api.get('/config/darktrace'),
+  setDarktrace: (data: {
+    enabled: boolean
+    url: string
+    max_body_kb: number
+    webhook_secret?: string
+  }) => api.post('/config/darktrace', data),
+
+  getOrchestrator: () => coalesce('orchestrator', () => api.get('/config/orchestrator')),
+  getIntent: () => api.get<Schema<'IntentReportResponse'>>('/config/intent'),
+  // The applied site/ revision, read-only (#5214); a hunt may start on one of its zones (#5212).
+  getSite: () => api.get<Schema<'SiteContextResponse'>>('/config/site'),
+  // The open site proposal (#5229): its folder as a .tar.gz, its discard, and a refresh by the site agent (#5259).
+  getSiteProposalArchive: () => api.get<Blob>('/config/site/proposal/archive', { responseType: 'blob' }),
+  discardSiteProposal: (reason: string) =>
+    api.post<Schema<'SiteProposalResponse'>>('/config/site/proposal/discard', { reason }),
+  refreshSiteProposal: () => api.post<{ status: string; message: string }>('/config/site/proposal/refresh'),
+  // Declared remote MCP sources (#5304): read, and a person's accept of the pending ones
+  getSources: () => api.get<DeclaredSources>('/config/sources'),
+  acceptSources: (data: Schema<'SourcesAcceptBody'>) =>
+    api.post<DeclaredSources>('/config/sources/accept', data),
+  // A person's accept of the applied revision's pending loosenings (#5069)
+  acceptIntent: (data: Schema<'IntentAcceptBody'>) =>
+    api.post<Schema<'IntentReportResponse'>>('/config/intent/accept', data),
+  setOrchestrator: (data: {
+    enabled: boolean
+    dry_run: boolean
+    max_concurrent_agents: number
+    max_iterations_per_agent: number
+    max_runtime_per_investigation: number
+    max_cost_per_investigation: number
+    max_total_hourly_cost: number
+    loop_interval: number
+    stale_threshold: number
+    storm_threshold: number
+    workdir_base: string
+  }) => {
+    // GET also carries profiles, defaults and bounds; none are stored
+    const rest: Record<string, unknown> = { ...data }
+    for (const key of ['profiles', 'defaults', 'bounds']) delete rest[key]
+    return afterWrite('orchestrator', api.post('/config/orchestrator', rest))
+  },
+}
+
+export const productionStartApi = {
+  get: () => api.get<Schema<'ProductionStart'>>('/production-start'),
+  set: (started_at: string | null) =>
+    api.put<Schema<'ProductionStart'>>('/production-start', { started_at }),
+}
+
+export const parallelRunApi = {
+  get: () => api.get<Schema<'ParallelRunStatus'>>('/parallel-run'),
+  start: (length_days: number) => api.post<Schema<'ParallelRun'>>('/parallel-run', { length_days }),
+  end: (id: string) => api.post<Schema<'ParallelRun'>>(`/parallel-run/${encodeURIComponent(id)}/end`),
+  extend: (id: string, length_days: number) =>
+    api.post<Schema<'ParallelRun'>>(`/parallel-run/${encodeURIComponent(id)}/extend`, { length_days }),
+  freeze: (id: string) => api.post<Schema<'ParallelRun'>>(`/parallel-run/${encodeURIComponent(id)}/freeze`),
+  /** Pull the analysts' tickets again from the run's connected sources; a pull that fails again is in the run's `pulls`. */
+  pull: (id: string) => api.post<Schema<'ParallelRun'>>(`/parallel-run/${encodeURIComponent(id)}/pull`),
+  /** The analysts' export for one of the run's sources; the response carries counts only. */
+  uploadTickets: (id: string, source: string, file: File) => {
+    const form = new FormData()
+    form.append('source', source)
+    form.append('file', file)
+    return api.post<Schema<'TicketsArrived'>>(`/parallel-run/${encodeURIComponent(id)}/tickets`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 0,
+    })
+  },
+}
+
+export const productionReportApi = {
+  status: () => api.get<Schema<'ProductionReportStatus'>>('/production-report/status'),
+  get: (record?: string) =>
+    api.get<Schema<'ProductionReport'>>('/production-report', { params: record ? { record } : {} }),
+  run: () => api.post<Schema<'ProductionReport'>>('/production-report'),
+}
+
+export const proofReportApi = {
+  status: () => api.get<Schema<'ProductionReportStatus'>>('/proof-report/status'),
+  get: (record?: string) =>
+    api.get<Schema<'ProofReport'>>('/proof-report', { params: record ? { record } : {} }),
+  run: () => api.post<Schema<'ProofReport'>>('/proof-report'),
+}
+
+export const day1Api = {
+  status: () => api.get<Schema<'Day1Status'>>('/day1-report/status'),
+  get: (record?: string) =>
+    api.get<Schema<'Day1Report'>>('/day1-report', { params: record ? { record } : {} }),
+  run: () => api.post<Schema<'Day1Report'>>('/day1-report'),
+  modules: () => api.get<Schema<'Day1Module'>[]>('/day1-report/modules'),
+  setModule: (id: string, enabled: boolean) =>
+    api.put<Schema<'Day1Module'>>(`/day1-report/modules/${encodeURIComponent(id)}`, { enabled }),
+  // Whole days between automatic re-runs; 0 is off (#5045).
+  recurring: () => api.get<Schema<'Day1Recurring'>>('/day1-report/recurring'),
+  setRecurring: (days: number) => api.put<Schema<'Day1Recurring'>>('/day1-report/recurring', { days }),
+  // Jurisdictions and data or organisation kinds (#5010). The catalogue in the
+  // response is the only copy of the closure rules the form uses.
+  selection: () => api.get<SelectionView>('/day1-report/selection'),
+  setSelection: (data: SelectionDraft) =>
+    api.put<SelectionView>('/day1-report/selection', data),
+}
+
+export const cappedRecheckApi = {
+  latest: () => api.get<Schema<'Projection'>>('/day1-report/capped-recheck'),
+  start: () => api.post<Schema<'Projection'>>('/day1-report/capped-recheck'),
+}
+
+export interface PlatformDatabaseProxyConfig {
+  proxy_type: string
+  proxy_host: string
+  proxy_port: number
+  proxy_username: string
+  ssh_private_key_path: string
+  ssh_host_key: string
+  verify_proxy_tls: boolean
+  // Booleans only — secret values are never returned by the API.
+  has_proxy_password: boolean
+  has_ssh_key_passphrase: boolean
+}
+
+// the backend calls the connector BFF server-to-server, so the mint secret
+// never reaches the browser
+export const extensionsApi = {
+  getSessionToken: (integrationId: string) =>
+    api.get<{ token: string | null; expires_in: number | null; user: string }>(
+      `/integrations/${integrationId}/session-token`,
+    ),
+}
+
+export const customIntegrationsApi = {
+  generate: (data: Schema<'CustomIntegrationRequest'>) =>
+    api.post('/custom-integrations/generate', data, { timeout: LLM_TIMEOUT }),
+  save: (data: Schema<'SaveIntegrationRequest'>) =>
+    api.post('/custom-integrations/save', data),
+  validate: (integrationId: string) =>
+    api.post(`/custom-integrations/${integrationId}/validate`),
+}
+
+export interface LLMProvider {
+  provider_id: string
+  provider_type: 'anthropic' | 'openai' | 'ollama' | 'vertex' | 'openrouter'
+  name: string
+  base_url: string | null
+  has_api_key: boolean
+  default_model: string
+  is_active: boolean
+  is_default: boolean
+  config: Record<string, any>
+  last_test_at: string | null
+  last_test_success: boolean | null
+  last_error: string | null
+  created_at: string | null
+  updated_at: string | null
+  /** where its calls go, as the server classifies it (shared/residency.ts labels it) */
+  residency: Schema<'ProviderResidency'>
+  /** the type's Provider Statements, by name (core/llm/statements.py) */
+  statements: Record<string, StatementView>
+}
+
+export type StatementView = Schema<'StatementView'>
+
+export const llmProviderApi = {
+  list: () => api.get<LLMProvider[]>('/llm/providers/'),
+  /** Records statements onto every active row of the provider's type. */
+  state: (providerId: string, statements: Record<string, string>) =>
+    api.put<LLMProvider>(`/llm/providers/${encodeURIComponent(providerId)}`, { statements }),
+}
+
+export interface AIModelInfo {
+  model_id: string
+  provider_id: string
+  provider_type: 'anthropic' | 'openai' | 'ollama' | string
+  display_name: string
+  context_window: number
+  input_cost_per_1k: number
+  output_cost_per_1k: number
+  supports_tools: boolean
+  supports_thinking: boolean
+  supports_vision: boolean
+}
+
+export interface ComponentAssignment {
+  component: string
+  provider_id: string
+  model_id: string
+  settings: Record<string, any>
+  updated_by: string | null
+  updated_at: string | null
+}
+
+export interface AIConfigResponse {
+  components: string[]
+  assignments: Record<string, ComponentAssignment>
+}
+
+export type InvestigationReplayResponse = Schema<'InvestigationReplayResponse'>
+export type WorkflowReplayTally = Schema<'WorkflowReplayTally'>
+
+export const aiConfigApi = {
+  getConfig: () => api.get<AIConfigResponse>('/ai/config'),
+  setComponent: (
+    component: string,
+    payload: { provider_id: string; model_id: string; settings?: Record<string, any> },
+  ) => api.put<ComponentAssignment>(`/ai/config/${component}`, payload),
+  clearComponent: (component: string) =>
+    api.delete<{ component: string; cleared: boolean }>(`/ai/config/${component}`),
+  listModels: () => api.get<{ models: AIModelInfo[] }>('/ai/models'),
+  // The one investigation replay (#4389). A 404 is "no investigation replay".
+  getInvestigationReplay: () => api.get<InvestigationReplayResponse>('/ai/investigation-replay'),
+  startInvestigationReplay: (body: Schema<'InvestigationReplayStart'>) =>
+    api.post<InvestigationReplayResponse>('/ai/investigation-replay', body),
+}
+
+export interface IngestionJob {
+  job_id: string
+  filename: string
+  format: string
+  data_type: string
+  status: 'running' | 'succeeded' | 'failed'
+  determinate: boolean // false for CSV/JSONL — row count unknown until read ends
+  processed: number
+  total: number
+  created_at: string
+  finished_at: string | null
+  message: string
+  error: string | null
+  stats: Record<string, number>
+}
+
+export const ingestionApi = {
+  listS3Files: (prefix?: string) =>
+    api.get('/ingest/s3-files', { params: { prefix: prefix ?? '' } }),
+  ingestS3File: (key: string) =>
+    api.post('/ingest/s3-file', { key }),
+  // returns once the body is spooled; the ingest runs as a background job
+  uploadFile: (file: File, dataType: string = 'finding', sourceSystem?: string) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('data_type', dataType)
+    if (sourceSystem) formData.append('source_system', sourceSystem)
+    return api.post<IngestionJob>('/ingest/upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 0,
+    })
+  },
+  // closed, classified records from a configured Defender or Sentinel, read into memory
+  importConnectedHistory: (source: ConnectedHistorySource, days: number) =>
+    api.post<IngestionJob>('/ingest/history/connected', { source, days }),
+  listJobs: () => api.get<IngestionJob[]>('/ingest/jobs'),
+  getJob: (jobId: string) => api.get<IngestionJob>(`/ingest/jobs/${jobId}`),
+  // a fixed set of example alerts, stored as findings the daemon triages
+  sampleAlerts: () => api.get<SampleAlertsStatus>('/ingest/sample-alerts'),
+  loadSampleAlerts: () => api.post<SampleAlertsStatus>('/ingest/sample-alerts'),
+  clearSampleAlerts: () => api.delete<SampleAlertsCleared>('/ingest/sample-alerts'),
+}
+
+export type ConnectedHistorySource = Schema<'ConnectedHistoryRequest'>['source']
+export type SampleAlertsStatus = Schema<'SampleAlertsStatus'>
+export type SampleAlertsCleared = Schema<'SampleAlertsCleared'>
+
+export interface BudgetSettings {
+  default_vk: string
+}
+
+interface BifrostBudgetTier {
+  id: string
+  max_limit: number
+  current_usage: number
+  reset_duration: string
+  calendar_aligned: boolean
+  last_reset: string
+}
+
+export interface BifrostRateLimit {
+  id: string
+  token_max_limit: number
+  token_current_usage: number
+  token_reset_duration: string
+  request_max_limit: number | null
+  request_current_usage: number
+  request_reset_duration: string | null
+}
+
+export interface BudgetQuotaResponse {
+  configured: boolean
+  available?: boolean
+  virtual_key_id?: string
+  message?: string
+  quota?: {
+    virtual_key_name: string
+    is_active: boolean
+    budgets: BifrostBudgetTier[]
+    rate_limit?: BifrostRateLimit
+  }
+}
+
+export const budgetsApi = {
+  get: () => api.get<BudgetSettings>('/analytics/budget'),
+  set: (payload: BudgetSettings) =>
+    api.put<BudgetSettings>('/analytics/budget', payload),
+  getQuota: () => api.get<BudgetQuotaResponse>('/analytics/budget/quota'),
+}
+
+/** One tally in `agent_agreement` (core/reporting/analytics_service.py): overall, or one workflow. Rates are fractions from 0 to 1. */
+export interface AgreementTally {
+  agreed: number
+  disagreed: number
+  agreement_rate: number | null
+  /** 95% Wilson range on agreement; null with no scored closes. Not the false-close range below. */
+  agreement_wilson_low: number | null
+  agreement_wilson_high: number | null
+  abstained: number
+  closed_without_determination: number
+  closed_by_agent_alone: number
+  agreed_unchecked: number
+  answered: number
+  false_closes: number
+  false_close_rate: number | null
+  wilson_low: number | null
+  wilson_high: number | null
+  /** Agreed and disagreed by the run's stored step, then stored band; sums with no_step to agreed + disagreed. */
+  by_step_score?: Record<string, Record<StepBand, BandAgreement>>
+  /** Agreed and disagreed whose run named no step. */
+  no_step?: { agreed: number; disagreed: number }
+}
+
+/** A stored step-score band: none is no factors in force; unknown, none and unscored are counted apart. */
+export type StepBand = 'high' | 'medium' | 'low' | 'unknown' | 'none' | 'unscored'
+
+/** One band's judged closes, with the server's rate and 95% Wilson range (null with none judged). */
+export interface BandAgreement {
+  agreed: number
+  disagreed: number
+  rate: number | null
+  wilson_low: number | null
+  wilson_high: number | null
+}
+
+/** One model's tally within a workflow: the model its investigate runs' spend recorded. */
+export interface ModelAgreement extends AgreementTally {
+  model: string
+}
+
+/** One workflow's tally. `overall` is the same shape without a workflow id. */
+export interface WorkflowAgreement extends AgreementTally {
+  workflow_id: string
+  /** The same tally split by the model that ran each investigation. */
+  by_model: ModelAgreement[]
+  /** Closes and draws whose run used more than one model, or recorded none. */
+  unattributed: number
+}
+
+/** How one kind of held dismissal's cases stand now. */
+export interface AfterHold {
+  open: number
+  not_real: number
+  real: number
+  no_determination: number
+  by_agent: number
+}
+
+/** One workflow's scored runs of one step in the window, from workflow_runs.step_score (#5276). */
+export interface StepScoreTally {
+  bands: Record<StepBand, number>
+  held_by_bar: number
+  /** Held by the workflow's priority cap (#5770). */
+  held_by_cap: number
+  passed_bar: number
+  held_by_autonomy: number
+  after_hold: { bar: AfterHold; cap: AfterHold; autonomy: AfterHold }
+}
+
+export interface AgentAgreement {
+  overall?: AgreementTally
+  by_workflow: WorkflowAgreement[]
+  /** By workflow, then by stored step: dismissal (also every row without one), blocked_attempt, or any other. */
+  step_scores: Record<string, Record<string, StepScoreTally>>
+}
+
+export const analyticsApi = {
+  /** GET /analytics/agreement; the route returns an untyped dict, so the block is typed here. */
+  getAgreement: (timeRange: '24h' | '7d' | '30d' | 'all' = '30d') =>
+    api
+      .get<Partial<AgentAgreement>>('/analytics/agreement', { params: { time_range: timeRange } })
+      .then((res): AgentAgreement => ({
+        overall: res.data.overall,
+        by_workflow: res.data.by_workflow ?? [],
+        step_scores: res.data.step_scores ?? {},
+      })),
+}
+
+export const storageApi = {
+  getStatus: () => api.get('/storage/status'),
+  getHealth: () => api.get('/storage/health'),
+  reconnect: () => api.post('/storage/reconnect'),
+}
+
+export const attackApi = {
+  getTechniqueRollup: (
+    min_confidence: number = 0.0,
+    time_range: string = 'all',
+    run_id?: string,
+  ) =>
+    api.get('/attack/techniques/rollup', {
+      params: {
+        min_confidence,
+        time_range,
+        ...(run_id ? { run_id } : {}),
+      },
+    }),
+  
+  getFindingsByTechnique: (technique_id: string, min_confidence: number, time_range: string) =>
+    api.get(`/attack/techniques/${technique_id}/findings`, { params: { min_confidence, time_range } }),
+}
+
+export const timelineApi = {
+  
+  
+  getTimelineRange: (params: {
+    start?: string
+    end?: string
+    severity?: string
+    data_source?: string
+    limit?: number
+  }) => api.get('/timeline/range', { params }),
+  
+}
+
+/** A live rule only Vigil runs: Stop halts its detection. */
+export interface OverlayOnlyRule {
+  id: number
+  name: string
+  language: string
+  /** Its format has a deploy target Vigil deploys to, so it can open a deploy pull request. */
+  deploy_target: boolean
+  /** Why its format's deploy target is refused (not a GitHub repo); null when it isn't. */
+  target_refused: string | null
+  /** What its deploy pull request came to on its current version; null before one.
+   *  On a failure, error is the raw line and reason says what a person can do.
+   *  supersede_error: closing an older version's PR failed (retried next sweep); the PR still stands. */
+  deploy: {
+    version: number
+    at: string
+    pr_url?: string
+    in_repo?: string
+    error?: string
+    reason?: string
+    supersede_error?: string
+  } | null
+}
+
+/** One open rule-health flag: a check on a live rule that went pass -> fail. */
+export interface HealthEntry {
+  change_id: number
+  rule_id: number
+  name: string
+  tool: string
+  status: string
+  /** A check key; or Vigil's own move, its change_id negative: 'revert' (live -> shadow) or 'off' (turned off from live or shadow). */
+  check: string
+  reason: string | null
+  since: string
+  read: boolean
+}
+
+/** Each rollout metric carries where its numbers come from and what they can't say. */
+interface MetricNotes { source: string; unknown: string[] }
+
+/** One SIEM's active copies of the rules declaring a technique. */
+export interface CoverageSiem {
+  copies: number
+  proven: number
+  /** Copies whose latest version caught a real attack step. */
+  caught: number
+  failing: number
+  state: 'proven' | 'unproven'
+}
+
+export type CoverageState = 'proven' | 'unproven' | 'no_rule'
+export type CoverageSiemName = 'elastic' | 'splunk' | 'wazuh'
+
+/** One ATT&CK technique on the coverage heat map. */
+export interface CoverageCell {
+  technique: string
+  name: string
+  tactic: string
+  state: CoverageState
+  rules: number
+  disabled: number
+  /** Active rules declaring it that the import check holds from coverage. */
+  held: number
+  seen: number
+  replayed: number
+  /** Active rules whose latest version caught a real attack step, counted once across copies. */
+  caught: number
+  /** Every caught rule's pass is older than caught_max_days: still caught, not a state. */
+  caught_stale: boolean
+  /** The newest caught pass, or null. */
+  caught_at: string | null
+  siems: Partial<Record<CoverageSiemName, CoverageSiem>>
+}
+
+export type LayerState = 'validated' | 'partial' | 'present' | 'no_detection' | 'not_checked'
+export type LayerMark = 'tested_missed' | 'shadow' | 'not_observable' | 'tactic_level'
+
+/** A compose emulation run in a cell's evidence; run_id is null when it ran on a Case the reader can't read. */
+export interface LayerRun {
+  run_id: string | null
+  restricted?: boolean
+  /** A run's; an engagement's carries engagement_id and ended_at instead (#5398). */
+  finished_at?: string
+  engagement_id?: string
+  ended_at?: string
+  hosts: string[]
+  steps_caught: number
+  steps_run: number
+}
+
+/** A SIEM rule declaring the technique, with its checks. */
+export interface LayerRule {
+  rule_id: number
+  name: string
+  runs: string | null
+  sees: string | null
+  caught: string | null
+  caught_at: string | null
+  /** A pass older than caught_max_days, judged when read (kept records too). */
+  stale?: boolean
+  shadow?: boolean
+}
+
+/** One layer's answer for one technique. */
+export interface LayerCell {
+  state: LayerState
+  marks?: LayerMark[]
+  reason?: string
+  evidence?: {
+    rules?: LayerRule[]
+    blind_spot?: string[]
+    labelled?: number
+    loglm_flags?: number
+    newest_run?: LayerRun
+    older_runs?: LayerRun[]
+  }
+}
+
+/** A row of the by-layer map: a SIEM, an alert source, LogLM, or every layer together (last). */
+export interface CoverageLayer {
+  layer: string
+  kind: 'siem' | 'alerts' | 'loglm' | 'combined'
+  reads: string
+  rules?: number
+  observable?: string
+  state?: 'not_checked'
+  reason?: string
+  judged_real?: LayerJudged
+}
+
+/** A layer's findings in the window and their determinations, as the Accurate check reads them. */
+export interface LayerJudged {
+  result: 'counted' | 'unknown' | 'not_checked'
+  reason: string
+  findings?: number
+  judged?: number
+  real?: number
+  not_real?: number
+  person?: number
+  agent?: number
+  emulation?: number
+}
+
+/** A run's id, or null and restricted when it ran on a Case the reader can't read. */
+export interface LayerRunId {
+  run_id: string | null
+  restricted?: boolean
+}
+
+/** The steps scored unknown in the newest run that tried a technique, each with its reason. */
+export interface LayerUnknown extends Partial<LayerRunId> {
+  engagement_id?: string
+  steps: number
+  reasons?: { technique: string; host: string | null; reason: string }[]
+  in_progress?: boolean
+}
+
+export interface LayerTechnique {
+  technique: string
+  name: string
+  tactic: string
+  layers: Record<string, LayerCell>
+  unknown?: LayerUnknown
+}
+
+/** One run's emulator reports never scored (with why) and handles still unfinished. */
+export interface LayerSetAside extends Partial<LayerRunId> {
+  /** A run's; an engagement's carries engagement_id and ended_at instead. */
+  finished_at?: string
+  engagement_id?: string
+  ended_at?: string
+  in_progress?: boolean
+  set_aside: { technique_id?: string; hostname?: string; tool?: string; reason: string }[]
+  unfinished: string[]
+}
+
+/** One step on a run's path: a scored step carries the checked layers crediting it, an unknown one its reason. */
+export interface LayerPathStep {
+  /** null on an engagement step with no technique: it counts toward depth, cited, never credited. */
+  technique: string | null
+  cited?: string[]
+  credit?: string
+  host: string | null
+  started_at: string | null
+  layers?: string[]
+  unknown?: string
+}
+
+/** emulation.paths (#5395): a run's steps in order of start, how far they ran before a layer credited one, and how long that took. */
+export interface LayerPath extends Partial<LayerRunId> {
+  /** A run's path; an engagement's carries engagement_id, ended_at and campaign instead. */
+  finished_at?: string
+  engagement_id?: string
+  ended_at?: string
+  campaign?: string | null
+  in_progress?: boolean
+  steps: LayerPathStep[]
+  scored: number
+  seen: boolean
+  /** Scored steps before the first credited one; null when unseen. */
+  depth: number | null
+  /** Index into steps of the first credited step. */
+  first_step: number | null
+  first_layers: string[]
+  seconds_to_first: number | null
+  first_finding_at?: string
+  time_not_read?: string
+  uncredited: { technique: string; host: string | null; started_at: string | null }[]
+  /** Layers whose read failed: they credit nothing on the path. */
+  not_checked?: Record<string, string>
+}
+
+export type LayerMoveKind = 'improved' | 'regressed' | 'newly_scored' | 'no_longer_scored'
+
+/** A kept Day 1 record with a by-layer body. */
+export interface LayerRecord {
+  record_id: string
+  recorded_at: string
+}
+
+/** compare_to: each cell of an older kept record against the live read (#5374). */
+export interface LayerComparison {
+  newer: { live: true } | LayerRecord
+  older: LayerRecord
+  counts: Record<LayerMoveKind | 'unchanged' | 'not_compared', number>
+  moves: { technique: string; name: string | null; layer: string; kind: LayerMoveKind; before: LayerState | null; after: LayerState | null }[]
+}
+
+/** history: each technique's state per layer in the newest kept records; states line up with records. */
+export interface LayerHistory {
+  depth: number
+  records: LayerRecord[]
+  techniques: { technique: string; name: string | null; states: Record<string, (LayerState | null)[]> }[]
+}
+
+export type CoverageScope = 'all' | 'emulated' | 'intel'
+
+/** by_layer on GET /detection-rules/coverage (#5135): each technique's state per detection layer. With no
+ * threat intelligence connected, an intel scope carries intel.connected false and a note, and no map. */
+export interface CoverageByLayer {
+  scope: CoverageScope | 'techniques'
+  intel?: { connected: boolean; named_by?: Record<string, unknown> }
+  note?: string
+  window_days?: number
+  layers?: CoverageLayer[]
+  unlabelled?: string[]
+  unresolved_findings?: number
+  emulation?: { runs: number; error?: string; note?: string; set_aside?: LayerSetAside[]; paths?: LayerPath[] }
+  techniques?: LayerTechnique[]
+  tactics?: string[]
+  measures?: {
+    techniques: number
+    validated: Record<string, number>
+    validated_by_one_layer: number
+    present_never_validated: number
+    not_observable: number
+    /** Per layer, the techniques the combined row validates that it would not without that layer. */
+    lift?: Record<string, number>
+    validated_only_by?: Record<string, string[]>
+    /** Per row, validated techniques marked tactic_level (#5370); absent on a record kept before it. */
+    validated_on_tactic_labels?: Record<string, number>
+    /** Equals lift.loglm. */
+    loglm_lift?: number
+    /** How many of loglm_lift's techniques rest on tactic labels alone. */
+    loglm_lift_on_tactic_labels?: number
+  }
+  comparison?: LayerComparison | null
+  history?: LayerHistory
+  source: string
+}
+
+/** An engagement (#5396): an attack Vigil did not start, its window, scope and attacker. */
+export interface Engagement {
+  engagement_id: string
+  name: string
+  start: string
+  end: string
+  scope: string[]
+  attacker: string[]
+  recorded_by: string
+  ended_at: string | null
+  ended_by: string | null
+  created_at: string
+  updated_at: string
+  /** On GET /engagements only. */
+  steps?: { kept: number; set_aside: number }
+}
+
+/** A declared crown jewel an engagement's scope touches; none is refused. */
+export interface EngagementCrownJewel {
+  selector: string
+  name: string
+  mission?: string
+  zone?: string
+  why?: string
+  value: string
+}
+
+export interface EngagementDraft {
+  name: string
+  start: string
+  end: string
+  scope: string[]
+  emulation_hosts: string[]
+  attacker: string[]
+}
+
+/** POST /engagements/check: each field the server would refuse, with why; stores nothing. */
+export interface EngagementCheck {
+  ok: boolean
+  errors: Partial<Record<'name' | 'start' | 'end' | 'scope' | 'attacker', string>>
+  scope?: string[]
+  crown_jewels?: EngagementCrownJewel[]
+  attacker?: string[]
+}
+
+export type EngagementVerdict = 'rule' | 'loglm' | 'both' | 'missed' | 'unknown'
+
+/** One stored step: a kept one carries its verdict and citations, a set-aside one its kind and reason. */
+export interface EngagementStep {
+  key: string
+  id?: string
+  technique_id?: string
+  hostname?: string
+  address?: string
+  subject?: string
+  campaign?: string
+  parent?: string
+  agent?: string
+  action?: string
+  started_at: string | null
+  ended_at: string | null
+  exit?: number | null
+  verdict?: EngagementVerdict
+  citations?: { finding_id?: string; data_source?: string; [k: string]: unknown }[]
+  technique_coverage?: string
+  set_aside?: string
+  reason?: string
+}
+
+export interface EngagementImport {
+  posted: number
+  taken: number
+  set_aside: number
+  refused: number
+  replaced: number
+  duplicates_in_post: number
+  refusals: { index: number; reason: string; id?: string }[]
+  steps_stored: number
+}
+
+/** A path's figures in a comparison, set beside the other's and never diffed. */
+export interface EngagementPathFigures {
+  campaign: string | null
+  steps: number
+  scored: number
+  seen: boolean
+  depth: number | null
+  first_layers: string[]
+  seconds_to_first: number | null
+}
+
+/** GET /engagements/{id}: the result (#5398). */
+export interface EngagementResult {
+  engagement: Engagement
+  steps: {
+    kept: number
+    by_verdict: Partial<Record<EngagementVerdict, number>>
+    no_technique: number
+    unknown_by_reason: Record<string, number>
+    rescored: number
+    offset: number
+    limit: number
+    page: EngagementStep[]
+  }
+  set_aside: { total: number; by_kind: Record<string, number>; steps: EngagementStep[] }
+  raised: {
+    read: number
+    cut_off: boolean
+    note?: string
+    by_data_source: Record<string, number>
+    newest: { finding_id: string; data_source: string; timestamp: string }[]
+  }
+  by_layer: CoverageByLayer
+  paths: LayerPath[]
+  comparison?: {
+    compared_to: Pick<Engagement, 'engagement_id' | 'name' | 'start' | 'end'>
+    scopes_equal: boolean
+    scope: string
+    counts?: LayerComparison['counts']
+    moves?: LayerComparison['moves']
+    paths: { this: EngagementPathFigures[]; compared_to: EngagementPathFigures[] }
+  }
+}
+
+/** GET /detection-rules/coverage: ATT&CK coverage by technique and SIEM (#4103). */
+export interface DetectionCoverage {
+  techniques: CoverageCell[]
+  tactics: string[]
+  /** Every SIEM with a listed (active or disabled) rule, in order, whether or not its rules declare a technique. */
+  siems: CoverageSiemName[]
+  summary: Record<CoverageState, number>
+  /** Techniques with any caught rule. */
+  caught_techniques: number
+  /** Techniques whose every caught rule's pass is stale. */
+  caught_stale_techniques: number
+  /** Days a Caught pass counts as fresh (the rollout limit in force). */
+  caught_max_days: number
+  /** Technique ids in the order to emulate next: no rule, unproven, proven with nothing caught, caught with every catch stale, then the rest. */
+  emulate_next: string[]
+  rule_total: number
+  mapped: number
+  source: string
+  /** Only when asked for with by_layer, a scope or techniques. */
+  by_layer?: CoverageByLayer
+}
+
+/** GET /detection-rules/metrics: the rollout's success metrics from stored data. */
+export interface DetectionMetrics {
+  generated_at: string
+  gap_to_shadow: MetricNotes & { gaps: number; closed: number; median_hours: number | null; within_target: number; target_hours: number }
+  shadow_to_live: MetricNotes & { promoted: number; promoted_by_vigil: number; median_hours: number | null; in_shadow: number; exit_criteria: string }
+  live_health: MetricNotes & { live_rules: number; passing: number; proven: number; not_seen: number; broken: number; share: number | null; target: number; blind_spots: number; rules_starved: number }
+  first_week: MetricNotes & {
+    started_at: string | null
+    ends_at: string | null
+    week_over: boolean
+    silent: number
+    no_data: number
+    never_firing: number
+    first_found_day: Partial<Record<'silent' | 'no_data' | 'never_firing', number>>
+  }
+  search_budget: MetricNotes & {
+    integrations: Record<string, { searches_last_hour: number; max_searches_per_hour: number }>
+    throttle_errors: number
+  }
+}
+
+export interface HealthInbox {
+  /** Unread entries, newest first; empty when the summary stands for them. */
+  entries: HealthEntry[]
+  /** The newest few read entries, for the panel's Earlier row. */
+  earlier: HealthEntry[]
+  earlier_total: number
+  total: number
+  unread: number
+  /** Past five unread: the unread count by check and the rules they name. */
+  summary: { count: number; by_check: Record<string, number>; rules: number; rule_ids: number[]; since: string } | null
+}
+
+/** One notice addressed to the signed-in person. */
+export interface Notice {
+  id: number
+  kind: string
+  title: string
+  message: string
+  /** An in-app path ('/cases?x=1'), when the notice has one. */
+  link: string | null
+  priority: string
+  read: boolean
+  created_at: string
+}
+
+/** GET /notices: the person's notices and the live warnings computed on this request. */
+export interface Notices {
+  /** Unread, newest first. */
+  notices: Notice[]
+  /** The newest few read ones, for the panel's Earlier row. */
+  earlier: Notice[]
+  unread: number
+  total: number
+  conditions: { message: string; link?: string | null }[]
+}
+
+/** One stage row of an overlay rule: a move between stages, by Vigil or a person. */
+export interface RuleStageRow {
+  stage_id: number
+  version: number
+  /** null on the rule's first row. */
+  from_stage: 'shadow' | 'live' | 'off' | null
+  to_stage: 'shadow' | 'live' | 'off'
+  /** 'system' for Vigil's own moves, else the person's username. */
+  actor: string
+  reason: string
+  at: string
+}
+
+export interface RuleStages {
+  rule_id: number
+  /** Newest first. */
+  stages: RuleStageRow[]
+  /** A person's Revert holds it in shadow until a person releases it. */
+  held: boolean
+}
+
+/** What a person's Revert or release wrote. `hold` is true while the rule is held in shadow. */
+export interface RuleStageChange {
+  success: boolean
+  rule_id: number
+  stage: 'shadow' | 'live' | 'off'
+  hold: boolean
+}
+
+/** One stored check on a rule version, as the sync and sweeps wrote it. */
+export interface RuleCheck {
+  result?: 'pass' | 'fail' | 'unknown' | string
+  reason?: string | null
+  checked_at?: string
+  [key: string]: unknown
+}
+
+/** GET /detection-rules/rules/{id}: one listed rule copy with its query and stored checks. */
+export interface RuleDetail {
+  rule_id: number
+  title: string
+  /** The copy's language: splunk, elastic, wazuh or sigma. */
+  source: string
+  /** 'overlay' for Vigil's own rules. */
+  tool: string
+  version: number
+  description: string
+  query: string
+  checks: Record<string, RuleCheck | undefined>
+  stage: 'shadow' | 'live' | 'off' | null
+  /** Oldest first, each with the proof the move was made on. */
+  stages: { version: number; stage: 'shadow' | 'live' | 'off'; proof: Record<string, unknown>; actor: string; reason: string; at: string }[]
+  /** The import check holds its latest version from coverage (checks.import says why). */
+  held: boolean
+  /** The latest version's parsed content (a Sigma rule's YAML as an object). */
+  content: Record<string, unknown>
+}
+
+/** checks['import'] on a repo rule version: whether it counts as coverage yet. */
+export interface ImportCheck {
+  result: 'pending' | 'passed' | 'flagged' | 'failed' | 'approved' | 'unchecked'
+  reason?: string
+  /** Flagged for absent fields: the fields each SIEM lacks. */
+  absent_fields?: Record<string, string[]>
+  /** Approved: who, when, and the state it was approved from. */
+  by?: string
+  at?: string
+  was?: { result?: string; reason?: string }
+}
+
+/** The gap a gaps-run proposal answers, as the run recorded it. */
+export interface ProposalGap {
+  kind: 'missed' | 'paper' | 'intel' | 'blind'
+  technique: string
+  count: number
+  confirmed: number
+  /** Missed runs by key: "hunt:<id>", "case:<id>". */
+  runs: string[]
+  /** Alerts on a paper-only technique, by finding id. */
+  alerts: string[]
+  /** The intrusion sets and reports that name an intel gap's technique. */
+  sources: string[]
+  /** How many of its Cases this reader can't read. */
+  runs_withheld?: number
+  /** Its alerts are hidden: the reader can't read findings. */
+  alerts_withheld?: boolean
+}
+
+/** One detection proposal as GET /detection-engineering/proposals lists it. */
+export interface ProposalRow {
+  proposal_id: string
+  title: string
+  technique: string | null
+  case_id: string | null
+  state: string
+  origin: { source?: string; rollout?: string; gap?: ProposalGap; [key: string]: unknown }
+  created_by: string
+  created_at: string
+  updated_at: string
+  /** The run the proposal was handed to, and the rule copies attached to it. */
+  run_id: string | null
+  rule_ids: number[]
+  /** The copy its stages follow: a SIEM's, else the Sigma form. */
+  rule_id: number | null
+  /** Its run's status: running, paused, completed, failed or cancelled. */
+  run_status: string | null
+  /** Its run still working as the backend counts it, which can outlast ``run_status``. */
+  run_working: boolean
+}
+
+export interface ProposalEvent {
+  id: number
+  from_state: string | null
+  to_state: string
+  actor: string
+  actor_kind: string
+  reason: string
+  at: string
+  evidence: { step?: string; run_id?: string; rule_ids?: number[]; [key: string]: unknown }
+  /** Whether the step judged the proposal's current text. */
+  judges_current_text?: boolean
+}
+
+/** GET /detection-engineering/proposals/{id}: the proposal with its text, copies and events. */
+export interface Proposal extends ProposalRow {
+  sigma: string
+  copies: Record<string, string>
+  events: ProposalEvent[]
+  /** The attached copies' stage rows, oldest first; kept after a copy is removed. */
+  stages: { rule_id: number; version: number; stage: 'shadow' | 'live' | 'off'; actor: string; reason: string; at: string }[]
+  /** Each "hunt:<id>" in its evidence, by hunt id; a hunt with no distil marker is absent. */
+  hunts: Record<string, HuntRunLink>
+}
+
+/** A hunt's run, from its distil marker; withheld when it ran on a Case the reader can't read. */
+export interface HuntRunLink {
+  run_id: string | null
+  withheld: boolean
+}
+
+/** A gaps-run proposal in brief, as a hunt or a rule reads the ones it led to or answers. */
+export interface LinkedProposal {
+  proposal_id: string
+  title: string
+  technique: string | null
+  state: string
+  created_at: string
+  run_id: string | null
+  run_status: string | null
+  run_working: boolean
+  rule_id: number | null
+  rule_ids: number[]
+  /** Each attached copy and its current stage; a removed one has ``status: 'removed'``. */
+  rules: { rule_id: number; name: string | null; language: string | null; status: string; version: number | null; stage: 'shadow' | 'live' | 'off' | null }[]
+  hunts: Record<string, HuntRunLink>
+}
+
+/** Why a proven hypothesis got no proposal, in the order the backend checks them. */
+export type NoProposalReason = 'outside_window' | 'no_technique' | 'unknown' | 'caught' | 'workflow_off' | 'held' | 'waiting' | 'below_floor'
+
+/** What a hunt run led to for detection (GET /detection-engineering/hunts/{run_id}). */
+export interface HuntDetections {
+  run_id: string
+  hunt_ids: string[]
+  proposals: LinkedProposal[]
+  /** Each proven hypothesis on a technique none of the proposals covers, and why. */
+  without: {
+    hunt_id: string
+    hypothesis_id: string
+    statement: string
+    techniques: string[]
+    trust: string
+    concluded_at: string
+    reason: NoProposalReason
+    detail: string
+  }[]
+}
+
+/** Detection proposals: rules Vigil or a person drafted, with every step on the record. */
+export const detectionEngineeringApi = {
+  /** Newest first. */
+  proposals: () => api.get<{ proposals: ProposalRow[] }>('/detection-engineering/proposals'),
+
+  proposal: (proposalId: string) => api.get<Proposal>(`/detection-engineering/proposals/${encodeURIComponent(proposalId)}`),
+
+  /** A proposal to prove an inventory Sigma rule, or its open one if it has one. */
+  fromRule: (ruleId: number) => api.post<Proposal>('/detection-engineering/proposals/from-rule', { rule_id: ruleId }),
+
+  /** Rejects a proposal; the reason is required and stays on its record. */
+  reject: (proposalId: string, reason: string) =>
+    api.post<Proposal>(`/detection-engineering/proposals/${encodeURIComponent(proposalId)}/reject`, { reason }),
+
+  /** What a hunt run led to: its proposals and their rules, and why a proven hypothesis got none. */
+  hunt: (runId: string) => api.get<HuntDetections>(`/detection-engineering/hunts/${encodeURIComponent(runId)}`),
+
+  /** The gaps-run proposals a rule copy answers, oldest first, each with its hunts. */
+  ruleProposals: (ruleId: number) => api.get<{ proposals: LinkedProposal[] }>(`/detection-engineering/rules/${ruleId}/proposals`),
+}
+
+/** The signed-in person's notices and live conditions (the bell's second source). */
+export const noticesApi = {
+  list: () => api.get<Notices>('/notices'),
+
+  /** Marks these of the person's own notices read, or all of them; returns the list. */
+  markRead: (ids: number[] | 'all') =>
+    api.post<Notices>('/notices/read', ids === 'all' ? { all: true } : { ids }),
+}
+
+/** One rule file a repo read found: its rules' language and techniques, and why it can't be picked. */
+export interface RuleLibraryFile {
+  path: string
+  name: string
+  language: string | null
+  techniques: string[]
+  keys: string[]
+  problem: string | null
+  /** A proposal adopted this rule at an earlier version: that version */
+  adopted_version?: number
+}
+
+export interface RuleLibraryChange {
+  path: string
+  name: string
+  problem?: string | null
+}
+
+export interface RuleLibraryRead {
+  repo: string
+  url: string
+  ref: string
+  path: string
+  commit: string
+  format: string
+  rule_files: number
+  folders: { folder: string; rules: RuleLibraryFile[] }[]
+  library: {
+    id: string
+    name: string | null
+    commit: string | null
+    changed: RuleLibraryChange[]
+    gone: RuleLibraryChange[]
+    new: RuleLibraryChange[]
+  } | null
+}
+
+export const detectionRulesApi = {
+  listSources: () => api.get('/detection-rules/sources'),
+
+  /** Every listed rule copy's health and its reason, worst first; one health's when given. */
+  rules: (params: { health?: string; tool?: string; q?: string; offset?: number; sort?: string; flag?: string; rules?: string; has_exceptions?: boolean; stage?: 'shadow' | 'live' | 'off' } = {}) =>
+    api.get('/detection-rules/rules', { params }),
+
+  /** The findings a rule copy raised in the fires window, newest first, as the rules list counts them. */
+  ruleFindings: (ruleId: number) => api.get(`/detection-rules/rules/${ruleId}/findings`),
+
+  /** A rule's stage history, newest first. */
+  ruleStages: (ruleId: number) => api.get<RuleStages>(`/detection-rules/rules/${ruleId}/stages`),
+
+  /** Moves a live rule to shadow and holds it there until a person releases it. */
+  revertRule: (ruleId: number, reason: string) =>
+    api.post<RuleStageChange>(`/detection-rules/rules/${ruleId}/revert`, { reason }),
+
+  /** One rule copy: its latest version's query, description and stored checks. */
+  rule: (ruleId: number) => api.get<RuleDetail>(`/detection-rules/rules/${ruleId}`),
+
+  /** Switches a shadow rule off and holds it there; a signed-in person only. */
+  switchOffRule: (ruleId: number, reason: string) =>
+    api.post<RuleStageChange>(`/detection-rules/rules/${ruleId}/switch-off`, { reason }),
+
+  /** Makes a held repo rule's latest version count as coverage; 409 when lint fails or it is not held. */
+  approveRule: (ruleId: number, reason: string) =>
+    api.post<{ success: boolean; rule_id: number; version: number; import: ImportCheck }>(`/detection-rules/rules/${ruleId}/approve`, { reason }),
+
+  /** Lifts a person's hold: the normal rollout applies to the rule again. */
+  releaseRule: (ruleId: number, reason: string) =>
+    api.post<RuleStageChange>(`/detection-rules/rules/${ruleId}/release`, { reason }),
+
+  /** The open rule-health flags, newest first, read or unread for the signed-in person. */
+  healthInbox: () => api.get<HealthInbox>('/detection-rules/health-inbox'),
+
+  /** The rollout's success metrics, each with its source and what it can't say. It
+   * reads 30 days of check changes, so it gets longer than the default timeout. */
+  metrics: () => api.get<DetectionMetrics>('/detection-rules/metrics'),
+
+  /** ATT&CK coverage by technique and SIEM: the heat map. */
+  coverage: () => api.get<DetectionCoverage>('/detection-rules/coverage'),
+  /** The same, with by_layer for a scope or these technique ids; a bad id is a 422. With the kept
+   * records' history, and compared with an older kept record when compareTo is given (404 / 400 on a bad one). */
+  coverageByLayer: (scope: CoverageScope, techniques?: string[], compareTo?: string) =>
+    api.get<DetectionCoverage>('/detection-rules/coverage', {
+      params: {
+        by_layer: true, history: true, ...(techniques?.length ? { techniques } : { scope }),
+        ...(compareTo ? { compare_to: compareTo } : {}),
+      },
+      paramsSerializer: { indexes: null },
+    }),
+
+  /** The newest 500 engagements (#5396; the route's most), each with its kept and set-aside step counts. */
+  engagements: () => api.get<{ engagements: Engagement[] }>('/detection-rules/engagements', { params: { limit: 500 } }),
+  /** One engagement's result; compareTo, another engagement, adds comparison. */
+  engagement: (id: string, params: { offset?: number; limit?: number; verdict?: EngagementVerdict; compare_to?: string } = {}) =>
+    api.get<EngagementResult>(`/detection-rules/engagements/${encodeURIComponent(id)}`, { params, timeout: 120000 }),
+  /** A draft read as recording would read it; stores nothing. */
+  checkEngagement: (draft: EngagementDraft) => api.post<EngagementCheck>('/detection-rules/engagements/check', draft),
+  recordEngagement: (draft: EngagementDraft) =>
+    api.post<{ engagement: Engagement; crown_jewels: EngagementCrownJewel[] }>('/detection-rules/engagements', draft),
+  changeEngagement: (id: string, draft: Partial<EngagementDraft>) =>
+    api.patch<{ engagement: Engagement; changed: string[]; crown_jewels: EngagementCrownJewel[] }>(`/detection-rules/engagements/${encodeURIComponent(id)}`, draft),
+  endEngagement: (id: string) => api.post<{ engagement: Engagement }>(`/detection-rules/engagements/${encodeURIComponent(id)}/end`),
+  /** At most 2,000 steps per post (the server's MAX_STEPS_PER_POST). */
+  importEngagementSteps: (id: string, steps: unknown[]) =>
+    api.post<EngagementImport>(`/detection-rules/engagements/${encodeURIComponent(id)}/steps`, { steps }, { timeout: 300000 }),
+
+  /** Marks these entries read for the signed-in person, or every open one; returns the inbox. */
+  markHealthRead: (changeIds: number[] | 'all') =>
+    api.post<HealthInbox>(
+      '/detection-rules/health-inbox/read',
+      changeIds === 'all' ? { all: true } : { change_ids: changeIds },
+    ),
+
+  /** An overlay copy's exceptions, active and removed, with per-day matches. */
+  exceptions: (ruleId: number) => api.get(`/detection-rules/rules/${ruleId}/exceptions`),
+
+  addException: (ruleId: number, data: { match: Record<string, string>; note: string }) =>
+    api.post(`/detection-rules/rules/${ruleId}/exceptions`, data),
+
+  removeException: (ruleId: number, exceptionId: number, reason: string) =>
+    api.delete(`/detection-rules/rules/${ruleId}/exceptions/${exceptionId}`, { params: { reason } }),
+  
+  
+  addSource: (data: {
+    name: string
+    source_type: 'git' | 'local'
+    format: 'sigma' | 'splunk' | 'elastic' | 'kql' | 'auto'
+    url?: string
+    path?: string
+    subdirectory?: string
+    story_subdirectory?: string
+    deploy_target?: boolean
+    github_enterprise?: boolean
+  }) => api.post('/detection-rules/sources', data),
+
+  /** Mark (or clear) the git source Vigil's live rules of its format go to. */
+  setDeployTarget: (sourceId: string, deployTarget: boolean, githubEnterprise?: boolean) =>
+    api.post(`/detection-rules/sources/${sourceId}/deploy-target`, {
+      deploy_target: deployTarget,
+      ...(githubEnterprise === undefined ? {} : { github_enterprise: githubEnterprise }),
+    }),
+  
+  /** Read a repo (new library) or a library (with its update diff) at the commit it is at now. A clone runs long. */
+  readLibrary: (data: { repo: string; format: string } | { source_id: string }) =>
+    api.post<RuleLibraryRead>('/detection-rules/libraries/read', data, { timeout: 0 }),
+
+  /** Import picked rule files at the commit read: a new library from repo, or an update to source_id. */
+  importLibrary: (data: { commit: string; picks: string[]; repo?: string; source_id?: string; name?: string; format?: string }) =>
+    api.post('/detection-rules/libraries/import', data, { timeout: 0 }),
+
+  /** Remove a rule library and its files (step-up gated). */
+  removeLibrary: (sourceId: string) => api.delete(`/detection-rules/libraries/${sourceId}`),
+
+  removeSource: (sourceId: string, deleteFiles: boolean = false) =>
+    api.delete(`/detection-rules/sources/${sourceId}`, { params: { delete_files: deleteFiles } }),
+  
+  // A clone or pull runs for minutes (the server allows 300 s per repository).
+  updateSource: (sourceId: string) =>
+    api.post(`/detection-rules/sources/${sourceId}/update`, undefined, { timeout: 0 }),
+  
+  updateAll: () => api.post('/detection-rules/update-all', undefined, { timeout: 0 }),
+  
+  getStats: () => api.get('/detection-rules/stats'),
+
+  /** Live overlay rules no SIEM rule runs: only Vigil detects with them. */
+  getOverlayOnly: () =>
+    api.get<{ rules: OverlayOnlyRule[] }>('/detection-rules/overlay-only'),
+
+  /** Queue a deploy pull request for these live overlay-only rules (all when none given). */
+  deployOverlayOnly: (ruleIds?: number[]) =>
+    api.post<{
+      /** Under Assist, the ones now waiting for a person's approval. */
+      asked?: { rule_id: number; action_id: string }[]
+      opened: { rule_id: number; pr_url?: string; in_repo?: string; supersede_error?: string }[]
+      failed: { rule_id: number; error: string; reason: string }[]
+      skipped: { rule_id: number; reason: string }[]
+    }>('/detection-rules/overlay-only/deploy', { rule_ids: ruleIds ?? null }),
+  
+  
+  reload: () => api.post('/detection-rules/reload'),
+
+  /** The proof card zip (signed proof-card/v1 JSON, its .sig, a PDF, the public key):
+   * these rule copies, or every SIEM and Vigil rule with coverage when none given. */
+  proofCard: (ruleIds?: number[]) =>
+    api.post<Blob>('/detection-rules/proof-card', { rule_ids: ruleIds ?? null }, { responseType: 'blob', timeout: 0 }),
+}
+
+export const localServicesApi = {
+  getSplunkStatus: () => api.get('/services/splunk/status'),
+  startSplunk: () => api.post('/services/splunk/start'),
+  stopSplunk: () => api.post('/services/splunk/stop'),
+  restartSplunk: () => api.post('/services/splunk/restart'),
+
+  // service names are allowlisted server-side
+  list: () => api.get('/services'),
+  getStatus: (name: string) => api.get(`/services/${name}/status`),
+  start: (name: string) => api.post(`/services/${name}/start`),
+  stop: (name: string) => api.post(`/services/${name}/stop`),
+  restart: (name: string) => api.post(`/services/${name}/restart`),
+
+  setAutostart: (services: string[]) => api.put('/services/autostart', { services }),
+}
+
+interface WorkflowPhase {
+  phase_id?: string
+  order?: number
+  agent_id: string
+  name: string
+  purpose?: string
+  steps: string[]
+  expected_output?: string
+  approval_required?: boolean
+}
+
+/** What POST /workflows/generate returns: a definition that is not saved anywhere. */
+export interface GeneratedDraft {
+  name: string
+  description: string
+  use_case?: string
+  trigger_examples?: string[]
+  phases: WorkflowPhase[]
+}
+
+/** What a hunt lead was shown before one decision. Mirrors `Digest` in
+ *  services/agent/plugins/hunt/types.ts; only what the console renders is typed. */
+export interface ReplayDigest {
+  iteration: number
+  narrative: string
+  hypotheses: { hypothesis_id: string; statement: string; status: string }[]
+  recent_evidence: { evidence_id: string; source_system: string; summary: string; salience: string; why_notable: string; instruction_like: boolean }[]
+  focus: { entity: string | null; hypothesis: string | null }
+  omitted: { count: number; evidence_ids: string[] }
+  open_questions: string[]
+  budget_remaining: { iterations: number; cost_usd: number }
+  directives: string[]
+  notes: string[]
+}
+export interface ReplayedDecision {
+  decision_id: string
+  iteration: number
+  action: string
+  target: string | null
+  cost_usd: number
+  /** False when the digest was not rebuilt exactly; always false now nothing is rebuilt. */
+  exact: boolean
+  /** Null: the digest builder went with the controller, so the record is shown as journaled. */
+  rebuilt: ReplayDigest | null
+  recorded: ReplayDigest
+  mismatch: string | null
+}
+export interface ReplayReport {
+  hunt_id: string
+  decisions: ReplayedDecision[]
+  reproduced: number
+  inexact: number
+  /** Read off the run's own recall event, not a live memory read. */
+  recalled: string[]
+}
+
+interface HuntDocument {
+  text: string
+  pages: number
+  condensed: boolean
+}
+
+export type InsiderLeads = Required<Schema<'InsiderLeadsBody'>>
+
+export const workflowApi = {
+  listAll: () => api.get('/workflows'),
+  /** The command bar's command names: the built-ins, and each custom agent's command that can run. */
+  commands: () => api.get<{ builtin: string[]; agents: { name: string; agent_id: string; agent_name: string }[] }>('/commands'),
+  get: (id: string) => api.get(`/workflows/${id}`),
+  /** Who runs it, its model, what it may do, where it stops and pauses; a hunt kind adds capabilities and pricing. */
+  preflight: (id: string) => api.get(`/workflows/${id}/preflight`),
+  /** The insider lead list: which findings count as leads, and who reads the cases they open (#4778). */
+  insiderLeads: () => api.get<InsiderLeads>('/workflows/threat-hunt/insider-leads'),
+  /** Replaces the list. Adding anything needs a person's own session; a refusal carries its reason. */
+  setInsiderLeads: (body: InsiderLeads) => api.put<InsiderLeads>('/workflows/threat-hunt/insider-leads', body),
+  /** Turns a workflow on or off. A 409 carries the reason it cannot be turned off. */
+  setEnabled: (id: string, enabled: boolean) => api.put(`/workflows/${id}/enabled`, { enabled }),
+  execute: (id: string, params: {
+    finding_id?: string
+    case_id?: string
+    context?: string
+    hypothesis?: string
+    /** Text a person attached (at most 64 KB), read by the run as material. */
+    document?: string
+    hypothesis_subjects?: Record<string, string[]>
+    iterations?: number
+    approve_hypotheses?: boolean
+    /** Run on a restricted case: the named one, or a new one only the starter reads. */
+    restricted?: boolean
+    /** A zone the applied site revision declares: the hunt's scope is its selectors. */
+    zone?: string
+  }) => api.post<{ run_id?: string; case_id?: string }>(`/workflows/${id}/execute`, params, { timeout: LLM_TIMEOUT }),
+  /** Reads an attached file on the server and keeps nothing. Over 64 KB it is condensed, and says so on line one. */
+  readHuntDocument: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return api.post<HuntDocument>('/workflows/threat-hunt/document', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: LLM_TIMEOUT,
+    })
+  },
+  // Read-only: is this report already hunted? Answers running | concluded | uncovered, each
+  // with a `proposal` body execute() accepts as-is. Never starts anything.
+  checkCoverage: (body: { report?: string; entity_keys?: string[]; techniques?: string[] }) =>
+    api.post('/workflows/threat-hunt/coverage', body, { timeout: LLM_TIMEOUT }),
+  // Read-only: a hunt on the data movement of each account the finding names, as an
+  // execute body on a restricted case. 400 with the reason when it names no account.
+  leadProposal: (findingId: string) =>
+    api.get<{ accounts: string[]; proposal: { hypothesis: string; hypothesis_subjects: Record<string, string[]>; approve_hypotheses?: boolean; restricted?: boolean; finding_id: string } }>(
+      '/workflows/threat-hunt/lead-proposal', { params: { finding_id: findingId } }),
+
+  // persisted to workflow_runs, so History lists past runs without retrieving
+  // every prompt transcript
+  listRuns: (id: string, params: { limit?: number; offset?: number; status?: string } = {}) =>
+    api.get(`/workflows/${id}/runs`, { params }),
+  // A hunt lists its newest rows; evidenceLimit asks for more of them.
+  getRun: (runId: string, evidenceLimit?: number) =>
+    api.get(`/workflows/runs/${runId}`, evidenceLimit ? { params: { evidence_limit: evidenceLimit } } : undefined),
+  // What one decision was shown, rebuilt against the record. Folds the whole ledger on
+  // the agent side, so it is asked for on a click and never on the getRun poll.
+  getReplay: (runId: string, decisionId: string) =>
+    api.get<ReplayReport>(`/workflows/runs/${runId}/replay`, { params: { decision_id: decisionId } }),
+  replayRun: (runId: string) => api.get(`/workflows/runs/${runId}/replay`),
+  verifyRun: (runId: string) => api.get(`/workflows/runs/${runId}/verify`),
+  /** One call as journaled: the query it sent and the result it got back. */
+  getCall: (runId: string, ref: string) => api.get(`/workflows/runs/${runId}/calls/${encodeURIComponent(ref)}`),
+  // Hides a finished run from History. The row and its ledger stay: what the
+  // agents did is still auditable by run_id after an operator tidies the list.
+  deleteRun: (runId: string) => api.delete(`/workflows/runs/${runId}`),
+
+  // Stop, as opposed to steer. Queues the abort so the run can settle itself and write
+  // a report, and escalates behind that: steer('abort') alone leaves a wedged worker running.
+  cancelRun: (runId: string, reason: string) =>
+    api.post(`/workflows/runs/${runId}/cancel`, { reason }),
+
+  // Another pass over the same ledger, for a finished run whose write-up reads badly.
+  // The timeout sits above the backend's own 180s so its answer — the account is still
+  // being written, reopen the run for it — is what an operator sees, not a client giving up.
+  narrateRun: (runId: string) =>
+    api.post(`/workflows/runs/${runId}/narrate`, null, { timeout: LLM_TIMEOUT + 20_000 }),
+
+  // Steer a run that is already going. Queued rather than journalled: the worker holding
+  // the ledger is what turns a directive into an event on it. `fields` carries the typed
+  // half — the entity a benign suppresses, the grant an extend buys — which prose in
+  // `text` cannot say unambiguously, and which the run's regex used to have to guess at.
+  steer: (runId: string, kind: string, text = '', fields?: Record<string, unknown>) =>
+    api.post(`/agent-runs/${runId}/directives`, { kind, text, ...(fields && { fields }) }),
+
+  createCustom: (data: {
+    name: string
+    description: string
+    use_case?: string
+    trigger_examples?: string[]
+    phases: WorkflowPhase[]
+  }) => api.post('/workflows/custom', data),
+  updateCustom: (id: string, data: Partial<{
+    name: string
+    description: string
+    use_case: string
+    trigger_examples: string[]
+    phases: WorkflowPhase[]
+    is_active: boolean
+  }>) => api.put(`/workflows/custom/${id}`, data),
+  deleteCustom: (id: string) => api.delete(`/workflows/custom/${id}`),
+
+  generate: (description: string) =>
+    api.post('/workflows/generate', { description }, { timeout: LLM_TIMEOUT }),
+}
+
+// The autonomy ceiling (#2918). Stop is orchestratorApi.kill; PUT has no stopped field.
+export type Ceiling = Schema<'CeilingResponse'>
+export type ToolClass = Schema<'ToolClassEntry'>
+export type EffectClass = NonNullable<ToolClass['effect_class']>
+export type ToolBindingBody = Schema<'BindingBody'>
+// What Vigil holds from Entra, Okta and Falcon (#4743): read only, findings.read.
+export type EntityFacts = Schema<'EntityFactsResponse'>
+export const entityFactsApi = {
+  get: (limit = 100) => api.get<EntityFacts>('/v1/entity-facts', { params: { limit } }),
+}
+
+// The rule-rollout limits (#4058): promotion cap, days in shadow, hits a day. The SIEM
+// Quiet/Noisy/Silent thresholds ride along read only; they are edited on the integration.
+export type RolloutLimits = Schema<'RolloutLimitsResponse'>
+// Which outside tools are emulators, and the one host list they run on (#5061).
+export type Emulation = Schema<'EmulationResponse'>
+export const autonomyApi = {
+  emulation: () => api.get<Emulation>('/autonomy/emulation'),
+  updateEmulation: (body: Schema<'EmulationBody'>) => api.put<Emulation>('/autonomy/emulation', body),
+  rolloutLimits: () => api.get<RolloutLimits>('/autonomy/rollout-limits'),
+  updateRolloutLimits: (body: Schema<'RolloutLimitsBody'>) =>
+    api.put<RolloutLimits>('/autonomy/rollout-limits', body),
+  get: () => api.get<Ceiling>('/autonomy'),
+  update: (body: Schema<'CeilingBody'>) => api.put<Ceiling>('/autonomy', body),
+  resume: () => api.post<Ceiling>('/autonomy/resume'),
+  tools: () => api.get<ToolClass[]>('/autonomy/tools'),
+  // definition_hash is the definition the person was shown; a changed one answers 409 (#5300)
+  classifyTool: (name: string, effect_class: EffectClass, definition_hash?: string | null) =>
+    api.put<ToolClass>(`/autonomy/tools/${encodeURIComponent(name)}`, { effect_class, definition_hash }),
+  // The capability a tool answers (#5312): null puts the shipped binding back, {} binds nothing
+  bindTool: (name: string, binding: ToolBindingBody | null) =>
+    api.put<ToolClass>(`/autonomy/tools/${encodeURIComponent(name)}`, { binding }),
+  capabilities: () => api.get<string[]>('/autonomy/capabilities'),
+  // tier null follows the fleet; the server decides whether the change is a raise
+  setWorkflow: (id: string, body: Schema<'WorkflowAutonomyBody'>) =>
+    api.put<Ceiling>(`/autonomy/workflows/${encodeURIComponent(id)}`, body),
+  // Clears the stop's hold and runs the row at once, as the person releasing it.
+  releaseHeld: (actionId: string) =>
+    api.post<Ceiling>(`/autonomy/held/${encodeURIComponent(actionId)}/release`),
+  releaseAllHeld: () => api.post<Ceiling>('/autonomy/held/release'),
+  // What saving component as provider/model would do to Act workflows; the save's own judgement, nothing stored.
+  previewModelChange: (component: string, provider_id: string, model_id: string) =>
+    api.get<ModelChangePreview>('/autonomy/model-change', { params: { component, provider_id, model_id } }),
+}
+export type ModelChangePreview = Schema<'ModelChangePreview'>
+
+export interface OrchestratorStatus {
+  enabled?: boolean
+  waiting_approval: number
+  paused: number
+  oldest_parked_age_seconds: number | null
+  // Absent when the API has no orchestrator to ask; a banner then claims nothing.
+  cost: { hourly_paused?: boolean; hourly_cost_usd?: number; hourly_limit_usd?: number }
+}
+
+export const orchestratorApi = {
+  // What keeps alerts from moving, for the banners and the status line.
+  getStatus: () => api.get<OrchestratorStatus>('/orchestrator/status'),
+  kill: () => api.post('/orchestrator/kill'),
+  purgeAll: () => api.post('/orchestrator/investigations/purge'),
+  // Queues a run as a Human Ask. no_case is only for the MITRE analyst (Emulate).
+  investigate: (body: { workflow_id: string; hypothesis: string; no_case?: boolean }) =>
+    api.post<{ success: boolean; message: string }>('/orchestrator/investigations', body),
+}
+
+/** The trail filter (core.audit.trail.make_query): the list and the export send the same one. */
+export type AuditFilter = Omit<
+  NonNullable<operations['get_api_audit_export']['parameters']['query']>,
+  'after'
+>
+
+/** A principal an entry names, read from principals when the entry is read (#3308). */
+export interface AuditPrincipal {
+  id: string
+  label: string | null
+  kind: string | null
+  deleted: boolean
+  erased: boolean
+}
+
+export interface AuditEntry {
+  seq: number
+  occurred_at: string
+  late: boolean
+  entry_hash: string
+  payload: Record<string, unknown>
+  // A narrowed entry (restricted) leaves these off.
+  source_ip?: string | null
+  actor_text: string | null
+  operator_text?: string | null
+  attempted_name?: string | null
+  personal?: unknown
+  actor?: AuditPrincipal | null
+  on_behalf_of?: AuditPrincipal | null
+  /** What the entry was, in words, from the server. */
+  sentence?: string
+  /** About a restricted case the reader can't read: who and when only (#4362). */
+  restricted?: boolean
+}
+
+export interface AuditTip { seq: number; hash: string }
+
+/** The feed as the Audit section sees it: no host, no certificates (#3191). */
+export interface AuditFeedHealth {
+  enabled: boolean
+  behind: number | null
+  last_delivered_at: string | null
+  last_delivered_seq: number | null
+  last_error: string | null
+  /** A restore entry not yet pushed, polled or exported. */
+  unconfirmed: number | null
+  /** New entries are refused until the push carries it, for up to 30 seconds. */
+  paused: boolean
+  /** Entries waiting to be recorded late. Open collapse windows are not counted. */
+  held: number | null
+  /** When the oldest waiting entry happened. Null when none is waiting. */
+  held_since: string | null
+}
+
+export interface AuditVerify {
+  first: number | null
+  last: number | null
+  first_bad: number | null
+  reason: string
+  ok: boolean
+}
+
+export interface AuditErasure {
+  principal_id: string
+  on: string
+  unconfirmed: boolean
+}
+
+export interface AuditRetention {
+  effective_days: number | null
+  pending_days: number | null
+  pending_on: string | null
+  unconfirmed: boolean
+  erasure_unconfirmed: boolean
+  /** Why a due erasure is waiting (the list can't be written); null when fine. */
+  blocked: string | null
+  erasures: AuditErasure[]
+}
+
+export const AUDIT_PAGE = 100
+
+/** The filter as query params, empty ones left out. */
+export function auditParams(filter: AuditFilter): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(filter)) {
+    const text = value == null ? '' : String(value).trim()
+    if (text) out[key] = text
+  }
+  return out
+}
+
+export const auditApi = {
+  entries: (filter: AuditFilter, after?: number, limit = AUDIT_PAGE) => {
+    const rest = () =>
+      api.get<{ entries: AuditEntry[]; tip: AuditTip; feed?: AuditFeedHealth }>('/audit/entries', {
+        params: { ...auditParams(filter), ...(after != null ? { after } : {}), limit },
+      })
+    // the facade has no filter: a filtered read stays on REST
+    if (Object.keys(auditParams(filter)).length) return rest()
+    return graftRead('audit.entries', rest, (ops) => ops.Audit.entries(after ?? 0, limit))
+  },
+  exportTrail: (filter: AuditFilter) =>
+    api.get<Blob>('/audit/export', { params: auditParams(filter), responseType: 'blob' }),
+  /** Export the filter and save it as an NDJSON file. */
+  download: async (filter: AuditFilter, filename = 'audit.ndjson') => {
+    const res = await auditApi.exportTrail(filter).catch(async (e) => {
+      // a blob response carries its error body as a Blob; read it so the caller sees the detail
+      const data = e?.response?.data
+      if (data instanceof Blob) {
+        try { e.response.data = JSON.parse(await data.text()) } catch { /* not JSON */ }
+      }
+      throw e
+    })
+    const url = URL.createObjectURL(res.data)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    a.click()
+    URL.revokeObjectURL(url)
+  },
+  verify: (first?: number, last?: number) => {
+    const rest = () => api.get<AuditVerify>('/audit/verify', { params: { first, last } })
+    if (first !== undefined || last !== undefined) return rest()
+    return graftRead('audit.verify', rest, (ops) => ops.Audit.verify())
+  },
+  retention: () => api.get<AuditRetention>('/audit/retention'),
+  saveRetention: (days: number) => api.put<AuditRetention>('/audit/retention', { days }),
+  erasePrincipal: (principal_id: string, reason: string) =>
+    api.post<AuditRetention>('/audit/erasure', { principal_id, reason }),
+}
+
+export interface FederationSourceView {
+  source_id: string
+  enabled: boolean
+  interval_seconds: number
+  max_items: number
+  min_severity: string | null
+  cursor: Record<string, unknown> | null
+  last_poll_at: string | null
+  last_success_at: string | null
+  last_error: string | null
+  consecutive_errors: number
+  /** Seconds since the last successful poll; null until one has succeeded. Absent on a PATCH response. */
+  lag_seconds?: number | null
+  /** The server's read of "has not kept up with interval_seconds". Absent on a PATCH response. */
+  quiet?: boolean
+  is_configured: boolean
+  default_interval_seconds: number
+}
+
+interface FederationListResponse {
+  sources: FederationSourceView[]
+  global: { enabled: boolean }
+}
+
+export interface AuditFeed {
+  enabled: boolean
+  host: string
+  port: number | null
+  ca_set: boolean
+  client_cert_set: boolean
+  last_delivered_at: string | null
+  last_delivered_seq: number | null
+  last_error: string | null
+  behind: number
+  tip_seq: number
+}
+
+export const auditFeedApi = {
+  get: () => api.get<AuditFeed>('/audit/feed'),
+  save: (body: {
+    enabled: boolean
+    host: string
+    port: number | null
+    ca_pem: string | null
+    client_cert_pem: string | null
+    client_key_pem: string | null
+  }) => api.put<AuditFeed>('/audit/feed', body),
+  test: () => api.post<{ ok: boolean }>('/audit/feed/test'),
+}
+
+/** States from core/integrations/health.py judge. The client does not derive one. */
+export type IntegrationHealthState =
+  | 'healthy'
+  | 'no_attempt'
+  | 'unhealthy'
+  | 'failing_once'
+  | 'requires_test'
+  | 'not_checked'
+  | 'switched_off'
+  | 'unknown'
+
+/** GET /api/config/sources (core/sources.py sources_view); the schema leaves the body untyped. Never a value. */
+export interface DeclaredSources {
+  directory: string | null
+  declared: boolean
+  revision: string | null
+  hash: string | null
+  /** none, ok, rejected or degraded */
+  state: string
+  reason: string
+  applied_at: string | null
+  rejected: { revision: string; file: string; line: number | null; reason: string } | null
+  sources: DeclaredSource[]
+}
+
+export interface DeclaredSource {
+  name: string
+  /** source-<name>: its credentials' integration id and its Integration Health row */
+  integration_id: string
+  file: string
+  url: string
+  /** header names only */
+  headers: string[]
+  /** `from`: stored (encrypted store), environment, or null when unset */
+  credentials: { field: string; key: string; set: boolean; from: 'stored' | 'environment' | null }[]
+  body: string
+  launch_hash: string
+  status: 'accepted' | 'pending'
+  pending: {
+    kind: 'new' | 'changed'
+    changes: string[]
+    url_from?: string | null
+    url_to?: string
+    asks_credentials_again?: boolean
+    headers_changed?: string[]
+    credentials_added?: string[]
+    credentials_removed?: string[]
+  } | null
+  accepted: { hash: string; revision: string; by_name: string; at: string } | null
+}
+
+/** One source from GET /api/integration-health. `record` is not read: state, reason and since are the judgement. */
+export interface IntegrationHealthSource {
+  source_id: string
+  kind: string
+  switched_on: boolean
+  state: IntegrationHealthState
+  reason: string | null
+  since: string | null
+  /** The stored record; window counts read null when expired or not yet counted. */
+  record?: IntegrationHealthRecord | null
+}
+
+export interface IntegrationHealthRecord {
+  dropped_window_start: string | null
+  returned_window: number | null
+  stored_window: number | null
+  filtered_window: number | null
+  dropped_window: number | null
+  /** returned − stored − filtered − dropped; negative is an accounting error */
+  duplicate_window: number | null
+  dropped_total: number
+  /** What a collector read from the source itself: OpenCTI (services/api/opencti_facts.py) or a metrics endpoint (services/api/metrics_facts.py). */
+  facts?: SourceFacts | null
+  [key: string]: unknown
+}
+
+export interface SourceFacts {
+  collected_at: string
+  /** the collector's interval: older than two of these and the facts are unknown */
+  interval_seconds: number
+  version?: string | null
+  newest_intel_at?: string | null
+  queue_messages_total?: number | null
+  connectors?: { name: string; active: boolean; queue_messages: number }[] | null
+  /** facts the token could not read, each with a plain reason */
+  missing?: { fact: string; reason: string }[]
+  /** a metrics endpoint's kept samples; value is null for NaN or infinity */
+  samples?: { name: string; labels: Record<string, string>; value: number | null }[]
+}
+
+export interface IntegrationHealthResponse {
+  checked_at: string
+  sources: IntegrationHealthSource[]
+}
+
+export const integrationHealthApi = {
+  get: () => api.get<IntegrationHealthResponse>('/integration-health'),
+}
+
+export const federationApi = {
+  setSettings: (enabled: boolean) =>
+    api.put<{ enabled: boolean }>('/federation/settings', { enabled }),
+  listSources: () => api.get<FederationListResponse>('/federation/sources'),
+  updateSource: (
+    sourceId: string,
+    patch: Partial<{
+      enabled: boolean
+      interval_seconds: number
+      max_items: number
+      min_severity: string | null
+    }>,
+  ) => api.patch<FederationSourceView>(`/federation/sources/${sourceId}`, patch),
+  pollNow: (sourceId: string) =>
+    api.post<{ ok: boolean; source_id: string }>(
+      `/federation/sources/${sourceId}/poll-now`,
+    ),
+  getHealth: () => api.get('/federation/health'),
+}
+
+// returns raw axios responses (read `res.data`), matching casesApi
+export interface ConversationSummary {
+  id: string
+  user_id: string | null
+  title: string | null
+  case_id: string | null
+  page_context: string | null
+  agent_id: string | null
+  model: string | null
+  archived: boolean
+  message_count: number
+  created_at: string | null
+  updated_at: string | null
+  last_message_at: string | null
+}
+
+interface ConversationMessage {
+  id: number
+  conversation_id: string
+  seq: number
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  thinking: string | null
+  tool_calls: unknown[]
+  complete: boolean
+  model: string | null
+  input_tokens: number
+  output_tokens: number
+  cost_usd: number
+  created_at: string | null
+}
+
+export interface ConversationDetail extends ConversationSummary {
+  messages: ConversationMessage[]
+}
+
+export const conversationsApi = {
+  // trailing slash avoids a 307 to the backend root route
+  list: (params?: { archived?: boolean; limit?: number; offset?: number; q?: string; case_id?: string }) =>
+    api.get('/conversations/', { params }),
+
+  get: (id: string) => api.get(`/conversations/${encodeURIComponent(id)}`),
+
+  update: (id: string, data: { title?: string; archived?: boolean; case_id?: string }) =>
+    api.patch(`/conversations/${encodeURIComponent(id)}`, data),
+
+  delete: (id: string) => api.delete(`/conversations/${encodeURIComponent(id)}`),
+}
+
+export const kafkaApi = {
+  getConfig: () => api.get('/kafka/config'),
+  setConfig: (config: {
+    enabled: boolean
+    bootstrap_servers: string
+    consumer_group: string
+    topics: string[]
+    auto_offset_reset: string
+    security_protocol: string
+    sasl_mechanism?: string | null
+    sasl_username?: string | null
+    max_poll_records: number
+    session_timeout_ms: number
+  }) => api.put('/kafka/config', config),
+  getStatus: () => api.get('/kafka/status'),
+}
+
+interface BootstrapStatus {
+  required: boolean
+  // single sign-on is on: the login page offers "Sign in with SSO"
+  sso_enabled?: boolean
+  require_sso?: boolean
+}
+
+interface BootstrapPayload {
+  username: string
+  email: string
+  password: string
+  full_name?: string
+  setup_code?: string
+}
+
+// First-account creation: creating a user otherwise needs an existing admin.
+// Self-closes once any user exists.
+interface OverviewArrival {
+  data_source: string
+  count: number
+  source_text: string
+}
+
+export interface OverviewOutcome {
+  state: string
+  label: string
+  count: number | null
+  // cases the alerts of a case node are in; null for the other nodes
+  case_count: number | null
+  // how many of Not picked up ran out of time in the queue; null when none or another node
+  expired_count: number | null
+  info: string | null
+  unmeasured_text: string | null
+}
+
+export interface OverviewAgent {
+  workflow_id: string
+  name: string
+  running: number
+  sample_size: number
+  rate: number | null
+  level: 'good' | 'fair' | 'poor' | null
+  current_step: string | null
+}
+
+export interface OverviewFeedItem {
+  finding_id: string
+  severity: string | null
+  data_source: string
+  terminal_state: string
+  title: string | null
+  description: string | null
+  created_at: string | null
+  source_evidence: Record<string, unknown> | null
+  source_link: string | null
+  case_id: string | null
+  /** in a restricted case the reader can't see: case_id is withheld */
+  case_restricted?: boolean
+  noise_marked: boolean
+}
+
+/** The span Overview and Triage count over: the last 24 hours, the UTC day, or every row. */
+export type CountRange = '24h' | 'today' | 'all'
+
+export interface OverviewPayload {
+  day: string
+  range: CountRange
+  /** ISO UTC bounds of a `24h` window; absent for the others */
+  window_start?: string
+  window_end?: string
+  empty: boolean
+  arrivals: OverviewArrival[]
+  outcomes: OverviewOutcome[]
+  running_source: string
+  step_source: string
+  rate_info: string
+  good_at: number
+  fair_at: number
+  agents: OverviewAgent[]
+  feed: OverviewFeedItem[]
+  feed_limit: number
+  // Set when the role lacks a read: that part is empty and this names it.
+  missing?: string[]
+}
+
+export const overviewApi = {
+  get: (range: CountRange = '24h') =>
+    api.get<OverviewPayload>('/overview', { params: { range } }),
+  alert: (findingId: string) =>
+    api.get<OverviewFeedItem>(`/overview/alerts/${encodeURIComponent(findingId)}`),
+}
+
+export type TriageRaisedBy =
+  | {
+      source: 'crown_jewel'
+      name: string
+      file: string
+      line: number
+      revision: string | null
+      selector: string
+      key: string
+    }
+  | { source: 'enrichment'; criticality: 'critical' }
+
+export interface TriageRow {
+  id: number
+  kind: string
+  kind_label: string
+  state: string
+  state_label: string
+  /** the alert's noise mark is the word shown */
+  dismissed: boolean
+  source: string
+  severity_band: string
+  age_seconds: number
+  ttl_seconds: number
+  last_quarter: boolean
+  /** What launches it ahead of older rows in its band; null when nothing does. */
+  raised_by: TriageRaisedBy | null
+  pickup_seconds: number | null
+  workflow_id: string
+  case_door: string | null
+  /** The run this row started, when one is recorded. A merged alert has none of its own. */
+  run_id: string | null
+  merge_note: string | null
+  /** Why a not-picked-up alert was not picked up, when its latest intake row says. */
+  reason: string | null
+  /** What the row's decision rested on; only keys the breakdown reads. */
+  payload?: { dismiss_precedent?: DismissPrecedent }
+  document: string | null
+  source_link: string | null
+  source_evidence: Record<string, unknown> | null
+  title: string | null
+  description: string | null
+  /** What the daemon's triage saved; null on rows that are not alerts. */
+  triage: TriageVerdict | null
+  /** What the threat-intel feed said at enrichment; null when no outcome was recorded. */
+  threat_intel_check: ThreatIntelCheck | null
+  finding_id: string | null
+  created_at: string | null
+  decided_at: string | null
+}
+
+/** People's precedent a triage dismissal was weighed on (#5772); `error` when it could not be read. */
+export interface DismissPrecedent {
+  kind?: { kind: 'rule'; rule_id: string | number; name: string | null } | { kind: 'title'; source: string; title: string | null } | null
+  analyst?: number
+  false_person?: number
+  bound?: number
+  threshold: number
+  error?: string
+}
+
+export interface ThreatIntelCheck {
+  outcome: 'hit' | 'no_hit' | 'nothing_to_check' | 'could_not_check'
+  detail: string | null
+}
+
+/** A saved verdict reads as stored: a field triage did not give is null, never defaulted. */
+export type TriageVerdict =
+  | {
+      state: 'done'
+      severity: 'critical' | 'high' | 'medium' | 'low' | null
+      category: string | null
+      confidence: number | null
+      reasoning: string | null
+      triaged_at: string | null
+    }
+  | { state: 'failed'; error: string }
+  | { state: 'none' }
+  /** Not triaged on purpose: a storm member while AutoOps was on (#5778). */
+  | { state: 'skipped'; reason: 'storm'; skipped_at: string | null }
+
+export interface TriageSource {
+  data_source: string
+  arrivals: number
+  lag_seconds: number | null
+  quiet: boolean | null
+}
+
+export interface TriageInfo {
+  source: string
+  calculation: string
+}
+
+export interface TriagePayload {
+  rows: TriageRow[]
+  strip: {
+    picked_up: {
+      launched_or_merged: number
+      created_today: number
+      share: number | null
+    }
+    /** alerts only, as Overview counts them */
+    waiting: number
+    /** queued schedule and ask rows, which are not alerts */
+    waiting_other: number
+    cases_created_today: number
+  }
+  /** rows that pass the filters, before the row cap */
+  matched: number
+  /** every intake row, before the filters and the row cap; zero entries are left out */
+  counts: {
+    total: number
+    kind: Record<string, number>
+    source: Record<string, number>
+    state: Record<string, number>
+  }
+  sources: TriageSource[]
+  range: CountRange
+  window_start?: string
+  window_end?: string
+  arrival_info: string
+  strip_info: {
+    picked_up: TriageInfo
+    waiting: TriageInfo
+    cases_created_today: TriageInfo
+    trust_floor: TriageInfo & { limit: string }
+  }
+  breakdown_info: { trust: string; weight: string; score: string; reason: string }
+}
+
+export interface TriageQuery {
+  kind?: string
+  source?: string
+  state?: string
+  range?: CountRange
+}
+
+export const triageApi = {
+  get: (params: TriageQuery = {}) => api.get<TriagePayload>('/triage', { params }),
+}
+
+export const bootstrapApi = {
+  status: () => api.get<BootstrapStatus>('/auth/bootstrap'),
+  create: (payload: BootstrapPayload) => api.post('/auth/bootstrap', payload),
+}
+
+// Invites: a person sets up their own account through a single-use link.
+export const invitesApi = {
+  list: () => api.get<Schema<'InviteList'>>('/users/invites'),
+  create: (body: Schema<'InviteRequest'>) => api.post<Schema<'InviteIssued'>>('/users/invites', body),
+  resend: (linkId: string, channel: Schema<'ResendRequest'>['channel']) =>
+    api.post<Schema<'InviteIssued'>>(`/users/invites/${encodeURIComponent(linkId)}/resend`, { channel }),
+  revoke: (linkId: string) => api.delete(`/users/invites/${encodeURIComponent(linkId)}`),
+  // Public. The value rides in a header so no log line carries it; opening a link uses nothing up.
+  check: (token: string) => api.get<Schema<'InviteCheck'>>('/auth/invite', { headers: { 'X-Invite-Token': token } }),
+  accept: (body: Schema<'AcceptInvite'>) => api.post<{ message: string }>('/auth/accept-invite', body),
+}
+
+// Directory pushes that wait for a link, and undoing a window of sync deactivations (#4507).
+export const directoryPushesApi = {
+  pending: () => api.get<Schema<'PendingPushes'>>('/users/sync/pending'),
+  link: (pendingId: string, userId: string) =>
+    api.post(`/users/sync/pending/${encodeURIComponent(pendingId)}/link`, { user_id: userId } satisfies Schema<'LinkRequest'>),
+  countWindow: (since: string, until: string) =>
+    api.get<Schema<'SyncWindowCount'>>('/users/sync/window', { params: { since, until } }),
+  reactivateWindow: (since: string, until: string) =>
+    api.post<Schema<'SyncWindowResult'>>('/users/sync/window', { since, until } satisfies Schema<'SyncWindow'>),
+  removeUnused: (userId: string) => api.post(`/users/${encodeURIComponent(userId)}/remove-unused`),
+}
+
+// Teams on Team & access. Reads need users.read; changes need teams.manage.
+export const teamsApi = {
+  list: () => api.get<Schema<'TeamOut'>[]>('/users/teams'),
+  get: (id: string) => api.get<Schema<'TeamDetail'>>(`/users/teams/${encodeURIComponent(id)}`),
+  create: (name: string) =>
+    api.post<Schema<'TeamOut'>>('/users/teams', { name } satisfies Schema<'TeamName'>),
+  rename: (id: string, name: string) =>
+    api.post<Schema<'TeamOut'>>(`/users/teams/${encodeURIComponent(id)}/rename`, { name } satisfies Schema<'TeamName'>),
+  archive: (id: string) => api.post<Schema<'TeamOut'>>(`/users/teams/${encodeURIComponent(id)}/archive`),
+  unarchive: (id: string) => api.post<Schema<'TeamOut'>>(`/users/teams/${encodeURIComponent(id)}/unarchive`),
+  addMember: (id: string, userId: string) =>
+    api.post<Schema<'TeamDetail'>>(`/users/teams/${encodeURIComponent(id)}/members`, {
+      user_id: userId,
+    } satisfies Schema<'TeamMemberAdd'>),
+  removeMember: (id: string, userId: string) =>
+    api.delete<Schema<'TeamMemberRemoved'>>(
+      `/users/teams/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`,
+    ),
+}
+
+export const authApi = {
+  // Public password reset. `request` answers the same whether or not the email
+  // matches an account; the emailed link lands on /reset-password?token=…
+  requestPasswordReset: (email: string) =>
+    api.post<{ message: string }>('/auth/password-reset/request', {
+      email,
+    } satisfies Schema<'PasswordResetRequest'>),
+  confirmPasswordReset: (payload: Schema<'PasswordResetConfirm'>) =>
+    api.post<{ message: string; recovery_codes_removed?: boolean }>('/auth/password-reset/confirm', payload),
+  // Public. Opening /confirm-email does not send this; the button does.
+  confirmEmail: (token: string) =>
+    api.post<{ message: string }>('/auth/email-confirmation/confirm', { token }),
+  /** Revokes every token the user holds and clears the auth cookies, so the
+   *  caller is signed out once this resolves. */
+  changePassword: (body: Schema<'ChangePasswordRequest'>) =>
+    api.post<{ message: string }>('/auth/change-password', body),
+}
+
+// Confirm it's you: opens the window the privileged changes read.
+export const confirmApi = {
+  confirm: (body: Schema<'ConfirmItRequest'>) => api.post<Schema<'ConfirmedResponse'>>('/auth/confirm', body),
+}
+
+export type SignIn = Schema<'SignInEntry'>
+/** The one-factor check before ending sign-ins: the password, or a code with MFA. */
+export type SignInConfirm = Schema<'ConfirmRequest'>
+
+// A person's own sign-ins (account menu). Every ending needs a fresh check.
+export const signInsApi = {
+  mine: () => api.get<SignIn[]>('/auth/sign-ins'),
+  endOne: (id: string, body: SignInConfirm) =>
+    api.post<Schema<'EndedSignIns'>>(`/auth/sign-ins/${encodeURIComponent(id)}/end`, body),
+  endOthers: (body: SignInConfirm) => api.post<Schema<'EndedSignIns'>>('/auth/sign-ins/end-others', body),
+  endAll: (body: SignInConfirm) => api.post<Schema<'EndedSignIns'>>('/auth/sign-ins/end-all', body),
+  // Another person's, for managers (users.write over the account). A typed reason is required.
+  ofUser: (userId: string) => api.get<SignIn[]>(`/users/${encodeURIComponent(userId)}/sign-ins`),
+  endUsersOne: (userId: string, id: string, reason: string) =>
+    api.post<Schema<'EndedSignIns'>>(
+      `/users/${encodeURIComponent(userId)}/sign-ins/${encodeURIComponent(id)}/end`,
+      { reason } satisfies Schema<'EndSignInsRequest'>,
+    ),
+  endUsersAll: (userId: string, reason: string) =>
+    api.post<Schema<'EndedSignIns'>>(`/users/${encodeURIComponent(userId)}/sign-ins/end`, {
+      reason,
+    } satisfies Schema<'EndSignInsRequest'>),
+  // End a lock and the person's sign-ins. The reason and how they were confirmed go to the trail.
+  unlock: (userId: string, identityConfirmedBy: string, reason: string, suspectedCompromise = false) =>
+    api.post(`/users/${encodeURIComponent(userId)}/unlock`, {
+      identity_confirmed_by: identityConfirmedBy as Schema<'UnlockRequest'>['identity_confirmed_by'],
+      reason,
+      suspected_compromise: suspectedCompromise,
+    } satisfies Schema<'UnlockRequest'>),
+  // Recovery: a reset link (emailed, or copied once) and a reset of two-step sign-in.
+  resetLink: (userId: string) => api.get<Schema<'ResetLinkState'>>(`/users/${encodeURIComponent(userId)}/reset-link`),
+  issueResetLink: (userId: string, body: Schema<'ResetLinkRequest'>) =>
+    api.post<Schema<'ResetLinkIssued'>>(`/users/${encodeURIComponent(userId)}/reset-link`, body),
+  revokeResetLink: (userId: string) => api.delete(`/users/${encodeURIComponent(userId)}/reset-link`),
+  resetMfa: (userId: string, body: Schema<'MfaResetRequest'>) =>
+    api.post<Schema<'MfaResetResult'>>(`/users/${encodeURIComponent(userId)}/mfa/reset`, body),
+  // The whole install, the caller's own sign-in included.
+  endEveryone: (reason: string) =>
+    api.post<Schema<'EndedSignIns'>>('/users/sign-ins/end-all', {
+      reason,
+    } satisfies Schema<'EndSignInsRequest'>),
+}
+
+// Current people, for the owner and assignee pickers: a person sign-in with cases.assign or cases.write.
+export const peopleApi = {
+  list: () => api.get<Schema<'Person'>[]>('/users/people'),
+}
+
+// The session policy: how long a sign-in lasts. A save needs the version from the read.
+export type SessionPolicy = Schema<'PolicyOut'>
+export type SessionPolicyBody = Schema<'SessionPolicy'>
+export const sessionPolicyApi = {
+  get: () => api.get<SessionPolicy>('/session-policy'),
+  put: (body: SessionPolicyBody, version: number) =>
+    api.put<SessionPolicy>('/session-policy', body, { headers: { 'If-Match': `"${version}"` } }),
+  // The server's own answer to whether saving this would loosen the policy; saves nothing.
+  loosens: (body: SessionPolicyBody, version: number) =>
+    api.put<Schema<'LooseningOut'>>('/session-policy', body, {
+      params: { dry_run: true },
+      headers: { 'If-Match': `"${version}"` },
+    }),
+}
+
+// Single sign-on settings. The client secret is sent on a save and never comes back.
+export type SsoSettings = Schema<'SsoSettingsOut'> & {
+  sync_enabled?: boolean
+  directory_id_claim?: string
+}
+export type SsoSettingsBody = Schema<'SsoSettingsIn'>
+export const ssoApi = {
+  get: () => api.get<SsoSettings>('/auth/sso/settings'),
+  put: (body: SsoSettingsBody, version: number) =>
+    api.put<SsoSettings>('/auth/sso/settings', body, { headers: { 'If-Match': `"${version}"` } }),
+}
+
+/** Directory sync status. `token` is present only in the response that minted it. */
+export type DirectorySync = {
+  sync_enabled: boolean
+  directory_id_claim: string
+  last_push: string | null
+  token_expires_at: string | null
+  /** while sync is off: when its token's first unused-token reminder would come */
+  first_reminder_at?: string | null
+  failed_authentications: number
+  last_manager_refusals: string[]
+  skipped_joins: number
+  /** pushes refused for a username or email in use, waiting for a link on Team & access */
+  pending_links: number
+  broken_lines: { external_id: string; on: string }[]
+  mapping_note: string | null
+  role_refusals: string[]
+  scim_path: string
+  token?: string | null
+}
+export const directorySyncApi = {
+  get: () => api.get<DirectorySync>('/auth/sso/sync'),
+  save: (directory_id_claim: string, mint = false) =>
+    api.post<DirectorySync>('/auth/sso/sync', { directory_id_claim, mint }),
+  mapping: () => api.get<DirectoryMapping>('/auth/sso/mapping'),
+  saveMapping: (
+    body: { group_roles: { group: string; role_id: string }[]; team_lines: TeamLine[] },
+    version: number,
+    dryRun = false,
+  ) =>
+    api.post<MappingEffect>('/auth/sso/mapping', body, {
+      params: dryRun ? { dry_run: true } : undefined,
+      headers: { 'If-Match': `"${version}"` },
+    }),
+}
+
+export type PushedGroup = { id: string; external_id: string; display_name: string }
+export type TeamLine = { group: string; team_id: string }
+export type DirectoryMapping = {
+  group_roles: { group: string; role_id: string }[]
+  team_lines: TeamLine[]
+  groups: PushedGroup[]
+  version: number
+  mapping_author: string | null
+}
+export type MappingEffect = {
+  roles_rise: number
+  roles_fall: number
+  roles_default: number
+  memberships_added: number
+  memberships_removed: number
+  applied: boolean
+  version: number
+}
+
+// The shipped breached-password list and what an administrator has imported onto it.
+export type BreachedListStatus = Schema<'ListStatus'>
+export type BreachedListImport = Schema<'ImportResult'>
+export const breachedListApi = {
+  get: () => api.get<BreachedListStatus>('/session-policy/breached-list'),
+  import: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return api.post<BreachedListImport>('/session-policy/breached-list', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 0,
+    })
+  },
+}
+
+/** The Deployment Survey Vigil keeps for the Day 1 Report's Deployment Hardening section. */
+export type DeploymentSurveyStatus = Schema<'SurveyStatus'>
+export const deploymentSurveyApi = {
+  get: () => api.get<DeploymentSurveyStatus>('/deployment-survey'),
+  upload: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return api.post<DeploymentSurveyStatus>('/deployment-survey', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 0,
+    })
+  },
+}
+
+/** The factor of a method change: a current code, or a security key's assertion and the challenge it signed. */
+export type Factor = { code?: string; assertion?: Record<string, unknown>; challenge?: string }
+// The first half of a method-change check: the password, or for a person who signs in only
+// through SSO the proof from confirming at the provider.
+export type Answer = { password?: string; sso_proof?: string }
+
+// Self-service two-step sign-in (TOTP + recovery codes + security keys) for the signed-in user.
+export const mfaApi = {
+  setup: () => api.post<Schema<'MFASetupResponse'>>('/auth/mfa/setup'),
+  // the first method sends the answer alone; adding the app beside a key also sends that key
+  verify: (code: string, answer: Answer, factor: Factor = {}) =>
+    api.post<Schema<'RecoveryCodesResponse'>>('/auth/mfa/verify', {
+      code,
+      ...answer,
+      ...factor,
+    } satisfies Schema<'MFAVerifyRequest'>),
+  regenerateRecoveryCodes: (answer: Answer, factor: Factor) =>
+    api.post<Schema<'RecoveryCodesResponse'>>('/auth/mfa/recovery-codes', {
+      ...answer,
+      ...factor,
+    } satisfies Schema<'MFAVerifyRequest'>),
+  // axios sends a DELETE body only through `data`
+  disable: (answer: Answer, factor: Factor) =>
+    api.delete<{ message: string }>('/auth/mfa', {
+      data: { ...answer, ...factor } satisfies Schema<'MFAVerifyRequest'>,
+    }),
+  methods: () => api.get<Schema<'MfaMethod'>[]>('/auth/mfa-methods'),
+  // Another person's, read-only, for managers (users.write over the account).
+  ofUser: (userId: string) => api.get<Schema<'MfaMethod'>[]>(`/users/${encodeURIComponent(userId)}/mfa-methods`),
+}
+
+// Security keys: the browser options for a registration or a check, then the key itself.
+export const keysApi = {
+  registrationOptions: () => api.post<Schema<'WebAuthnOptions'>>('/auth/mfa/keys/options'),
+  assertionOptions: () => api.post<Schema<'WebAuthnOptions'>>('/auth/mfa/keys/assertion-options'),
+  // a person with no MFA yet sends the answer alone; the first key then returns recovery codes
+  add: (body: Schema<'RegisterKeyRequest'>) => api.post<Schema<'SecurityKeyAdded'>>('/auth/mfa/keys', body),
+  remove: (keyId: string, answer: Answer, factor: Factor) =>
+    api.delete<{ message: string }>(`/auth/mfa/keys/${encodeURIComponent(keyId)}`, {
+      data: { ...answer, ...factor } satisfies Schema<'MFAVerifyRequest'>,
+    }),
+}
+
+export default api
+
+// An app's request to connect (#4788): what the consent page shows, and the answer.
+export interface OAuthRequest {
+  client_id: string
+  client_name: string | null
+  redirect_host: string
+  client_id_host: string | null
+  loopback_only: boolean
+  resource: string
+  expires_at: string
+}
+
+export const oauthApi = {
+  read: (requestId: string) => api.get<OAuthRequest>(`/oauth/authorizations/${encodeURIComponent(requestId)}`),
+  // Approve asks "Confirm it's you" first; the answer is the client's redirect, to follow.
+  decide: (requestId: string, decision: 'approve' | 'deny') =>
+    api.post<{ redirect_to: string }>(`/oauth/authorizations/${encodeURIComponent(requestId)}`, { decision }),
+}
