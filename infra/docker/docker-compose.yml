@@ -1559,7 +1559,7 @@ services:
       - misp
 
   misp-redis:
-    image: valkey/valkey:7.2.16
+    image: valkey/valkey:9.2.0
     container_name: deeptempo-misp-redis
     # misp-core defaults to redis password "redispassword" (incl. the PHP
     # session save_path); require it here so sessions authenticate.
